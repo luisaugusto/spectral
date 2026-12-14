@@ -77,7 +77,7 @@ function codexRun(args,options,signal){
  const child=spawn('codex',args,{...options,stdio:['pipe','ignore','pipe'],detached:true});let stderr='';
  child.stderr.on('data',d=>stderr=(stderr+String(d)).slice(-1600));
  const kill=()=>{try{process.kill(-child.pid,'SIGTERM')}catch{};setTimeout(()=>{try{process.kill(-child.pid,'SIGKILL')}catch{}},1500).unref()};
- const timer=setTimeout(kill,22*60000);signal.addEventListener('abort',kill,{once:true});if(signal.aborted)kill();
+ const timer=setTimeout(kill,(NOMAC_LIMITS.max_duration_seconds-8*60)*1000);signal.addEventListener('abort',kill,{once:true});if(signal.aborted)kill();
  child.on('error',reject);child.stdin.on('error',()=>{});child.stdin.end(options.input);
  child.on('close',code=>{clearTimeout(timer);signal.removeEventListener('abort',kill);if(signal.aborted)reject(Error('Canceled'));else if(code!==0)reject(Error('Codex did not finish. Check ChatGPT sign-in and NoMac connection. '+(stderr.match(/(?:rate limit|usage limit|MCP server|authentication failed)/i)?.[0]||'')));else resolve()});
  });

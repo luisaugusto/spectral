@@ -15,11 +15,11 @@ test('NoMac preflight still blocks automatically installed secrets and unknown s
  await assert.rejects(checkAccount(undefined,fixture({})),/Could not verify which NoMac secrets/);
 });
 
-test('NoMac session start sends the spend cap as a string and keeps existing limits',()=>{
+test('NoMac session start sends the spend cap as a string with the configured session limits',()=>{
  const request=sessionOptions({id:'test-job'});
  assert.equal(request.key,'test-job');
  assert.deepEqual(JSON.parse(JSON.stringify(request.body)),{
-  limits:{max_duration_seconds:1800,idle_timeout_seconds:420,spend_cap_microunits:'3000000'},
+  limits:{max_duration_seconds:3600,idle_timeout_seconds:420,spend_cap_microunits:'3000000'},
   access:{drive:'none',prompts:'ask'},
  });
 });

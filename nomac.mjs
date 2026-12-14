@@ -1,7 +1,7 @@
 import {readFileSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {randomUUID} from 'node:crypto';
-export const NOMAC_LIMITS=Object.freeze({max_duration_seconds:1800,idle_timeout_seconds:420,spend_cap_microunits:'3000000'});
+export const NOMAC_LIMITS=Object.freeze({max_duration_seconds:3600,idle_timeout_seconds:420,spend_cap_microunits:'3000000'});
 export function nomacKey(){
  if(process.env.NOMAC_API_KEY?.startsWith('nmk_'))return process.env.NOMAC_API_KEY;
  try{const x=JSON.parse(readFileSync(homedir()+'/.nomac/credentials.json','utf8'));return Object.values(x).find(v=>typeof v==='string'&&/^nmk_[A-Za-z0-9_-]+$/.test(v))||null}catch{return null}
