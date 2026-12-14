@@ -1,7 +1,9 @@
 import {createInterface} from 'node:readline';
 import {mac,remote,sessionPath,readRemote} from './nomac.mjs';
 import {safeOutputPath} from './core.mjs';
+import {githubTools,githubReader} from './github-read.mjs';
 const id=process.env.SPECTRAL_NOMAC_SESSION;
+const github=process.env.SPECTRAL_JOB_REPO?githubReader({repo:process.env.SPECTRAL_JOB_REPO,issue:Number(process.env.SPECTRAL_JOB_ISSUE),pull:Number(process.env.SPECTRAL_JOB_PR)||null}):null;
 const checkout='/tmp/spectral-checkout';
 const str={type:'string'}, num={type:'integer'};
 const specs=[
@@ -13,6 +15,7 @@ const specs=[
 const asText=v=>({content:[{type:'text',text:JSON.stringify(v)}]});
 const asJob=d=>asText({id:d.job_id||d.job?.id||d.id,state:d.state||d.job?.state,exit_code:d.exit_code??d.job?.exit_code,stdout:String(d.stdout??d.job?.stdout??'').slice(-32000),stderr:String(d.stderr??d.job?.stderr??'').slice(-12000)});
 async function call(name,a){
+ if(github&&githubTools.some(t=>t.name===name))return asText(await github(name,a));
  if(name==='exec'&&Array.isArray(a.argv)&&a.argv.length&&a.argv.every(x=>typeof x==='string'))return asJob(await remote(id,a.argv,{cwd:checkout,timeout:Math.max(1,Math.min(1800,a.timeout_seconds||300))}));
  if(name==='job'&&typeof a.id==='string'&&/^[\w-]{6,150}$/.test(a.id)){const d=await mac(sessionPath(id)+'/jobs/'+a.id+'?wait=35');return asJob(d)}
  if(name==='write'&&typeof a.path==='string'&&a.path.length<400&&!a.path.startsWith('/')&&!a.path.split('/').some(x=>['','.','..','.git'].includes(x))&&typeof a.content==='string'&&a.content.length<500000){
@@ -30,7 +33,7 @@ createInterface({input:process.stdin}).on('line',async line=>{
  try{m=JSON.parse(line);if(m.id===undefined)return;
  if(m.method==='initialize')return send(m.id,{protocolVersion:m.params?.protocolVersion||'2024-11-05',capabilities:{tools:{}},serverInfo:{name:'spectral-nomac',version:'0.1.0'}});
  if(m.method==='ping')return send(m.id,{});
- if(m.method==='tools/list')return send(m.id,{tools:specs});
+ if(m.method==='tools/list')return send(m.id,{tools:github?[...specs,...githubTools]:specs});
  if(m.method==='tools/call')return send(m.id,await call(m.params.name,m.params.arguments||{}));
  process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,error:{code:-32601,message:'Method not found'}})+'\n');
  }catch(e){if(m?.id!==undefined)send(m.id,{isError:true,content:[{type:'text',text:String(e.message).slice(0,800)}]})}
