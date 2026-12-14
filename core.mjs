@@ -17,9 +17,12 @@ export function issueActions(i,busy){
 }
 export const validRepo=v=>typeof v==='string'&&/^[\w][\w.-]*\/[\w][\w.-]*$/.test(v);
 export const safeOutputPath=p=>typeof p==='string'&&/^\.spectral\/[a-zA-Z0-9_-]+\.(png|jpg|txt|patch)$/.test(p);
-export function validateEdits(entries){
- if(!entries.length)throw Error('No source changes were returned.');
+export function validateEdits(entries,{baselineChanges=entries,allowEmpty=false}={}){
+ if(!entries.length&&!allowEmpty)throw Error('No source changes were returned.');
  for(const e of entries){
-  if(e.split('/').some(s=>s==='..'||s==='.git')||/^\.github\/(workflows|actions)(\/|$)/i.test(e)||/(^|\/)(?:\.gitmodules|\.gitattributes|\.spectral)(\/|$)/i.test(e))throw Error('Protected path requires manual review: '+e);
+  if(e.split('/').some(s=>s==='..'||s.toLowerCase()==='.git')||/(^|\/)\.spectral(\/|$)/i.test(e))throw Error('Unsafe patch path: '+e);
+ }
+ for(const e of baselineChanges){
+  if(/^\.github\/(workflows|actions)(\/|$)/i.test(e)||/(^|\/)(?:\.gitmodules|\.gitattributes)(\/|$)/i.test(e))throw Error('Change to CI or Git configuration requires manual review: '+e);
  }
 }

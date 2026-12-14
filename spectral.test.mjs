@@ -16,10 +16,13 @@ test('checks and conflicts are independent and resolve in a single job',()=>{
  assert.equal(prState(one).merge,true);assert.equal(prState(both).repair,'fix-both');
  assert.equal(prState({...one,review:'REVIEW_REQUIRED'}).merge,false);
 });
-test('protected source paths are not publishable',()=>{
- assert.throws(()=>validateEdits(['.github/workflows/test.yml']),/Protected/);
- assert.throws(()=>validateEdits(['.gitmodules']),/Protected/);
+test('only upstream CI and Git configuration can pass through a repair merge',()=>{
+ assert.throws(()=>validateEdits(['.github/workflows/test.yml']),/requires manual review/);
+ assert.throws(()=>validateEdits(['.gitmodules']),/requires manual review/);
  assert.doesNotThrow(()=>validateEdits(['Sources/App.swift','Tests/AppTests.swift']));
+ assert.doesNotThrow(()=>validateEdits(['.github/workflows/test.yml','Tests/AppTests.swift'],{baselineChanges:['Tests/AppTests.swift']}));
+ assert.throws(()=>validateEdits(['.spectral/state.json'],{baselineChanges:[]}),/Unsafe patch path/);
+ assert.throws(()=>validateEdits([],{baselineChanges:['.github/workflows/test.yml'],allowEmpty:true}),/requires manual review/);
  assert.equal(safeOutputPath('.spectral/after.png'),true);assert.equal(safeOutputPath('.spectral/../secret.png'),false);
 });
 test('new jobs clear only obsolete Spectral workflow labels',()=>{
