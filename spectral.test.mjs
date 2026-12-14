@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {once} from 'node:events';
 import {issueActions,prState,validateEdits,safeOutputPath} from './core.mjs';
@@ -28,7 +28,10 @@ test('HTTP: sample dependency gate, combined repair, queue lock, CSRF, design an
  const server=spawn(process.execPath,['server.mjs'],{env:{...process.env,PORT:String(port),SPECTRAL_DATA:dir,SPECTRAL_LIVE_REPOS:''},stdio:['ignore','pipe','inherit']});
  try{
  await Promise.race([once(server.stdout,'data'),sleep(1500)]);
- const {token}=await (await fetch(origin+'/api/config')).json();
+ const {token,default:initial}=await (await fetch(origin+'/api/config')).json();
+ assert.equal(initial,'demo/spectral');
+ writeFileSync(dir+'/preferences.json',JSON.stringify({defaultRepository:'sample/projects'}));
+ assert.equal((await (await fetch(origin+'/api/config')).json()).default,'sample/projects');
  const post=async (data,site=origin)=>fetch(origin+'/api/action',{method:'POST',headers:{'content-type':'application/json',origin:site,'x-spectral-token':token},body:JSON.stringify({repo:'demo/spectral',...data})});
  const load=async()=> (await (await fetch(origin+'/api/board')).json());
  const wait=async id=>{for(let k=0;k<30;k++){const b=await load();const j=b.jobs.find(j=>j.id===id);if(j?.state!=='running')return {b,j};await sleep(120)}throw Error('Timed out')};

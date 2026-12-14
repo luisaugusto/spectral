@@ -14,6 +14,13 @@ let db=existsSync(file)?JSON.parse(readFileSync(file,'utf8')):{demo:sample(),job
 const token=randomUUID(); const cached=new Map(), active=new Map(), gates=new Set();
 function save(){writeFileSync(file+'.tmp',JSON.stringify(db),{mode:0o600});renameSync(file+'.tmp',file)}
 const demoID='demo/spectral', isDemo=r=>r===demoID;
+function defaultRepo(){
+ try{
+ const preferred=JSON.parse(readFileSync(path.join(dir,'preferences.json'),'utf8')).defaultRepository;
+ if(validRepo(preferred))return preferred;
+ }catch(e){if(e.code!=='ENOENT'&&!(e instanceof SyntaxError))throw e}
+ return live.values().next().value||demoID;
+}
 const isLive=r=>live.has(r.toLowerCase());
 const busy=(r,n,p)=>db.jobs.some(j=>j.repo===r&&j.state==='running'&&(j.issue===n||(p&&j.pr===p)));
 const fail=e=>String(e?.message||e).replace(/(?:https:\/\/[^\s]+\?[^\s]+|(?:nmk_|gh[pousr]_)[A-Za-z0-9_]+)/g,'[redacted]').slice(0,420);
@@ -131,7 +138,7 @@ const listener=http.createServer(async(req,res)=>{
  const u=new URL(req.url,'http://'+host+':'+port);
  if(req.method==='POST'&&(req.headers.origin!=='http://'+host+':'+port||req.headers['x-spectral-token']!==token||req.headers['content-type']!=='application/json'))return out(403,{error:'Only this local Spectral tab can make changes.'});
  if(req.method==='GET'&&assets[u.pathname]){const [f,m]=assets[u.pathname];res.writeHead(200,{...headers,'Content-Type':m});res.end(readFileSync(path.join(root,'public',f)));return}
- if(req.method==='GET'&&u.pathname==='/api/config')return out(200,{token,default:live.values().next().value||demoID});
+ if(req.method==='GET'&&u.pathname==='/api/config')return out(200,{token,default:defaultRepo()});
  if(req.method==='GET'&&u.pathname==='/api/repos'){
  const names=await pages('user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member');return out(200,names.map(r=>r.full_name).filter(validRepo))}
  if(req.method==='GET'&&u.pathname==='/api/board'){
