@@ -4,7 +4,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {api,pages,gh,board,pr,status,comment,label,deps,disableAutoMerge} from './github.mjs';
-import {JOBS,validRepo,issueActions,statusName,prState} from './core.mjs';
+import {JOBS,validRepo,issueActions,statusName,prState,staleJobLabels} from './core.mjs';
 import {sample} from './demo.mjs';
 import {execute,cleanup,nomacKey} from './worker.mjs';
 import {NOMAC_LIMITS} from './nomac.mjs';
@@ -23,7 +23,7 @@ function defaultRepo(){
  return live.values().next().value||demoID;
 }
 const isLive=r=>live.has(r.toLowerCase());
-const busy=(r,n,p)=>db.jobs.some(j=>j.repo===r&&j.state==='running'&&(j.issue===n||(p&&j.pr===p)));
+const busy=(r,n,p)=>db.jobs.some(j=>j.repo===r&&(j.state==='running'||active.has(j.id))&&(j.issue===n||(p&&j.pr===p)));
 const fail=e=>String(e?.message||e).replace(/(?:https:\/\/[^\s]+\?[^\s]+|(?:nmk_|gh[pousr]_)[A-Za-z0-9_]+)/g,'[redacted]').slice(0,420);
 async function getBoard(repo,closed,force=false){
  if(isDemo(repo))return db.demo;
@@ -41,16 +41,20 @@ async function finish(j,ctx,controller){
  const demo=isDemo(j.repo); const event=s=>{j.note=s;save()};
  let result;
  try{
+ const item=ctx.board.issues.find(i=>i.number===j.issue);
+ const stale=staleJobLabels(item.labels,j.kind);
  if(demo){
+ item.labels=item.labels.filter(l=>!stale.includes(l.name));
+ save();
  await new Promise((ok,bad)=>{const t=setTimeout(ok,2200);controller.signal.addEventListener('abort',()=>{clearTimeout(t);bad(Error('Canceled'))},{once:true})});
  const i=db.demo.issues.find(i=>i.number===j.issue),p=i.prs.find(p=>p.number===j.pr);
  if(j.kind==='design'){i.labels=i.labels.filter(l=>l.name!=='design ready');i.labels.push({name:'design ready',color:'2D9E87'});result={note:'Design ready. Suggested approach: show the most recent activity first; group older entries by day.'}}
  else if(j.kind==='implement'){i.status.name='In review';i.prs.push({number:100+j.issue,title:'Implement '+i.title,state:'OPEN',mergeable:'MERGEABLE',mergeState:'BLOCKED',rollup:'PENDING'})}
  else if(p){p.mergeable='MERGEABLE';p.mergeState='BLOCKED';p.rollup='PENDING'}
  }else{
+ await Promise.all(stale.map(name=>label(j.repo,j.issue,name,false)));
  await label(j.repo,j.issue,JOBS[j.kind],true);
- if(j.kind==='design')await label(j.repo,j.issue,'design ready',false);
- await label(j.repo,j.issue,'Automation Error',false);
+ flush(j.repo);
  if(!j.pr)await status(j.repo,j.issue,'In progress');
  result=await execute(j,ctx,dir,controller.signal,event,s=>{j.session=s;save()});
  if(j.kind==='design'){await comment(j.repo,j.issue,result.comment);await label(j.repo,j.issue,'design ready',true)}
@@ -58,7 +62,7 @@ async function finish(j,ctx,controller){
  j.shots=result?.shots||[];j.state='complete';j.note=result?.note||'Complete. GitHub checks may still be running.';
  }catch(e){
  j.state=controller.signal.aborted?'canceled':'failed';j.note=fail(e);
- if(demo){if(j.state==='failed')db.demo.issues.find(i=>i.number===j.issue).labels.push({name:'Automation Error',color:'D85D68'})}
+ if(demo){if(j.state==='failed'){const i=db.demo.issues.find(i=>i.number===j.issue);if(!i.labels.some(l=>l.name==='Automation Error'))i.labels.push({name:'Automation Error',color:'D85D68'})}}
  else if(j.state==='failed'){
  const body='### Spectral: '+j.kind+' did not complete\n\n'+j.note+'\n\nOpen the issue in Spectral to review the run and retry. Run ID: `'+j.id+'`.';
  const outcomes=await Promise.allSettled([label(j.repo,j.issue,'Automation Error',true),comment(j.repo,j.issue,body)]);
@@ -122,7 +126,7 @@ async function action(x){
  if(kind.startsWith('fix-')&&(!actual||actual.draft||prState(actual).repair!==kind||(!demo&&actual.headRepo?.toLowerCase()!==repo.toLowerCase())))throw Error('That repair is not available for this PR.');
  if(!kind.startsWith('fix-')&&!issueActions(i,false).includes(kind))throw Error('That issue action is no longer available.');
  if(!demo&&!nomacKey())throw Error('Connect NoMac before starting a real job. See setup in the README.');
- if(db.jobs.some(j=>!isDemo(j.repo)&&j.state==='running')&&!demo)throw Error('One live NoMac job can run at a time in this preview.');
+ if(db.jobs.some(j=>!isDemo(j.repo)&&(j.state==='running'||active.has(j.id)))&&!demo)throw Error('One live NoMac job can run at a time in this preview.');
  const j={repo,issue:n,pr:pnum,kind,id:randomUUID(),state:'running',started:new Date().toISOString(),note:'Starting…'};
  const controller=new AbortController();db.jobs.push(j);save();active.set(j.id,controller);
  if(demo&&!pnum)i.status.name='In progress';

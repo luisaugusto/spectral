@@ -4,7 +4,7 @@ import {spawn} from 'node:child_process';
 import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {once} from 'node:events';
-import {issueActions,prState,validateEdits,safeOutputPath} from './core.mjs';
+import {issueActions,prState,validateEdits,safeOutputPath,staleJobLabels} from './core.mjs';
 import {sample} from './demo.mjs';
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 test('eligible issue promotes; open dependencies prevent promotion',()=>{
@@ -21,6 +21,11 @@ test('protected source paths are not publishable',()=>{
  assert.throws(()=>validateEdits(['.gitmodules']),/Protected/);
  assert.doesNotThrow(()=>validateEdits(['Sources/App.swift','Tests/AppTests.swift']));
  assert.equal(safeOutputPath('.spectral/after.png'),true);assert.equal(safeOutputPath('.spectral/../secret.png'),false);
+});
+test('new jobs clear only obsolete Spectral workflow labels',()=>{
+ const labels=['testing','Automation Error','Fixing Conflicts','Design Ready'].map(name=>({name}));
+ assert.deepEqual(staleJobLabels(labels,'fix-conflicts'),['Automation Error','Fixing Conflicts']);
+ assert.deepEqual(staleJobLabels(labels,'design'),['Automation Error','Fixing Conflicts','Design Ready']);
 });
 test('HTTP: sample dependency gate, combined repair, queue lock, CSRF, design and implementation',{timeout:18000},async()=>{
  const port=4478,origin='http://127.0.0.1:'+port;
@@ -40,6 +45,11 @@ test('HTTP: sample dependency gate, combined repair, queue lock, CSRF, design an
  assert.equal((await post({issue:45,kind:'todo'})).status,400);
  assert.equal((await post({issue:30,pr:85,kind:'fix-checks'})).status,400);
  assert.equal((await post({issue:42,kind:'todo'})).status,200);
+ const retry=await (await post({issue:41,kind:'design'})).json();
+ const during=await load();
+ assert.equal(during.jobs.find(j=>j.id===retry.job).state,'running');
+ assert.equal(during.issues.find(i=>i.number===41).labels.some(l=>l.name==='Automation Error'),false);
+ await wait(retry.job);
  const started=await (await post({issue:28,pr:82,kind:'fix-both'})).json();
  assert.ok(started.job);
  assert.deepEqual({id:started.run.id,state:started.run.state,kind:started.run.kind,pr:started.run.pr},{id:started.job,state:'running',kind:'fix-both',pr:82});

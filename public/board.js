@@ -169,11 +169,11 @@ function card(i){
  const card=el('article','card'), meta=el('div','meta');meta.append(link('#'+i.number,i.url));
  const jobs=activeJobs(), running=jobs.find(j=>j.issue===i.number)||jobs.find(j=>i.prs.some(p=>p.number===j.pr));
  const last=[...(data.jobs||[])].reverse().find(j=>j.issue===i.number);
- if(i.labels.some(l=>l.name==='Automation Error'))meta.append(el('span','error','● Error'));
+ if(!running&&i.labels.some(l=>l.name.toLowerCase()==='automation error'))meta.append(el('span','error','● Error'));
  if(i.blockers.length)meta.append(el('span','pending','⊘ Blocked'));
  if(running)meta.append(el('span','busy','◷ '+(running.state==='submitting'?'Starting job…':jobsLabels[running.kind])));
  meta.append(el('span','spacer'),markTrigger(btn('⋯',e=>issueMenu(e.currentTarget,i),'compact',false,'Issue actions')));card.append(meta,link(i.title,i.url,'issue-link'));
- const tags=el('div','chips');if(i.type)tags.append(el('span','tag type',i.type));i.labels.forEach(l=>tags.append(el('span','tag',l.name)));if(tags.childElementCount)card.append(tags);
+ const tags=el('div','chips');if(i.type)tags.append(el('span','tag type',i.type));i.labels.filter(l=>!running||!['automation error',...activeLabels.map(n=>n.toLowerCase())].includes(l.name.toLowerCase())).forEach(l=>tags.append(el('span','tag',l.name)));if(tags.childElementCount)card.append(tags);
  const columns=el('div','actions');const stage=i.state==='closed'?'Done':i.status?.name||'Backlog';
  if(i.blockers.length){const b=el('div','hint');b.append(document.createTextNode('Waiting on '));i.blockers.forEach((d,n)=>{if(n)b.append(document.createTextNode(', '));b.append(link('#'+d.number,d.url))});card.append(b)}
  if(stage==='Backlog'&&i.blockKnown&&!i.blockers.length)columns.append(btn(names.todo,()=>act('todo',i),'small primary',!data.writable));

@@ -6,7 +6,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {api,pages,pr,gh,cmd} from './github.mjs';
 import {redactGitHubText} from './github-read.mjs';
-import {mac,nomacKey,NOMAC_LIMITS,sessionPath,remote,waitJob,readRemote} from './nomac.mjs';
+import {mac,nomacKey,NOMAC_LIMITS,sessionPath,remote,waitJob,readRemote,transferBundle} from './nomac.mjs';
 import {validateEdits,safeOutputPath,prState} from './core.mjs';
 export {nomacKey};
 const baseDir=path.dirname(fileURLToPath(import.meta.url)), checkout='/tmp/spectral-checkout';
@@ -44,19 +44,6 @@ async function allocate(job,signal,track){
  let s=d.session||d;const id=s.id||s.session_id;sessionPath(id);track(id);signal.throwIfAborted();
  for(let t=0;t<14;t++){if(s.state==='ready')return id;if(!['queued','starting','allocating','booting','provisioning','requested','pending'].includes(s.state))throw Error('NoMac session: '+s.state);d=await mac(sessionPath(id)+'?wait=20',{signal});s=d.session||d}
  throw Error('NoMac did not become ready in time.');
-}
-function permittedUpload(url){const u=new URL(url);return u.protocol==='https:'&&(u.hostname==='nomac.app'||u.hostname.endsWith('.nomac.app')||u.hostname.endsWith('.r2.cloudflarestorage.com'))}
-async function upload(id,b,signal){
- const d=await mac(sessionPath(id)+'/links',{method:'POST',body:{direction:'upload',path:'/tmp/spectral-source.bundle',expires_in_minutes:10},signal});
- const l=d.link||d,url=d.upload_url||l.upload_url,t=l.token||d.token;
- if(!url||!permittedUpload(url)||!t||!/^[\w-]+$/.test(t))throw Error('NoMac did not provide a usable upload link.');
- const r=await fetch(url,{method:'PUT',body:b,redirect:'error',signal:AbortSignal.any([signal,AbortSignal.timeout(90000)])});
- if(!r.ok)throw Error('NoMac source upload failed ('+r.status+').');
- for(let i=0;i<8;i++){
- const x=await mac('/mac/links/'+t+'?wait=10',{method:i?'GET':'POST',signal});const state=(x.link||x).state;
- if(state==='ready')return;if(state==='failed'||state==='expired')break;
- }
- throw Error('NoMac did not receive the source bundle.');
 }
 async function runRemote(id,argv,signal){
  const r=await waitJob(id,await remote(id,argv,{signal}),signal);
@@ -113,7 +100,8 @@ export async function execute(job,ctx,dir,signal,event,track){
  await checkAccount(signal);
  event('Starting a capped NoMac session…');
  const session=await allocate(job,signal,track);
- await upload(session,b,signal);
+ event('Transferring the pinned source to NoMac…');
+ await transferBundle(session,b,signal);
  await runRemote(session,['git','clone','--branch','spectral-head','/tmp/spectral-source.bundle',checkout],signal);
  await runRemote(session,['git','-C',checkout,'branch','spectral-base','origin/spectral-base'],signal);
  await runRemote(session,['mkdir','-p',checkout+'/.spectral'],signal);

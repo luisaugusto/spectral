@@ -1,6 +1,9 @@
 export const columns=['Backlog','Todo','In progress','In review','Done'];
 export const statusName=i=>i.state==='closed'?'Done':(columns.includes(i.status?.name)?i.status.name:'Backlog');
 export const JOBS={'design':'design pending','implement':'implementing','fix-checks':'Fixing Signals','fix-conflicts':'Fixing Conflicts','fix-both':'Fixing Conflicts and Signals'};
+const transientJobLabels=new Set(['automation error',...Object.values(JOBS).map(n=>n.toLowerCase())]);
+export const staleJobLabels=(labels,kind)=>labels.map(l=>l.name).filter(name=>transientJobLabels.has(name.toLowerCase())||(kind==='design'&&name.toLowerCase()==='design ready'));
+
 export function prState(p){
  const conflict=p.mergeable==='CONFLICTING', failed=p.rollup==='FAILURE'||p.rollup==='ERROR', running=p.rollup==='PENDING'||p.rollup==='EXPECTED';
  const merge=!p.draft&&p.mergeable==='MERGEABLE'&&['CLEAN','HAS_HOOKS'].includes(p.mergeState)&&!failed&&!running&&p.review!=='REVIEW_REQUIRED'&&p.review!=='CHANGES_REQUESTED';

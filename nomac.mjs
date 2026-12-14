@@ -1,6 +1,6 @@
 import {readFileSync} from 'node:fs';
 import {homedir} from 'node:os';
-import {randomUUID} from 'node:crypto';
+import {randomUUID,createHash} from 'node:crypto';
 export const NOMAC_LIMITS=Object.freeze({max_duration_seconds:3600,idle_timeout_seconds:420,spend_cap_microunits:'3000000'});
 export function nomacKey(){
  if(process.env.NOMAC_API_KEY?.startsWith('nmk_'))return process.env.NOMAC_API_KEY;
@@ -33,4 +33,26 @@ export async function readRemote(id,p,{signal,max=3*1024*1024}={}){
  const d=await mac(sessionPath(id)+'/files?path='+encodeURIComponent(p)+'&max_bytes='+max,{signal});
  if(d.truncated)throw Error('Remote file exceeds the preview limit.');
  return bytes(d);
+}
+
+
+const SOURCE='/tmp/spectral-source.bundle';
+const CHUNK_BYTES=2*1024*1024;
+// Keep repo bytes on NoMac's authenticated API; do not follow public upload links.
+export async function transferBundle(id,bytes,signal,{write=mac,run=remote,wait=waitJob}={}){
+ if(!Buffer.isBuffer(bytes)||bytes.length<1||bytes.length>75*1024*1024)throw Error('Invalid source bundle size.');
+ const endpoint=sessionPath(id)+'/files';
+ const chunks=[];
+ for(let offset=0;offset<bytes.length;offset+=CHUNK_BYTES){
+  signal?.throwIfAborted();
+  const path=SOURCE+'.part-'+chunks.length;
+  const part=bytes.subarray(offset,offset+CHUNK_BYTES);
+  try{await write(endpoint,{method:'POST',body:{path,content_base64:part.toString('base64')},signal});}
+  catch(e){if(signal?.aborted)throw e;throw Error('NoMac source transfer failed on part '+(chunks.length+1)+': '+e.message);}
+  chunks.push(path);
+ }
+ const script='umask 077; destination="$1"; shift; /bin/cat "$@" > "$destination" && /usr/bin/shasum -a 256 "$destination" && /bin/rm -f "$@"';
+ const result=await wait(id,await run(id,['/bin/sh','-c',script,'spectral-transfer',SOURCE,...chunks],{signal}),signal);
+ const expected=createHash('sha256').update(bytes).digest('hex');
+ if(result.exit_code!==0||String(result.stdout||'').trim().split(/\s+/)[0]!==expected)throw Error('NoMac could not assemble or verify the source bundle; repository code was not run.');
 }
