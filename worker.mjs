@@ -36,9 +36,10 @@ async function broker(session,repo,issue,pull){
  await new Promise((ok,bad)=>{server.once('error',bad);server.listen(sock,ok)});
  return {sock,close(){for(const s of clients)s.destroy();server.close();rmSync(temp,{recursive:true,force:true})}};
 }
+export const sessionOptions=job=>({method:'POST',key:job.id,body:{limits:{max_duration_seconds:1800,idle_timeout_seconds:420,spend_cap_microunits:'650000'},access:{drive:'none',prompts:'ask'}}});
 async function allocate(job,signal,track){
  let d;
- const args={method:'POST',key:job.id,body:{limits:{max_duration_seconds:1800,idle_timeout_seconds:420,spend_cap_microunits:650000},access:{drive:'none',prompts:'ask'}}};
+ const args=sessionOptions(job);
  try{d=await mac('/mac/sessions',args)}catch(e){if(e.status)throw e;d=await mac('/mac/sessions',args)}
  let s=d.session||d;const id=s.id||s.session_id;sessionPath(id);track(id);signal.throwIfAborted();
  for(let t=0;t<14;t++){if(s.state==='ready')return id;if(!['queued','starting','allocating','booting','provisioning','requested','pending'].includes(s.state))throw Error('NoMac session: '+s.state);d=await mac(sessionPath(id)+'?wait=20',{signal});s=d.session||d}

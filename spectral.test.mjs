@@ -50,6 +50,10 @@ test('HTTP: sample dependency gate, combined repair, queue lock, CSRF, design an
  step=await (await post({issue:42,kind:'implement'})).json();end=await wait(step.job);const issue=end.b.issues.find(i=>i.number===42);assert.equal(issue.status.name,'In review');assert.equal(issue.prs.length,1);
  assert.equal((await post({issue:42,pr:142,kind:'ready'})).status,200);
  assert.equal((await load()).issues.find(i=>i.number===42).prs[0].auto,true);
+ assert.equal((await post({issue:42,pr:142,kind:'disable-auto'})).status,200);
+ assert.equal((await load()).issues.find(i=>i.number===42).prs[0].auto,false);
+ assert.equal((await post({issue:42,pr:142,kind:'disable-auto'})).status,400);
+ assert.equal((await post({issue:30,pr:85,kind:'disable-auto'})).status,400);
  assert.equal((await load()).issues.find(i=>i.number===30).prs[0].queue.position,2);
  }finally{server.kill('SIGTERM');await once(server,'exit');rmSync(dir,{recursive:true,force:true})}
 });

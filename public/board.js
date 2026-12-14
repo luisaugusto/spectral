@@ -1,7 +1,7 @@
 const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e};
 const $=id=>document.getElementById(id), board=$('board'),dialog=$('dialog'),body=$('dialog-body'), dropdown=$('card-actions');
 const col=['Backlog','Todo','In progress','In review','Done'], colors=['','todo','progress','review','done'];
-const names={todo:'Move to Todo',design:'Start Design',implement:'Implement','fix-checks':'Fix Failing Checks','fix-conflicts':'Fix Conflicts','fix-both':'Fix Checks & Conflicts',ready:'Merge when Ready',merge:'Merge',queue:'Add to Merge Queue','not-planned':'Close as Not Planned',duplicate:'Close as Duplicate'};
+const names={todo:'Move to Todo',design:'Start Design',implement:'Implement','fix-checks':'Fix Failing Checks','fix-conflicts':'Fix Conflicts','fix-both':'Fix Checks & Conflicts',ready:'Merge when Ready','disable-auto':'Disable auto-merge',merge:'Merge',queue:'Add to Merge Queue','not-planned':'Close as Not Planned',duplicate:'Close as Duplicate'};
 const jobsLabels={design:'Design in progress',implement:'Implementing','fix-checks':'Fixing checks','fix-conflicts':'Fixing conflicts','fix-both':'Fixing checks and conflicts'};
 const activeLabels=['design pending','implementing','Fixing Conflicts','Fixing Signals','Fixing Conflicts and Signals'];
 let data,repo,token,lastPayload,loading=false,seq=0,refreshPending=false;
@@ -86,6 +86,13 @@ function prMenu(anchor,p,i,j){
  if(p.url)d.append(link('Open on GitHub ↗',p.url,'hint'));
  if(p.queued){d.append(el('p','pending','◷ In merge queue'+(p.queue?.position?' · position '+p.queue.position:'')+(p.queue?.state?' · '+p.queue.state.replaceAll('_',' ').toLowerCase():'')));return}
  if(p.state!=='OPEN'){d.append(el('p','hint',p.state==='MERGED'?'Merged':'Closed'));return}
+ if(p.auto){
+  d.append(el('p','ok','↪ GitHub auto-merge enabled'));
+  const local=!p.url||new URL(p.url).pathname.toLowerCase().split('/pull/')[0]==='/'+data.repo.toLowerCase();
+  if(data.writable&&local&&data.supportsDisableAutoMerge){
+   const actions=el('div','menu');actions.append(btn(names['disable-auto'],()=>act('disable-auto',i,p)));d.append(actions);
+  }
+ }
  if(p.draft){d.append(el('p','hint','Draft pull request'));return}
  if(j){
   const same=j.pr===p.number;
@@ -96,7 +103,6 @@ function prMenu(anchor,p,i,j){
  }
  const previous=[...(data.jobs||[])].reverse().find(x=>x.pr===p.number);
  if(previous?.state==='failed')d.append(el('p','error job-progress','Last repair failed: '+previous.note));
- if(p.auto)d.append(el('p','ok','↪ GitHub auto-merge enabled'));
  const summary=[st.conflict?'Merge conflicts':null,st.failed?'Checks failed':st.running?'Checks running':p.rollup==='SUCCESS'?'Checks passed':null].filter(Boolean).join(' · ');
  if(summary)d.append(el('p','hint',summary));
  const m=el('div','menu');const add=(k,disabled=false,tip)=>m.append(btn(names[k],e=>act(k,i,p,undefined,e.currentTarget),'',!data.writable||!!j||disabled,tip));
@@ -151,7 +157,7 @@ async function act(kind,i,p,duplicate,anchor,confirmed=false){
   if(repo!==runningRepo)return;
   if(result.run&&data?.repo===runningRepo&&!data.jobs.some(j=>j.id===result.run.id))data.jobs.push(result.run);
   if(isJob)draw(true);
-  notice('');await load(true);
+  notice(kind==='disable-auto'?'Auto-merge disabled for PR #'+p.number+'.':'');await load(true);
  }catch(e){
   submissions.delete(key);
   if(repo!==runningRepo)return;

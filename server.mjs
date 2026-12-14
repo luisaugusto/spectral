@@ -3,7 +3,7 @@ import {readFileSync,mkdirSync,writeFileSync,renameSync,existsSync} from 'node:f
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
-import {api,pages,gh,board,pr,status,comment,label,deps} from './github.mjs';
+import {api,pages,gh,board,pr,status,comment,label,deps,disableAutoMerge} from './github.mjs';
 import {JOBS,validRepo,issueActions,statusName,prState} from './core.mjs';
 import {sample} from './demo.mjs';
 import {execute,cleanup,nomacKey} from './worker.mjs';
@@ -35,7 +35,7 @@ async function getBoard(repo,closed,force=false){
 }
 const flush=repo=>{for(const k of cached.keys())if(k.startsWith(repo+':'))cached.delete(k)};
 const describeJob=({issue,pr,kind,state,id,note,shots,started})=>({issue,pr,kind,state,id,note,shots,started});
-function decorate(b){return {...b,writable:isDemo(b.repo)||isLive(b.repo),workerReady:isDemo(b.repo)||!!nomacKey(),jobs:db.jobs.filter(j=>j.repo===b.repo).slice(-40).map(describeJob)}}
+function decorate(b){return {...b,supportsDisableAutoMerge:true,writable:isDemo(b.repo)||isLive(b.repo),workerReady:isDemo(b.repo)||!!nomacKey(),jobs:db.jobs.filter(j=>j.repo===b.repo).slice(-40).map(describeJob)}}
 async function finish(j,ctx,controller){
  const demo=isDemo(j.repo); const event=s=>{j.note=s;save()};
  let result;
@@ -82,7 +82,7 @@ async function action(x){
  const demo=isDemo(repo); const b=await getBoard(repo,false,!demo);
  const i=b.issues.find(i=>i.number===n);
  if(!i||i.state==='closed')throw Error('Issue is no longer open.');
- if(busy(repo,n,pnum))throw Error('A job is already running on this issue or PR.');
+ if(kind!=='disable-auto'&&busy(repo,n,pnum))throw Error('A job is already running on this issue or PR.');
  const p=i.prs.find(p=>p.number===pnum&&p.state==='OPEN');
  let actual=p;
  if(p&&!demo){
@@ -101,6 +101,9 @@ async function action(x){
  if(d.pull_request)throw Error('Choose an original issue, not a pull request.');
  await gh('issue','close',String(n),'-R',repo,'--duplicate-of',String(duplicate));
  }else await gh('issue','close',String(n),'-R',repo,'--reason','not planned');
+ }else if(kind==='disable-auto'){
+ if(!actual||!actual.auto)throw Error('Auto-merge is not enabled on this PR.');
+ if(demo)actual.auto=false;else await disableAutoMerge(actual.id);
  }else if(['merge','ready','queue'].includes(kind)){
  if(!actual||actual.draft)throw Error('This PR is not ready for review.');
  const s=prState(actual);

@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {checkAccount} from './worker.mjs';
+import {checkAccount,sessionOptions} from './worker.mjs';
 
 const fixture=secrets=>async path=>{
  assert.equal(path,'/secrets','Preflight must not check Apple signing or allocate a session');
@@ -13,4 +13,13 @@ test('NoMac preflight no longer checks Apple signing and permits on-request secr
 test('NoMac preflight still blocks automatically installed secrets and unknown secret status',async()=>{
  await assert.rejects(checkAccount(undefined,fixture({secrets:[{delivery:'every_mac'}]})),/installs secrets on every Mac/);
  await assert.rejects(checkAccount(undefined,fixture({})),/Could not verify which NoMac secrets/);
+});
+
+test('NoMac session start sends the spend cap as a string and keeps existing limits',()=>{
+ const request=sessionOptions({id:'test-job'});
+ assert.equal(request.key,'test-job');
+ assert.deepEqual(JSON.parse(JSON.stringify(request.body)),{
+  limits:{max_duration_seconds:1800,idle_timeout_seconds:420,spend_cap_microunits:'650000'},
+  access:{drive:'none',prompts:'ask'},
+ });
 });

@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {githubError,labelWriter} from './github.mjs';
+import {githubError,labelWriter,disableAutoMerge} from './github.mjs';
 
 const err=status=>Object.assign(Error('gh: Validation Failed (HTTP '+status+')'),{status});
 test('existing GitHub labels are reused after a Spectral restart',async()=>{
@@ -29,4 +29,15 @@ test('a 422 while creating a label is accepted only if the label now exists',asy
 test('GitHub errors keep safe structured validation codes',()=>{
  const e=githubError({stderr:'gh: Validation Failed (HTTP 422)',stdout:JSON.stringify({errors:[{resource:'Label',field:'name',code:'already_exists',message:'do not echo values'}]})});
  assert.equal(e.status,422);assert.match(e.message,/Label name already_exists/);assert.doesNotMatch(e.message,/do not echo/);
+});
+
+test('disable auto-merge uses only the standalone GitHub mutation',async()=>{
+ const request=async(query,vars)=>{
+  assert.match(query,/disablePullRequestAutoMerge/);
+  assert.doesNotMatch(query,/dequeuePullRequest|mergePullRequest/);
+  assert.deepEqual(vars,{id:'PR_test'});
+  return {disablePullRequestAutoMerge:{pullRequest:{id:'PR_test',autoMergeRequest:null}}};
+ };
+ await disableAutoMerge('PR_test',request);
+ await assert.rejects(disableAutoMerge('PR_test',async()=>({})),/did not confirm/);
 });

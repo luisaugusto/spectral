@@ -22,8 +22,8 @@ export async function graph(query,vars={}){
  const args=Object.entries(vars).flatMap(([k,v])=>[typeof v==='number'||v===null?'-F':'-f',k+'='+(v??'null')]);
  const r=JSON.parse(await gh('api','graphql','-f','query='+query,...args));if(r.errors?.length)throw Error(r.errors.map(e=>e.message).join('; '));return r.data;
 }
-const fields=`number title url state isDraft mergeable mergeStateStatus reviewDecision headRefName headRefOid baseRefName baseRefOid isInMergeQueue isMergeQueueEnabled mergeQueueEntry{position state} autoMergeRequest{enabledAt} headRepository{nameWithOwner} commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:50){nodes{... on CheckRun{name conclusion status detailsUrl} ... on StatusContext{context state targetUrl}}}}}}}`;
-export function norm(p){return {number:p.number,title:p.title,url:p.url,state:p.state,draft:p.isDraft,mergeable:p.mergeable,mergeState:p.mergeStateStatus,review:p.reviewDecision,head:p.headRefName,sha:p.headRefOid,base:p.baseRefName,baseSha:p.baseRefOid,headRepo:p.headRepository?.nameWithOwner,auto:!!p.autoMergeRequest,queued:p.isInMergeQueue,queueEnabled:p.isMergeQueueEnabled,queue:p.mergeQueueEntry,rollup:p.commits.nodes[0]?.commit.statusCheckRollup?.state,checks:p.commits.nodes[0]?.commit.statusCheckRollup?.contexts.nodes||[]}}
+const fields=`id number title url state isDraft mergeable mergeStateStatus reviewDecision headRefName headRefOid baseRefName baseRefOid isInMergeQueue isMergeQueueEnabled mergeQueueEntry{position state} autoMergeRequest{enabledAt} headRepository{nameWithOwner} commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:50){nodes{... on CheckRun{name conclusion status detailsUrl} ... on StatusContext{context state targetUrl}}}}}}}`;
+export function norm(p){return {id:p.id,number:p.number,title:p.title,url:p.url,state:p.state,draft:p.isDraft,mergeable:p.mergeable,mergeState:p.mergeStateStatus,review:p.reviewDecision,head:p.headRefName,sha:p.headRefOid,base:p.baseRefName,baseSha:p.baseRefOid,headRepo:p.headRepository?.nameWithOwner,auto:!!p.autoMergeRequest,queued:p.isInMergeQueue,queueEnabled:p.isMergeQueueEnabled,queue:p.mergeQueueEntry,rollup:p.commits.nodes[0]?.commit.statusCheckRollup?.state,checks:p.commits.nodes[0]?.commit.statusCheckRollup?.contexts.nodes||[]}}
 export const deps=(repo,id)=>pages(`repos/${repo}/issues/${id}/dependencies/blocked_by?per_page=100`).then(v=>v.filter(d=>d.state==='open').map(d=>({number:d.number,title:d.title,url:d.html_url})));
 function eventLinks(issue){return (issue.timelineItems?.nodes||[]).map(x=>x.subject).filter(x=>x?.__typename==='PullRequest')}
 export async function board(repo,closed=false){
@@ -46,6 +46,12 @@ export async function board(repo,closed=false){
  return {repo,default:meta.default_branch,auto:meta.allow_auto_merge,visibility:meta.visibility,issues};
 }
 export const pr=async(repo,n)=>{const [o,r]=repo.split('/');return norm((await graph(`query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){${fields}}}}`,{o,r,n})).repository.pullRequest)};
+export async function disableAutoMerge(id,request=graph){
+ if(typeof id!=='string'||!id)throw Error('Could not identify the GitHub pull request.');
+ const data=await request(`mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id}){pullRequest{id autoMergeRequest{enabledAt}}}}`,{id});
+ const p=data?.disablePullRequestAutoMerge?.pullRequest;
+ if(p?.id!==id||p.autoMergeRequest!==null)throw Error('GitHub did not confirm that auto-merge was disabled.');
+}
 const json=async(path,method,obj)=>{const args=Object.entries(obj).flatMap(([k,v])=>[typeof v==='number'?'-F':'-f',k+'='+v]);return api(path,'-X',method,...args);}
 export const status=(repo,n,id)=>json(`repos/${repo}/issues/${n}`,'PATCH',{status:id});
 export const comment=(repo,n,body)=>json(`repos/${repo}/issues/${n}/comments`,'POST',{body});
