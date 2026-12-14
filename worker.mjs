@@ -17,13 +17,15 @@ export async function cleanup(id){
  for(let n=0;n<7;n++){const d=await mac(uri+'?wait=3').catch(e=>{if(e.status===404||e.status===410)return {cleanup_confirmed:true};throw e});const s=d.session||d;if(s.cleanup_confirmed)return;await delay(700)}
  throw Error('Waiting for NoMac cleanup confirmation');
 }
-async function checkAccount(signal){
- const secrets=await mac('/secrets',{signal});
- const entries=Array.isArray(secrets)?secrets:secrets.secrets;
- if(!Array.isArray(entries)||entries.some(x=>x.delivery!=='on_request'))throw Error('Use a NoMac account without automatically installed secrets for Spectral.');
- const apple=await mac('/apple',{signal});
- const rows=apple.accounts||apple.connections||apple.issuers;
- if(apple.connected!==false&&(!Array.isArray(rows)||rows.length))throw Error('Use an unsigned NoMac account without Apple signing identities for this pilot.');
+export async function checkAccount(signal,read=mac){
+ const secrets=await read('/secrets',{signal});
+ const entries=Array.isArray(secrets)?secrets:secrets?.secrets;
+ if(!Array.isArray(entries))throw Error('Could not verify which NoMac secrets are installed automatically. No session was started.');
+ if(entries.some(x=>x?.delivery!=='on_request'))throw Error('This NoMac account installs secrets on every Mac. Use an account without auto-installed secrets for Spectral.');
+ const apple=await read('/apple',{signal});
+ const groups=['apple_accounts','identities','profiles','waiting_keys'];
+ if(!apple||groups.some(key=>!Array.isArray(apple[key])))throw Error('Could not verify NoMac signing isolation: the Apple status response was not recognized. No session was started.');
+ if(groups.some(key=>apple[key].length>0))throw Error('This NoMac account has Apple signing configured or pending. Use an unsigned NoMac account for Spectral.');
 }
 async function broker(session,repo,issue,pull){
  const temp=mkdtempSync(path.join('/tmp','sp-')), sock=path.join(temp,'mcp.sock');
