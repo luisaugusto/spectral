@@ -1,0 +1,32 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {githubError,labelWriter} from './github.mjs';
+
+const err=status=>Object.assign(Error('gh: Validation Failed (HTTP '+status+')'),{status});
+test('existing GitHub labels are reused after a Spectral restart',async()=>{
+ const calls=[];
+ const label=labelWriter(async(path)=>calls.push(['get',path]),null,async(path,method,data)=>calls.push([method,path,data]));
+ await label('org/repo',135,'Fixing Conflicts',true);
+ await label('org/repo',135,'Fixing Conflicts',true);
+ assert.deepEqual(calls,[
+  ['get','repos/org/repo/labels/Fixing%20Conflicts'],
+  ['POST','repos/org/repo/issues/135/labels',{'labels[]':'Fixing Conflicts'}],
+  ['POST','repos/org/repo/issues/135/labels',{'labels[]':'Fixing Conflicts'}],
+ ]);
+});
+test('a 422 while creating a label is accepted only if the label now exists',async()=>{
+ for(const present of [true,false]){
+  let reads=0, attaches=0;
+  const label=labelWriter(async()=>{if(++reads===1||!present)throw err(404);return {name:'Fixing Conflicts'}},null,async path=>{
+   if(path==='repos/org/repo/labels')throw err(422);
+   attaches++;
+  });
+  if(present)await label('org/repo',135,'Fixing Conflicts',true);
+  else await assert.rejects(label('org/repo',135,'Fixing Conflicts',true),{status:422});
+  assert.equal(reads,2);assert.equal(attaches,Number(present));
+ }
+});
+test('GitHub errors keep safe structured validation codes',()=>{
+ const e=githubError({stderr:'gh: Validation Failed (HTTP 422)',stdout:JSON.stringify({errors:[{resource:'Label',field:'name',code:'already_exists',message:'do not echo values'}]})});
+ assert.equal(e.status,422);assert.match(e.message,/Label name already_exists/);assert.doesNotMatch(e.message,/do not echo/);
+});

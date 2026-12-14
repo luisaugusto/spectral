@@ -2,7 +2,20 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 const exec=promisify(execFile);
 export async function cmd(bin,args,opt={}){const {stdout}=await exec(bin,args,{maxBuffer:24*1024*1024,timeout:90000,...opt});return stdout}
-export async function gh(...args){try{return await cmd('gh',args)}catch(e){throw Error(String(e.stderr||e.message).trim().slice(0,500))}}
+export function githubError(e){
+ const raw=String(e.stderr||e.message).trim();
+ const status=Number(raw.match(/\bHTTP (\d{3})\b/)?.[1])||undefined;
+ let detail='';
+ try{
+  const payload=JSON.parse(e.stdout);
+  detail=Array.isArray(payload.errors)?payload.errors.slice(0,4).map(x=>
+   typeof x==='object'&&x!==null?[x.resource,x.field,x.code].filter(v=>typeof v==='string'&&/^[\w.-]{1,60}$/.test(v)).join(' '):''
+  ).filter(Boolean).join('; '):'';
+ }catch{}
+ const err=Error(raw.slice(0,400)+(detail?' ['+detail+']':''));
+ err.status=status;return err;
+}
+export async function gh(...args){try{return await cmd('gh',args)}catch(e){throw githubError(e)}}
 export const api=async(path,...args)=>JSON.parse(await gh('api','-H','X-GitHub-Api-Version: 2026-03-10',path,...args)||'null');
 export const pages=async path=>(JSON.parse(await gh('api','--paginate','--slurp','-H','X-GitHub-Api-Version: 2026-03-10',path))).flat();
 export async function graph(query,vars={}){
@@ -36,10 +49,26 @@ export const pr=async(repo,n)=>{const [o,r]=repo.split('/');return norm((await g
 const json=async(path,method,obj)=>{const args=Object.entries(obj).flatMap(([k,v])=>[typeof v==='number'?'-F':'-f',k+'='+v]);return api(path,'-X',method,...args);}
 export const status=(repo,n,id)=>json(`repos/${repo}/issues/${n}`,'PATCH',{status:id});
 export const comment=(repo,n,body)=>json(`repos/${repo}/issues/${n}/comments`,'POST',{body});
-let known=new Set();
-export async function label(repo,n,name,add){
- const base=`repos/${repo}/issues/${n}/labels`;
- if(!add){try{await gh('api','-X','DELETE',base+'/'+encodeURIComponent(name))}catch(e){if(!e.message.includes('404'))throw e}return}
- if(!known.has(repo+name)){try{await json(`repos/${repo}/labels`,'POST',{name,color:name==='Automation Error'?'d93f42':'7354ce'})}catch(e){if(!e.message.includes('already_exists')&&!e.message.includes('already exists'))throw e}known.add(repo+name)}
- return json(base,'POST',{'labels[]':name});
+export function labelWriter(request=api,cli=gh,write=json){
+ const known=new Set();
+ return async (repo,n,name,add)=>{
+  const base=`repos/${repo}/issues/${n}/labels`;
+  const endpoint=`repos/${repo}/labels/${encodeURIComponent(name)}`;
+  if(!add){try{await cli('api','-X','DELETE',base+'/'+encodeURIComponent(name))}catch(e){if(e.status!==404)throw e}return}
+  const cacheKey=repo.toLowerCase()+'|'+name.toLowerCase();
+  if(!known.has(cacheKey)){
+   try{await request(endpoint)}catch(e){
+    if(e.status!==404)throw e;
+    try{await write(`repos/${repo}/labels`,'POST',{name,color:name==='Automation Error'?'d93f42':'7354ce'})}
+    catch(create){
+     if(create.status!==422)throw create;
+     // Another job may have created the label since our lookup. Verify before reusing it.
+     try{await request(endpoint)}catch{throw create}
+    }
+   }
+   known.add(cacheKey);
+  }
+  return write(base,'POST',{'labels[]':name});
+ };
 }
+export const label=labelWriter();
