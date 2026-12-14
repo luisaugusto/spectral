@@ -6,7 +6,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {api,pages,pr,gh,cmd} from './github.mjs';
 import {redactGitHubText} from './github-read.mjs';
-import {mac,nomacKey,sessionPath,remote,waitJob,readRemote} from './nomac.mjs';
+import {mac,nomacKey,NOMAC_LIMITS,sessionPath,remote,waitJob,readRemote} from './nomac.mjs';
 import {validateEdits,safeOutputPath,prState} from './core.mjs';
 export {nomacKey};
 const baseDir=path.dirname(fileURLToPath(import.meta.url)), checkout='/tmp/spectral-checkout';
@@ -36,7 +36,7 @@ async function broker(session,repo,issue,pull){
  await new Promise((ok,bad)=>{server.once('error',bad);server.listen(sock,ok)});
  return {sock,close(){for(const s of clients)s.destroy();server.close();rmSync(temp,{recursive:true,force:true})}};
 }
-export const sessionOptions=job=>({method:'POST',key:job.id,body:{limits:{max_duration_seconds:1800,idle_timeout_seconds:420,spend_cap_microunits:'650000'},access:{drive:'none',prompts:'ask'}}});
+export const sessionOptions=job=>({method:'POST',key:job.id,body:{limits:NOMAC_LIMITS,access:{drive:'none',prompts:'ask'}}});
 async function allocate(job,signal,track){
  let d;
  const args=sessionOptions(job);

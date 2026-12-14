@@ -4,7 +4,7 @@ const col=['Backlog','Todo','In progress','In review','Done'], colors=['','todo'
 const names={todo:'Move to Todo',design:'Start Design',implement:'Implement','fix-checks':'Fix Failing Checks','fix-conflicts':'Fix Conflicts','fix-both':'Fix Checks & Conflicts',ready:'Merge when Ready','disable-auto':'Disable auto-merge',merge:'Merge',queue:'Add to Merge Queue','not-planned':'Close as Not Planned',duplicate:'Close as Duplicate'};
 const jobsLabels={design:'Design in progress',implement:'Implementing','fix-checks':'Fixing checks','fix-conflicts':'Fixing conflicts','fix-both':'Fixing checks and conflicts'};
 const activeLabels=['design pending','implementing','Fixing Conflicts','Fixing Signals','Fixing Conflicts and Signals'];
-let data,repo,token,lastPayload,loading=false,seq=0,refreshPending=false;
+let data,repo,token,nomacLimits,lastPayload,loading=false,seq=0,refreshPending=false;
 let menuAnchor=null, trackedPR=null;
 const submissions=new Map();
 const activeJobs=()=>[...submissions.values()].filter(j=>j.repo===data?.repo).concat((data?.jobs||[]).filter(j=>j.state==='running'));
@@ -141,7 +141,8 @@ async function act(kind,i,p,duplicate,anchor,confirmed=false){
  if(isJob&&activeJobs().some(j=>j.issue===i.number||(p&&j.pr===p.number)))return;
  const paid=isJob&&repo!=='demo/spectral';
  if(!confirmed&&(paid||['merge','ready','queue','not-planned'].includes(kind))){
- const msg=paid?'No job is running yet. Start a paid NoMac session? The pilot caps it at 30 minutes and $0.65.':names[kind]+' for '+(p?'PR #'+p.number:'issue #'+i.number)+'?';
+ if(paid&&!nomacLimits){notice('Could not verify the NoMac spending limit. Refresh before starting a job.',true);return;}
+ const msg=paid?'No job is running yet. Start a paid NoMac session? The limits are '+nomacLimits.max_duration_seconds/60+' minutes and '+new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(Number(nomacLimits.spend_cap_microunits)/1e6)+'.':names[kind]+' for '+(p?'PR #'+p.number:'issue #'+i.number)+'?';
  confirmInline(anchor,names[kind],msg,()=>act(kind,i,p,duplicate,null,true),paid);return;
  }
  const runningRepo=repo;
@@ -213,4 +214,4 @@ async function load(force=false){
 }
 $('repos').addEventListener('submit',e=>{e.preventDefault();repo=$('repo').value.trim();dialog.close();notice('Loading repository…');load(true).then(()=>{if(data?.repo.toLowerCase()===repo.toLowerCase())notice('')})});
 $('search').addEventListener('input',()=>draw());$('closed').addEventListener('change',()=>load(true));$('refresh').addEventListener('click',()=>{notice('');load(true)});
-(async()=>{try{const c=await req('/api/config');token=c.token;repo=c.default;$('repo').value=repo;const dl=$('repo-list');const add=s=>{const o=el('option');o.value=s;dl.append(o)};add('demo/spectral');await load();req('/api/repos').then(x=>x.forEach(add)).catch(()=>{});setInterval(()=>{if(!dialog.open&&(!menuOpen()||trackedPR)&&!document.hidden)load()},6500)}catch(e){notice(e.message,true)}})();
+(async()=>{try{const c=await req('/api/config');token=c.token;nomacLimits=c.nomacLimits;repo=c.default;$('repo').value=repo;const dl=$('repo-list');const add=s=>{const o=el('option');o.value=s;dl.append(o)};add('demo/spectral');await load();req('/api/repos').then(x=>x.forEach(add)).catch(()=>{});setInterval(()=>{if(!dialog.open&&(!menuOpen()||trackedPR)&&!document.hidden)load()},6500)}catch(e){notice(e.message,true)}})();

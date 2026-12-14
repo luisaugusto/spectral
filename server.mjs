@@ -7,6 +7,7 @@ import {api,pages,gh,board,pr,status,comment,label,deps,disableAutoMerge} from '
 import {JOBS,validRepo,issueActions,statusName,prState} from './core.mjs';
 import {sample} from './demo.mjs';
 import {execute,cleanup,nomacKey} from './worker.mjs';
+import {NOMAC_LIMITS} from './nomac.mjs';
 const root=path.dirname(fileURLToPath(import.meta.url)), dir=path.resolve(process.env.SPECTRAL_DATA||path.join(root,'.spectral'));
 mkdirSync(dir,{recursive:true,mode:0o700});
 const file=path.join(dir,'state.json'), live=new Set((process.env.SPECTRAL_LIVE_REPOS||'').toLowerCase().split(',').map(x=>x.trim()).filter(validRepo));
@@ -142,7 +143,7 @@ const listener=http.createServer(async(req,res)=>{
  const u=new URL(req.url,'http://'+host+':'+port);
  if(req.method==='POST'&&(req.headers.origin!=='http://'+host+':'+port||req.headers['x-spectral-token']!==token||req.headers['content-type']!=='application/json'))return out(403,{error:'Only this local Spectral tab can make changes.'});
  if(req.method==='GET'&&assets[u.pathname]){const [f,m]=assets[u.pathname];res.writeHead(200,{...headers,'Content-Type':m});res.end(readFileSync(path.join(root,'public',f)));return}
- if(req.method==='GET'&&u.pathname==='/api/config')return out(200,{token,default:defaultRepo()});
+ if(req.method==='GET'&&u.pathname==='/api/config')return out(200,{token,default:defaultRepo(),nomacLimits:NOMAC_LIMITS});
  if(req.method==='GET'&&u.pathname==='/api/repos'){
  const names=await pages('user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member');return out(200,names.map(r=>r.full_name).filter(validRepo))}
  if(req.method==='GET'&&u.pathname==='/api/board'){

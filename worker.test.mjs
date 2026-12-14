@@ -19,7 +19,7 @@ test('NoMac session start sends the spend cap as a string and keeps existing lim
  const request=sessionOptions({id:'test-job'});
  assert.equal(request.key,'test-job');
  assert.deepEqual(JSON.parse(JSON.stringify(request.body)),{
-  limits:{max_duration_seconds:1800,idle_timeout_seconds:420,spend_cap_microunits:'650000'},
+  limits:{max_duration_seconds:1800,idle_timeout_seconds:420,spend_cap_microunits:'3000000'},
   access:{drive:'none',prompts:'ask'},
  });
 });

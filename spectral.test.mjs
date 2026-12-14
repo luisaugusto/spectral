@@ -28,8 +28,9 @@ test('HTTP: sample dependency gate, combined repair, queue lock, CSRF, design an
  const server=spawn(process.execPath,['server.mjs'],{env:{...process.env,PORT:String(port),SPECTRAL_DATA:dir,SPECTRAL_LIVE_REPOS:''},stdio:['ignore','pipe','inherit']});
  try{
  await Promise.race([once(server.stdout,'data'),sleep(1500)]);
- const {token,default:initial}=await (await fetch(origin+'/api/config')).json();
+ const {token,default:initial,nomacLimits}=await (await fetch(origin+'/api/config')).json();
  assert.equal(initial,'demo/spectral');
+ assert.equal(nomacLimits.spend_cap_microunits,'3000000');assert.equal(nomacLimits.max_duration_seconds,1800);
  writeFileSync(dir+'/preferences.json',JSON.stringify({defaultRepository:'sample/projects'}));
  assert.equal((await (await fetch(origin+'/api/config')).json()).default,'sample/projects');
  const post=async (data,site=origin)=>fetch(origin+'/api/action',{method:'POST',headers:{'content-type':'application/json',origin:site,'x-spectral-token':token},body:JSON.stringify({repo:'demo/spectral',...data})});
