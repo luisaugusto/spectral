@@ -1,0 +1,3 @@
+.spectral/
+.env*
+!.env.example

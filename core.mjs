@@ -1,0 +1,22 @@
+export const columns=['Backlog','Todo','In progress','In review','Done'];
+export const statusName=i=>i.state==='closed'?'Done':(columns.includes(i.status?.name)?i.status.name:'Backlog');
+export const JOBS={'design':'design pending','implement':'implementing','fix-checks':'Fixing Signals','fix-conflicts':'Fixing Conflicts','fix-both':'Fixing Conflicts and Signals'};
+export function prState(p){
+ const conflict=p.mergeable==='CONFLICTING', failed=p.rollup==='FAILURE'||p.rollup==='ERROR', running=p.rollup==='PENDING'||p.rollup==='EXPECTED';
+ const merge=!p.draft&&p.mergeable==='MERGEABLE'&&['CLEAN','HAS_HOOKS'].includes(p.mergeState)&&!failed&&!running&&p.review!=='REVIEW_REQUIRED'&&p.review!=='CHANGES_REQUESTED';
+ return {conflict,failed,running,merge,repair:conflict&&failed?'fix-both':conflict?'fix-conflicts':failed?'fix-checks':null};
+}
+export function issueActions(i,busy){
+ if(busy||i.state==='closed')return [];
+ if(statusName(i)==='Backlog')return i.blockKnown&&!i.blockers.length?['todo']:[];
+ if(['Todo','In progress'].includes(statusName(i))&&!i.prs.some(p=>p.state==='OPEN')&&!i.labels.some(l=>Object.values(JOBS).includes(l.name)))return ['design','implement'];
+ return [];
+}
+export const validRepo=v=>typeof v==='string'&&/^[\w][\w.-]*\/[\w][\w.-]*$/.test(v);
+export const safeOutputPath=p=>typeof p==='string'&&/^\.spectral\/[a-zA-Z0-9_-]+\.(png|jpg|txt|patch)$/.test(p);
+export function validateEdits(entries){
+ if(!entries.length)throw Error('No source changes were returned.');
+ for(const e of entries){
+  if(e.split('/').some(s=>s==='..'||s==='.git')||/^\.github\/(workflows|actions)(\/|$)/i.test(e)||/(^|\/)(?:\.gitmodules|\.gitattributes|\.spectral)(\/|$)/i.test(e))throw Error('Protected path requires manual review: '+e);
+ }
+}

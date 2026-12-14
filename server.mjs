@@ -1,0 +1,164 @@
+import http from 'node:http';
+import {readFileSync,mkdirSync,writeFileSync,renameSync,existsSync} from 'node:fs';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {randomUUID} from 'node:crypto';
+import {api,pages,gh,board,pr,status,comment,label,deps} from './github.mjs';
+import {JOBS,validRepo,issueActions,statusName,prState} from './core.mjs';
+import {sample} from './demo.mjs';
+import {execute,cleanup,nomacKey} from './worker.mjs';
+const root=path.dirname(fileURLToPath(import.meta.url)), dir=path.resolve(process.env.SPECTRAL_DATA||path.join(root,'.spectral'));
+mkdirSync(dir,{recursive:true,mode:0o700});
+const file=path.join(dir,'state.json'), live=new Set((process.env.SPECTRAL_LIVE_REPOS||'').toLowerCase().split(',').map(x=>x.trim()).filter(validRepo));
+let db=existsSync(file)?JSON.parse(readFileSync(file,'utf8')):{demo:sample(),jobs:[]};
+const token=randomUUID(); const cached=new Map(), active=new Map(), gates=new Set();
+function save(){writeFileSync(file+'.tmp',JSON.stringify(db),{mode:0o600});renameSync(file+'.tmp',file)}
+const demoID='demo/spectral', isDemo=r=>r===demoID;
+const isLive=r=>live.has(r.toLowerCase());
+const busy=(r,n,p)=>db.jobs.some(j=>j.repo===r&&j.state==='running'&&(j.issue===n||(p&&j.pr===p)));
+const fail=e=>String(e?.message||e).replace(/(?:https:\/\/[^\s]+\?[^\s]+|(?:nmk_|gh[pousr]_)[A-Za-z0-9_]+)/g,'[redacted]').slice(0,420);
+async function getBoard(repo,closed,force=false){
+ if(isDemo(repo))return db.demo;
+ const k=repo+':'+closed;
+ if(force||!cached.has(k)||Date.now()-cached.get(k).time>22000){
+ const v={time:Date.now(),promise:board(repo,closed)};cached.set(k,v);
+ try{return await v.promise}catch(e){if(cached.get(k)===v)cached.delete(k);throw e}
+ }
+ return cached.get(k).promise;
+}
+const flush=repo=>{for(const k of cached.keys())if(k.startsWith(repo+':'))cached.delete(k)};
+function decorate(b){return {...b,writable:isDemo(b.repo)||isLive(b.repo),workerReady:isDemo(b.repo)||!!nomacKey(),jobs:db.jobs.filter(j=>j.repo===b.repo).slice(-40).map(({session,issue,pr,kind,state,id,note,shots,started})=>({issue,pr,kind,state,id,note,shots,started}))}}
+async function finish(j,ctx,controller){
+ const demo=isDemo(j.repo); const event=s=>{j.note=s;save()};
+ let result;
+ try{
+ if(demo){
+ await new Promise((ok,bad)=>{const t=setTimeout(ok,2200);controller.signal.addEventListener('abort',()=>{clearTimeout(t);bad(Error('Canceled'))},{once:true})});
+ const i=db.demo.issues.find(i=>i.number===j.issue),p=i.prs.find(p=>p.number===j.pr);
+ if(j.kind==='design'){i.labels=i.labels.filter(l=>l.name!=='design ready');i.labels.push({name:'design ready',color:'2D9E87'});result={note:'Design ready. Suggested approach: show the most recent activity first; group older entries by day.'}}
+ else if(j.kind==='implement'){i.status.name='In review';i.prs.push({number:100+j.issue,title:'Implement '+i.title,state:'OPEN',mergeable:'MERGEABLE',mergeState:'BLOCKED',rollup:'PENDING'})}
+ else if(p){p.mergeable='MERGEABLE';p.mergeState='BLOCKED';p.rollup='PENDING'}
+ }else{
+ await label(j.repo,j.issue,JOBS[j.kind],true);
+ if(j.kind==='design')await label(j.repo,j.issue,'design ready',false);
+ await label(j.repo,j.issue,'Automation Error',false);
+ if(!j.pr)await status(j.repo,j.issue,'In progress');
+ result=await execute(j,ctx,dir,controller.signal,event,s=>{j.session=s;save()});
+ if(j.kind==='design'){await comment(j.repo,j.issue,result.comment);await label(j.repo,j.issue,'design ready',true)}
+ }
+ j.shots=result?.shots||[];j.state='complete';j.note=result?.note||'Complete. GitHub checks may still be running.';
+ }catch(e){
+ j.state=controller.signal.aborted?'canceled':'failed';j.note=fail(e);
+ if(demo){if(j.state==='failed')db.demo.issues.find(i=>i.number===j.issue).labels.push({name:'Automation Error',color:'D85D68'})}
+ else if(j.state==='failed'){
+ const body='### Spectral: '+j.kind+' did not complete\n\n'+j.note+'\n\nOpen the issue in Spectral to review the run and retry. Run ID: `'+j.id+'`.';
+ const outcomes=await Promise.allSettled([label(j.repo,j.issue,'Automation Error',true),comment(j.repo,j.issue,body)]);
+ if(outcomes.some(x=>x.status==='rejected'))j.note+=' GitHub error reporting also failed.';
+ }
+ }finally{
+ if(!demo){
+ try{await label(j.repo,j.issue,JOBS[j.kind],false)}catch{j.note+=' Could not clear the running label.'}
+ if(j.session){try{await cleanup(j.session);j.session=null}catch{j.note+=' NoMac stop could not be confirmed. Check your NoMac dashboard; the session has a time and spend cap.'}}
+ }
+ active.delete(j.id);flush(j.repo);save();
+ }
+}
+async function action(x){
+ let {repo,issue:n,kind,pr:pnum,sha,duplicate}=x;
+ if(!validRepo(repo)||!Number.isSafeInteger(n)||n<1)throw Error('Choose an issue.');
+ if(!isDemo(repo)&&!isLive(repo))throw Error('This repository is read-only. Enable it explicitly before making changes.');
+ const gate=repo+':'+n,pg=repo+':pr:'+pnum;
+ if(gates.has(gate)||(pnum&&gates.has(pg)))throw Error('Another action is already being checked.');
+ gates.add(gate);if(pnum)gates.add(pg);
+ try{
+ const demo=isDemo(repo); const b=await getBoard(repo,false,!demo);
+ const i=b.issues.find(i=>i.number===n);
+ if(!i||i.state==='closed')throw Error('Issue is no longer open.');
+ if(busy(repo,n,pnum))throw Error('A job is already running on this issue or PR.');
+ const p=i.prs.find(p=>p.number===pnum&&p.state==='OPEN');
+ let actual=p;
+ if(p&&!demo){
+ if(new URL(p.url).pathname.toLowerCase().split('/pull/')[0]!=='/'+repo.toLowerCase())throw Error('Open cross-repository pull requests on GitHub.');
+ actual=await pr(repo,pnum);if(actual.state!=='OPEN'||!sha||actual.sha!==sha)throw Error('This PR changed. Refresh and try again.');
+ }
+ if(pnum&&(!actual||actual.queued))throw Error('Queued or unlinked pull requests cannot be changed here.');
+ if(kind==='todo'){
+ if(statusName(i)!=='Backlog'||(demo?i.blockers:await deps(repo,n)).length)throw Error('Resolve blocking issues first.');
+ if(demo)i.status.name='Todo';else if((await status(repo,n,'Todo')).status?.name!=='Todo')throw Error('GitHub did not accept the Todo status.');
+ }else if(kind==='not-planned'||kind==='duplicate'){
+ if(kind==='duplicate'&&(!Number.isSafeInteger(duplicate)||duplicate<1||duplicate===n))throw Error('Enter the original issue number.');
+ if(demo){i.state='closed';i.reason=kind}
+ else if(kind==='duplicate'){
+ const a=await api(`repos/${repo}/issues/${n}`),d=await api(`repos/${repo}/issues/${duplicate}`);
+ if(d.pull_request)throw Error('Choose an original issue, not a pull request.');
+ await gh('issue','close',String(n),'-R',repo,'--duplicate-of',String(duplicate));
+ }else await gh('issue','close',String(n),'-R',repo,'--reason','not planned');
+ }else if(['merge','ready','queue'].includes(kind)){
+ if(!actual||actual.draft)throw Error('This PR is not ready for review.');
+ const s=prState(actual);
+ if(kind==='merge'&&(!s.merge||actual.queueEnabled))throw Error('GitHub is not ready to merge this PR directly.');
+ if(kind==='ready'&&(!b.auto||actual.auto||actual.queueEnabled||s.merge))throw Error('Auto-merge is not available right now.');
+ if(kind==='queue'&&!actual.queueEnabled)throw Error('This branch has no merge queue.');
+ if(demo){if(kind==='merge'){actual.state='MERGED';if(!i.prs.some(p=>p.state==='OPEN'))i.state='closed'}else if(kind==='queue'){actual.queued=true;actual.queue={state:'QUEUED'}}else actual.auto=true}
+ else{
+ const meta=await api(`repos/${repo}`);
+ const flags=kind==='queue'?[]:[meta.allow_squash_merge?'--squash':meta.allow_merge_commit?'--merge':'--rebase'];
+ if(kind==='ready')flags.push('--auto');
+ await gh('pr','merge',String(pnum),'-R',repo,'--match-head-commit',actual.sha,...flags);
+ }
+ }else if(Object.hasOwn(JOBS,kind)){
+ if(kind.startsWith('fix-')&&(!actual||actual.draft||prState(actual).repair!==kind||(!demo&&actual.headRepo?.toLowerCase()!==repo.toLowerCase())))throw Error('That repair is not available for this PR.');
+ if(!kind.startsWith('fix-')&&!issueActions(i,false).includes(kind))throw Error('That issue action is no longer available.');
+ if(!demo&&!nomacKey())throw Error('Connect NoMac before starting a real job. See setup in the README.');
+ if(db.jobs.some(j=>!isDemo(j.repo)&&j.state==='running')&&!demo)throw Error('One live NoMac job can run at a time in this preview.');
+ const j={repo,issue:n,pr:pnum,kind,id:randomUUID(),state:'running',started:new Date().toISOString(),note:'Starting…'};
+ const controller=new AbortController();db.jobs.push(j);save();active.set(j.id,controller);
+ if(demo&&!pnum)i.status.name='In progress';
+ void finish(j,{board:b,pr:actual},controller);
+ return {job:j.id};
+ }else throw Error('Unknown action.');
+ save();flush(repo);return {ok:true};
+ }finally{gates.delete(gate);if(pnum)gates.delete(pg)}
+}
+const host='127.0.0.1',port=Number(process.env.PORT||4317);
+const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"};
+const assets={'/':['index.html','text/html'], '/board.js':['board.js','text/javascript'], '/style.css':['style.css','text/css']};
+async function body(req){let s='';for await(const c of req){s+=c;if(s.length>12000)throw Error('Request too large.')}return JSON.parse(s||'{}')}
+const listener=http.createServer(async(req,res)=>{
+ function out(c,data){res.writeHead(c,{...headers,'Content-Type':'application/json'});res.end(JSON.stringify(data))}
+ try{
+ if(req.headers.host!==host+':'+port)return out(403,{error:'Open Spectral at its local address.'});
+ const u=new URL(req.url,'http://'+host+':'+port);
+ if(req.method==='POST'&&(req.headers.origin!=='http://'+host+':'+port||req.headers['x-spectral-token']!==token||req.headers['content-type']!=='application/json'))return out(403,{error:'Only this local Spectral tab can make changes.'});
+ if(req.method==='GET'&&assets[u.pathname]){const [f,m]=assets[u.pathname];res.writeHead(200,{...headers,'Content-Type':m});res.end(readFileSync(path.join(root,'public',f)));return}
+ if(req.method==='GET'&&u.pathname==='/api/config')return out(200,{token,default:live.values().next().value||demoID});
+ if(req.method==='GET'&&u.pathname==='/api/repos'){
+ const names=await pages('user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member');return out(200,names.map(r=>r.full_name).filter(validRepo))}
+ if(req.method==='GET'&&u.pathname==='/api/board'){
+ const repo=u.searchParams.get('repo')||demoID;if(!validRepo(repo))throw Error('Enter owner/repository.');
+ return out(200,decorate(await getBoard(repo,u.searchParams.get('closed')==='1',u.searchParams.get('fresh')==='1')))}
+ if(req.method==='GET'&&/^\/artifact\/[0-9a-f-]{36}\/[a-zA-Z0-9_-]+\.(png|jpg)$/.test(u.pathname)){
+ const [, ,id,f]=u.pathname.split('/');const j=db.jobs.find(j=>j.id===id);
+ if(!j?.shots?.includes(f))return out(404,{error:'No screenshot.'});
+ res.writeHead(200,{...headers,'Content-Type':f.endsWith('.png')?'image/png':'image/jpeg'});res.end(readFileSync(path.join(dir,'runs',id,f)));return;
+ }
+ if(req.method==='POST'&&u.pathname==='/api/action')return out(200,await action(await body(req)));
+ if(req.method==='POST'&&u.pathname==='/api/cancel'){
+ const {id}=await body(req),c=active.get(id);if(!c)throw Error('No active job.');c.abort();return out(200,{ok:true});
+ }
+ return out(404,{error:'Not found.'});
+ }catch(e){if(!res.headersSent)out(400,{error:fail(e)});else res.destroy();}
+});
+listener.listen(port,host,()=>console.log('Spectral: http://'+host+':'+port));
+async function recover(){
+ for(const j of db.jobs.filter(j=>j.state==='running'||j.session)){
+ if(j.state==='running'){j.state='failed';j.note='Spectral restarted during this job. Recheck GitHub before retrying.'}
+ if(!isDemo(j.repo)&&isLive(j.repo)){
+ if(j.session){try{await cleanup(j.session);j.session=null}catch{j.note+=' NoMac stop unconfirmed.'}}
+ try{await label(j.repo,j.issue,JOBS[j.kind],false)}catch{}
+ }
+ save();
+ }
+}
+void recover();
+for(const sig of ['SIGTERM','SIGINT'])process.on(sig,()=>{for(const c of active.values())c.abort();listener.close();const wait=setInterval(()=>{if(!active.size){clearInterval(wait);process.exit()}},250);setTimeout(()=>process.exit(1),30000).unref()});

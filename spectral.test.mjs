@@ -1,0 +1,48 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {once} from 'node:events';
+import {issueActions,prState,validateEdits,safeOutputPath} from './core.mjs';
+import {sample} from './demo.mjs';
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+test('eligible issue promotes; open dependencies prevent promotion',()=>{
+ const d=sample();assert.deepEqual(issueActions(d.issues[0],false),['todo']);assert.deepEqual(issueActions(d.issues[1],false),[]);
+ assert.deepEqual(issueActions(d.issues[2],false),['design','implement']);assert.deepEqual(issueActions(d.issues[2],true),[]);
+});
+test('checks and conflicts are independent and resolve in a single job',()=>{
+ const [one,both]=sample().issues.find(x=>x.number===28).prs;
+ assert.equal(prState(one).merge,true);assert.equal(prState(both).repair,'fix-both');
+ assert.equal(prState({...one,review:'REVIEW_REQUIRED'}).merge,false);
+});
+test('protected source paths are not publishable',()=>{
+ assert.throws(()=>validateEdits(['.github/workflows/test.yml']),/Protected/);
+ assert.throws(()=>validateEdits(['.gitmodules']),/Protected/);
+ assert.doesNotThrow(()=>validateEdits(['Sources/App.swift','Tests/AppTests.swift']));
+ assert.equal(safeOutputPath('.spectral/after.png'),true);assert.equal(safeOutputPath('.spectral/../secret.png'),false);
+});
+test('HTTP: sample dependency gate, combined repair, queue lock, CSRF, design and implementation',{timeout:18000},async()=>{
+ const port=4478,origin='http://127.0.0.1:'+port;
+ const dir=mkdtempSync(tmpdir()+'/spectral-test-');
+ const server=spawn(process.execPath,['server.mjs'],{env:{...process.env,PORT:String(port),SPECTRAL_DATA:dir,SPECTRAL_LIVE_REPOS:''},stdio:['ignore','pipe','inherit']});
+ try{
+ await Promise.race([once(server.stdout,'data'),sleep(1500)]);
+ const {token}=await (await fetch(origin+'/api/config')).json();
+ const post=async (data,site=origin)=>fetch(origin+'/api/action',{method:'POST',headers:{'content-type':'application/json',origin:site,'x-spectral-token':token},body:JSON.stringify({repo:'demo/spectral',...data})});
+ const load=async()=> (await (await fetch(origin+'/api/board')).json());
+ const wait=async id=>{for(let k=0;k<30;k++){const b=await load();const j=b.jobs.find(j=>j.id===id);if(j?.state!=='running')return {b,j};await sleep(120)}throw Error('Timed out')};
+ assert.equal((await post({issue:42,kind:'todo'},'https://invalid.example')).status,403);
+ assert.equal((await post({issue:45,kind:'todo'})).status,400);
+ assert.equal((await post({issue:30,pr:85,kind:'fix-checks'})).status,400);
+ assert.equal((await post({issue:42,kind:'todo'})).status,200);
+ const started=await (await post({issue:28,pr:82,kind:'fix-both'})).json();
+ assert.ok(started.job);assert.equal((await post({issue:28,pr:81,kind:'merge'})).status,400);
+ let end=await wait(started.job);assert.equal(end.j.state,'complete');assert.equal(end.b.issues.find(i=>i.number===28).prs[1].rollup,'PENDING');
+ let step=await (await post({issue:42,kind:'design'})).json();end=await wait(step.job);assert.ok(end.b.issues.find(i=>i.number===42).labels.some(l=>l.name==='design ready'));
+ step=await (await post({issue:42,kind:'implement'})).json();end=await wait(step.job);const issue=end.b.issues.find(i=>i.number===42);assert.equal(issue.status.name,'In review');assert.equal(issue.prs.length,1);
+ assert.equal((await post({issue:42,pr:142,kind:'ready'})).status,200);
+ assert.equal((await load()).issues.find(i=>i.number===42).prs[0].auto,true);
+ assert.equal((await load()).issues.find(i=>i.number===30).prs[0].queue.position,2);
+ }finally{server.kill('SIGTERM');await once(server,'exit');rmSync(dir,{recursive:true,force:true})}
+});
