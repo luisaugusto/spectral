@@ -40,7 +40,11 @@ test('HTTP: sample dependency gate, combined repair, queue lock, CSRF, design an
  assert.equal((await post({issue:30,pr:85,kind:'fix-checks'})).status,400);
  assert.equal((await post({issue:42,kind:'todo'})).status,200);
  const started=await (await post({issue:28,pr:82,kind:'fix-both'})).json();
- assert.ok(started.job);assert.equal((await post({issue:28,pr:81,kind:'merge'})).status,400);
+ assert.ok(started.job);
+ assert.deepEqual({id:started.run.id,state:started.run.state,kind:started.run.kind,pr:started.run.pr},{id:started.job,state:'running',kind:'fix-both',pr:82});
+ const duplicate=await post({issue:28,pr:82,kind:'fix-both'});
+ assert.equal(duplicate.status,400);assert.match((await duplicate.json()).error,/already running/);
+ assert.equal((await post({issue:28,pr:81,kind:'merge'})).status,400);
  let end=await wait(started.job);assert.equal(end.j.state,'complete');assert.equal(end.b.issues.find(i=>i.number===28).prs[1].rollup,'PENDING');
  let step=await (await post({issue:42,kind:'design'})).json();end=await wait(step.job);assert.ok(end.b.issues.find(i=>i.number===42).labels.some(l=>l.name==='design ready'));
  step=await (await post({issue:42,kind:'implement'})).json();end=await wait(step.job);const issue=end.b.issues.find(i=>i.number===42);assert.equal(issue.status.name,'In review');assert.equal(issue.prs.length,1);

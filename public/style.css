@@ -14,3 +14,4 @@ dialog{width:min(410px,calc(100vw - 30px));max-height:85vh;overflow:auto;backgro
 .dropdown .menu>button:not(:disabled):hover,.dropdown .menu>button:focus-visible{background:#3d2d52;border-color:#59416f}
 .dropdown .menu .quiet{color:var(--muted)}
 .dropdown-note{color:var(--muted);font-size:12px}
+.job-progress{font-size:12px;line-height:1.45;overflow-wrap:anywhere}

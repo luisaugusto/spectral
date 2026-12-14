@@ -34,7 +34,8 @@ async function getBoard(repo,closed,force=false){
  return cached.get(k).promise;
 }
 const flush=repo=>{for(const k of cached.keys())if(k.startsWith(repo+':'))cached.delete(k)};
-function decorate(b){return {...b,writable:isDemo(b.repo)||isLive(b.repo),workerReady:isDemo(b.repo)||!!nomacKey(),jobs:db.jobs.filter(j=>j.repo===b.repo).slice(-40).map(({session,issue,pr,kind,state,id,note,shots,started})=>({issue,pr,kind,state,id,note,shots,started}))}}
+const describeJob=({issue,pr,kind,state,id,note,shots,started})=>({issue,pr,kind,state,id,note,shots,started});
+function decorate(b){return {...b,writable:isDemo(b.repo)||isLive(b.repo),workerReady:isDemo(b.repo)||!!nomacKey(),jobs:db.jobs.filter(j=>j.repo===b.repo).slice(-40).map(describeJob)}}
 async function finish(j,ctx,controller){
  const demo=isDemo(j.repo); const event=s=>{j.note=s;save()};
  let result;
@@ -122,7 +123,7 @@ async function action(x){
  const controller=new AbortController();db.jobs.push(j);save();active.set(j.id,controller);
  if(demo&&!pnum)i.status.name='In progress';
  void finish(j,{board:b,pr:actual},controller);
- return {job:j.id};
+ return {job:j.id,run:describeJob(j)};
  }else throw Error('Unknown action.');
  save();flush(repo);return {ok:true};
  }finally{gates.delete(gate);if(pnum)gates.delete(pg)}
