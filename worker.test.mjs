@@ -2,21 +2,15 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {checkAccount} from './worker.mjs';
 
-const unsigned={apple_accounts:[],identities:[],profiles:[],waiting_keys:[]};
-const fixture=(apple,secrets={secrets:[]})=>async path=>{
- if(path==='/apple')return apple;
- if(path==='/secrets')return secrets;
- assert.fail('Preflight must not allocate a session');
+const fixture=secrets=>async path=>{
+ assert.equal(path,'/secrets','Preflight must not check Apple signing or allocate a session');
+ return secrets;
 };
-test('NoMac production response confirms an unsigned account',async()=>{
- await checkAccount(undefined,fixture(unsigned));
- await checkAccount(undefined,fixture(unsigned,{secrets:[{delivery:'on_request'}]}));
+test('NoMac preflight no longer checks Apple signing and permits on-request secrets',async()=>{
+ await checkAccount(undefined,fixture({secrets:[]}));
+ await checkAccount(undefined,fixture({secrets:[{delivery:'on_request'}]}));
 });
-test('NoMac preflight still blocks signing, automatic secrets, and unknown status',async()=>{
- for(const k of Object.keys(unsigned)){
-  await assert.rejects(checkAccount(undefined,fixture({...unsigned,[k]:[{}]})),/signing configured or pending/);
- }
- await assert.rejects(checkAccount(undefined,fixture({})),/response was not recognized/);
- await assert.rejects(checkAccount(undefined,fixture(unsigned,{secrets:[{delivery:'every_mac'}]})),/installs secrets on every Mac/);
- await assert.rejects(checkAccount(undefined,fixture(unsigned,{})),/Could not verify which NoMac secrets/);
+test('NoMac preflight still blocks automatically installed secrets and unknown secret status',async()=>{
+ await assert.rejects(checkAccount(undefined,fixture({secrets:[{delivery:'every_mac'}]})),/installs secrets on every Mac/);
+ await assert.rejects(checkAccount(undefined,fixture({})),/Could not verify which NoMac secrets/);
 });
