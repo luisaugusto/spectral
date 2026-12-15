@@ -8,6 +8,7 @@ import {JOBS,validRepo,issueActions,statusName,prState,staleJobLabels,canQueue,c
 import {loadFeedback,feedbackDigest} from './review-feedback.mjs';
 import {sample} from './demo.mjs';
 import {publishScreenshots} from './screenshot-delivery.mjs';
+import {findDesignReferences} from './design-references.mjs';
 import {redactGitHubText} from './github-read.mjs';
 import {updateJobProgress} from './job-progress.mjs';
 import {execute,cleanup,nomacKey,readReview,approveReview,NOMAC_QUEUE_SECONDS} from './worker.mjs';
@@ -142,9 +143,10 @@ async function finish(j,ctx,controller){
   if(!j.pr)await status(j.repo,item.number,'In progress');
  }
  flush(j.repo);
+ const designReferences=findDesignReferences(j,db.jobs);
  result=await execute(j,ctx,dir,controller.signal,event,s=>{j.session=s;save()},detail=>{
   const p=j.progress??={};if(updateJobProgress(p,detail))save();
- });
+ },designReferences);
  if(result.opened&&numbers.length>1)result.note+=await markBatchInReview(j);
  if(j.kind==='design'){
   controller.signal.throwIfAborted();
