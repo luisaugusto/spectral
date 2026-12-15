@@ -1,5 +1,10 @@
 export const columns=['Backlog','Todo','In progress','In review','Done'];
 export const statusName=i=>i.state==='closed'?'Done':(columns.includes(i.status?.name)?i.status.name:'Backlog');
+export const DONE_LIMIT=10;
+export const recentDone=issues=>issues.filter(i=>statusName(i)==='Done').sort((a,b)=>
+ (Date.parse(b.updatedAt)||0)-(Date.parse(a.updatedAt)||0)||b.number-a.number).slice(0,DONE_LIMIT);
+export const closedIssuesUrl=repo=>validRepo(repo)&&repo!=='demo/spectral'?
+ 'https://github.com/'+repo+'/issues?q='+encodeURIComponent('is:issue is:closed sort:updated-desc'):null;
 export const JOBS={'design':'design pending','implement':'implementing','fix-checks':'Fixing Signals','fix-conflicts':'Fixing Conflicts','fix-both':'Fixing Conflicts and Signals','fix-comments':'Addressing Review Comments','fix-checks-comments':'Fixing Checks and Review Comments','fix-conflicts-comments':'Fixing Conflicts and Review Comments','fix-all':'Fixing Checks, Conflicts and Review Comments'};
 const transientJobLabels=new Set(['automation error',...Object.values(JOBS).map(n=>n.toLowerCase())]);
 export const staleJobLabels=(labels,kind)=>labels.map(l=>l.name).filter(name=>transientJobLabels.has(name.toLowerCase())||(kind==='design'&&name.toLowerCase()==='design ready'));

@@ -173,7 +173,7 @@ async function action(x){
  if(demo)i.status.name='Todo';else if((await status(repo,n,'Todo')).status?.name!=='Todo')throw Error('GitHub did not accept the Todo status.');
  }else if(kind==='not-planned'||kind==='duplicate'){
  if(kind==='duplicate'&&(!Number.isSafeInteger(duplicate)||duplicate<1||duplicate===n))throw Error('Enter the original issue number.');
- if(demo){i.state='closed';i.reason=kind}
+ if(demo){i.state='closed';i.reason=kind;i.updatedAt=new Date().toISOString()}
  else if(kind==='duplicate'){
  const a=await api(`repos/${repo}/issues/${n}`),d=await api(`repos/${repo}/issues/${duplicate}`);
  if(d.pull_request)throw Error('Choose an original issue, not a pull request.');
@@ -188,7 +188,7 @@ async function action(x){
  if(kind==='merge'&&(!s.merge||actual.queueEnabled))throw Error('GitHub is not ready to merge this PR directly.');
  if(kind==='ready'&&!canEnableAutoMerge(actual,b.auto))throw Error('Auto-merge is not available right now.');
  if(kind==='queue'&&!canQueue(actual))throw Error('The PR is not eligible for manual queueing. Required checks or other branch rules may still be blocking it, or auto-merge may be enabled.');
- if(demo){if(kind==='merge'){actual.state='MERGED';if(!i.prs.some(p=>p.state==='OPEN'))i.state='closed'}else if(kind==='queue'){actual.queued=true;actual.queue={state:'QUEUED'}}else actual.auto=true}
+ if(demo){if(kind==='merge'){actual.state='MERGED';if(!i.prs.some(p=>p.state==='OPEN')){i.state='closed';i.updatedAt=new Date().toISOString()}}else if(kind==='queue'){actual.queued=true;actual.queue={state:'QUEUED'}}else actual.auto=true}
  else{
  const meta=actual.queueEnabled?null:await api(`repos/${repo}`);
  const flags=actual.queueEnabled?[]:[meta.allow_squash_merge?'--squash':meta.allow_merge_commit?'--merge':'--rebase'];
@@ -278,7 +278,7 @@ const listener=http.createServer(async(req,res)=>{
  }
  if(req.method==='GET'&&u.pathname==='/api/board'){
  const repo=u.searchParams.get('repo')||demoID;if(!validRepo(repo))throw Error('Enter owner/repository.');
- return out(200,decorate(await getBoard(repo.toLowerCase(),u.searchParams.get('closed')==='1',u.searchParams.get('fresh')==='1')))}
+ return out(200,decorate(await getBoard(repo.toLowerCase(),u.searchParams.get('closed')!=='0',u.searchParams.get('fresh')==='1')))}
  if(req.method==='GET'&&/^\/artifact\/[0-9a-f-]{36}\/[a-zA-Z0-9_-]+\.(png|jpg)$/.test(u.pathname)){
  const [, ,id,f]=u.pathname.split('/');const j=db.jobs.find(j=>j.id===id);
  if(!j?.shots?.includes(f))return out(404,{error:'No screenshot.'});

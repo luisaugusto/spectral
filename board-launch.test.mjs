@@ -2,58 +2,56 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {runInNewContext as vm} from 'node:vm';
-import {JOBS,prState as pstatus,repairAction,canQueue,canEnableAutoMerge} from './core.mjs';
-const runInNewContext=(src,ctx)=>vm(src,{JOBS,pstatus,repairAction,canQueue,canEnableAutoMerge,...ctx});
+import {JOBS,prState as pstatus,repairAction,canQueue,canEnableAutoMerge,statusName,recentDone,closedIssuesUrl} from './core.mjs';
+const runInNewContext=(src,ctx)=>vm(src,{JOBS,pstatus,repairAction,canQueue,canEnableAutoMerge,statusName,recentDone,closedIssuesUrl,...ctx});
 
 const source=readFileSync(new URL('./public/board.js',import.meta.url),'utf8').replace(/^import[^\n]+\n/,'');
 function setup(){
  const node={addEventListener(){},matches(){return false}};
- const calls=[],notices=[],confirmations=[];
+ const calls=[],notices=[];
  const context={
   document:{getElementById:()=>node},window:{addEventListener(){}},
-  fetch:()=>new Promise(()=>{}),calls,notices,confirmations,
+  fetch:()=>new Promise(()=>{}),calls,notices,
  };
  const invoke=runInNewContext(source+`
  repo='org/project';data={repo,writable:true,jobs:[]};
  draw=()=>{};load=async()=>{};
  notice=(msg,bad)=>notices.push({msg,bad});
- confirmInline=(...args)=>confirmations.push(args);
  req=async (path,body)=>{
   calls.push({path,body});
   if(body.kind==='fix-conflicts')throw Error('NoMac unavailable');
   return {run:{id:'new-job-'+body.issue,state:'running',issue:body.issue,pr:body.pr}};
  };
- (kind,issue,pr,feedback)=>act(kind,{number:issue},pr?{number:pr,sha:'expected'}:null,undefined,null,false,feedback);
+ (kind,issue,pr,feedback)=>act(kind,{number:issue},pr?{number:pr,sha:'expected'}:null,undefined,null,feedback);
  `,context);
- return {invoke,calls,notices,confirmations};
+ return {invoke,calls,notices};
 }
 test('all live workflow buttons dispatch directly and show no launch banner',async()=>{
- const {invoke,calls,notices,confirmations}=setup();
+ const {invoke,calls,notices}=setup();
  const jobs=Object.keys(JOBS);
  for(const [idx,kind] of jobs.entries())await invoke(kind,idx+1,idx>=2?idx+11:undefined,idx>=5?'feedback-snapshot':undefined);
  assert.deepEqual(calls.map(c=>c.body.kind),jobs);
  assert.ok(calls.every(c=>c.path==='/api/action'));
  assert.equal(calls[4].body.sha,'expected');
- assert.equal(confirmations.length,0);
  assert.deepEqual(notices.filter(n=>n.msg).map(n=>[n.msg,n.bad]),[['NoMac unavailable',true]]);
  assert.equal(calls[5].body.feedback,'feedback-snapshot');
  await invoke('fix-both',5,15);
  assert.equal(calls.length,jobs.length,'does not launch another repair on an active issue');
 });
-test('keep confirmations for merging, queueing, and closing not planned',async()=>{
- const {invoke,calls,confirmations}=setup();
- for(const kind of ['merge','queue','not-planned'])await invoke(kind,1,kind==='not-planned'?undefined:10);
- assert.equal(calls.length,0);
- assert.equal(confirmations.length,3);
+test('merge, queue, and close actions send on the first click without confirmation',async()=>{
+ const {invoke,calls}=setup();
+ const actions=['merge','queue','not-planned','duplicate','disable-auto'];
+ for(const kind of actions)await invoke(kind,1,['not-planned','duplicate'].includes(kind)?undefined:10);
+ assert.deepEqual(calls.map(c=>c.body.kind),actions);
+ assert.equal(calls[0].body.sha,'expected');
+ assert.doesNotMatch(source,/confirmInline|Confirm discard/);
 });
-
 test('Merge when Ready enables auto-merge directly with no banner',async()=>{
- const {invoke,calls,notices,confirmations}=setup();
+ const {invoke,calls,notices}=setup();
  await invoke('ready',1,10);
  assert.equal(calls.length,1);
  assert.equal(calls[0].body.kind,'ready');
  assert.equal(calls[0].body.sha,'expected');
- assert.equal(confirmations.length,0);
  assert.ok(notices.every(n=>!n.msg));
 });
 
@@ -107,4 +105,17 @@ test('toasts dismiss or expire without hiding errors on a timer',()=>{
  assert.equal(timers.size,0);
  open('');
  assert.equal(lookup('notice').hidden,true);
+});
+
+
+test('Done is capped at ten by update timestamp, not issue number or input order',()=>{
+ const oldest={number:999,state:'closed',updatedAt:'2025-01-01'};
+ const closed=Array.from({length:12},(_,i)=>({number:100-i,state:'closed',updatedAt:'2026-12-'+String(i+1).padStart(2,'0')}));
+ const open={number:1500,state:'open',updatedAt:'2026-12-30'};
+ assert.deepEqual(recentDone([oldest,open,...closed]).map(i=>i.number),[89,90,91,92,93,94,95,96,97,98]);
+ const url=new URL(closedIssuesUrl('owner/my-repo'));
+ assert.equal(url.pathname,'/owner/my-repo/issues');
+ assert.equal(url.searchParams.get('q'),'is:issue is:closed sort:updated-desc');
+ assert.equal(closedIssuesUrl('demo/spectral'),null);
+ assert.doesNotMatch(readFileSync(new URL('./public/index.html',import.meta.url),'utf8'),/Include closed|id="closed"/);
 });

@@ -35,3 +35,5 @@ dialog.review-dialog{width:min(920px,calc(100vw - 30px))}.review-diff{max-height
 .toast.error{border-color:#965973}.toast.error #toast-message{color:var(--red)}
 #toast-message{max-height:35vh;overflow:auto;overflow-wrap:anywhere;padding:4px 0}
 #toast-dismiss{flex:none;line-height:1.2}
+
+.done-link{display:block;margin-top:10px;border:1px solid var(--line);border-radius:8px;padding:7px 9px;color:var(--accent);background:#211a2c;font-size:11px;line-height:1.35;text-align:center;text-decoration:none}.done-link:hover,.done-link:focus-visible{border-color:var(--accent);text-decoration:underline}

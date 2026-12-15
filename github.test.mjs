@@ -41,3 +41,15 @@ test('disable auto-merge uses only the standalone GitHub mutation',async()=>{
  await disableAutoMerge('PR_test',request);
  await assert.rejects(disableAutoMerge('PR_test',async()=>({})),/did not confirm/);
 });
+
+
+test('closed issue lookup requests only the ten most recently updated issues, preserving card fields',async()=>{
+ const {recentClosedIssues}=await import('./github.mjs');
+ const found=await recentClosedIssues('org/project',async(query,vars)=>{
+  assert.deepEqual(vars,{o:'org',r:'project',limit:10});
+  assert.match(query,/states:\[CLOSED\]/);
+  assert.match(query,/UPDATED_AT,direction:DESC/);
+  return {repository:{issues:{nodes:[{number:7,title:'Done',stateReason:'COMPLETED',updatedAt:'2026-12-15',issueType:{name:'Task'},labels:{nodes:[{name:'ci',color:'000000'}]}}]}}};
+ });
+ assert.deepEqual(found.map(x=>[x.number,x.state,x.updatedAt,x.reason,x.type,x.labels[0].name]),[[7,'closed','2026-12-15','completed','Task','ci']]);
+});

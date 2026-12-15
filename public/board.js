@@ -1,4 +1,4 @@
-import {canQueue,canEnableAutoMerge,prState as pstatus,repairAction,JOBS} from './core.mjs';
+import {canQueue,canEnableAutoMerge,prState as pstatus,repairAction,JOBS,statusName,recentDone,closedIssuesUrl} from './core.mjs';
 const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e};
 const $=id=>document.getElementById(id), board=$('board'),dialog=$('dialog'),body=$('dialog-body'), dropdown=$('card-actions');
 const col=['Backlog','Todo','In progress','In review','Done'], colors=['','todo','progress','review','done'];
@@ -46,17 +46,6 @@ window.addEventListener('scroll',()=>{if(menuOpen())placeMenu()},{capture:true,p
 function markTrigger(b){
  b.setAttribute('aria-controls',dropdown.id);b.setAttribute('aria-expanded','false');return b;
 }
-function confirmInline(anchor,title,message,confirm){
- trackedPR=null;
- const render=d=>{
- d.append(el('p','dropdown-note',message));
- const m=el('div','menu');m.append(btn(title,confirm),btn('Cancel',()=>closeMenu(true),'quiet'));
- d.append(m);
- };
- if(menuOpen()&&dropdown.contains(anchor)){render(menuHeading(title));placeMenu();dropdown.querySelector('.quiet').focus({preventScroll:true});}
- else showMenu(anchor,title,render);
-}
-
 let toastTimer;
 function notice(msg,bad=false){
  clearTimeout(toastTimer);
@@ -90,7 +79,7 @@ async function reviewNote(j){
    catch(e){message.textContent=e.message;publish.disabled=discard.disabled=false;}
   };
   const publish=btn('Approve and publish',()=>run('approve'),'primary');
-  const discard=btn('Discard saved changes',()=>{if(discard.dataset.confirmed)void run('discard');else{discard.dataset.confirmed='1';discard.textContent='Confirm discard';}},'quiet');
+  const discard=btn('Discard saved changes',()=>run('discard'),'quiet');
   m.append(publish,discard);d.append(m,message);
  }catch(e){if(dialog.open&&$('dialog-title').textContent==='Review changes')d.replaceChildren(el('p','error',e.message));}
 }
@@ -216,7 +205,7 @@ function prMenu(anchor,p,i,j){
    if(error)actions.append(el('p','hint','Could not load review feedback.'));
    if(count)actions.append(el('p','hint',count+' unaddressed review '+(count===1?'item':'items')));
    const kind=repairAction(p,count);
-   if(kind)actions.append(btn(kind==='fix-comments'?'Address '+count+' Review '+(count===1?'Comment':'Comments'):names[kind],e=>act(kind,i,p,undefined,e.currentTarget,false,digest),'',false));
+   if(kind)actions.append(btn(kind==='fix-comments'?'Address '+count+' Review '+(count===1?'Comment':'Comments'):names[kind],e=>act(kind,i,p,undefined,e.currentTarget,digest),'',false));
    placeMenu();
   };
   req('/api/pr-feedback',{repo:current,issue:i.number,pr:p.number}).then(showRepair,()=>showRepair({error:true}));
@@ -236,7 +225,7 @@ function issueMenu(anchor,i){
  m.append(btn(names['not-planned'],e=>act('not-planned',i,null,undefined,e.currentTarget),'',!data.writable));
  m.append(btn(names.duplicate,()=>{
  const n=el('input','original');n.type='number';n.min='1';n.placeholder='Original issue number';n.setAttribute('aria-label',n.placeholder);
- const go=btn('Confirm duplicate',()=>{if(n.reportValidity())act('duplicate',i,null,Number(n.value))});
+ const go=btn('Close as Duplicate',()=>{if(n.reportValidity())act('duplicate',i,null,Number(n.value))});
  n.required=true;n.step='1';n.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();go.click()}});
  m.replaceChildren(n,go,btn('Cancel',()=>closeMenu(true),'quiet'));placeMenu();n.focus({preventScroll:true});
  },'',!data.writable));
@@ -244,14 +233,10 @@ function issueMenu(anchor,i){
  d.append(m);
  });
 }
-async function act(kind,i,p,duplicate,anchor,confirmed=false,feedback){
+async function act(kind,i,p,duplicate,anchor,feedback){
  if(!data.writable)return;
  const key=repo+':'+i.number+':'+(p?.number||''), isJob=!!jobsLabels[kind];
  if(isJob&&activeJobs().some(j=>j.issue===i.number||(p&&j.pr===p.number)))return;
- if(!confirmed&&['merge','queue','not-planned'].includes(kind)){
- const msg=names[kind]+' for '+(p?'PR #'+p.number:'issue #'+i.number)+'?';
- confirmInline(anchor,names[kind],msg,()=>act(kind,i,p,duplicate,null,true));return;
- }
  const runningRepo=repo;
  if(isJob){
   submissions.set(key,{repo,issue:i.number,pr:p?.number,state:'submitting',kind,note:'Checking the latest GitHub status before launch.'});
@@ -307,14 +292,17 @@ function draw(keepOpen=false){
  const q=$('search').value.trim().toLowerCase(), scroll=board.scrollLeft;
  board.replaceChildren();$('mode').textContent=repo==='demo/spectral'?'Demo · no changes online':data.writable?(data.workerReady?'Live enabled':'Writes enabled · NoMac not connected'):'GitHub · read only';
  const running=data.runningWorkflows;
- $('subtitle').textContent=repo==='demo/spectral'?'Try the issue and PR workflows with sample data. No GitHub changes or NoMac charges.':data.issues.length+' GitHub issues · '+data.repo+
+ $('subtitle').textContent=repo==='demo/spectral'?'Try the issue and PR workflows with sample data. No GitHub changes or NoMac charges.':data.issues.filter(i=>statusName(i)!=='Done').length+' open GitHub issues · '+data.repo+
   (data.writable&&Number.isSafeInteger(running)?' · '+running+' active workflow'+(running===1?'':'s'):'');
  for(const [n,s] of col.entries()){
  const sect=el('section','column'), head=el('div','col-top');
- const matches=data.issues.filter(i=>(i.state==='closed'?'Done':col.includes(i.status?.name)?i.status.name:'Backlog')===s).filter(i=>!q||[i.title,i.number,i.type,...i.labels.map(l=>l.name),...i.prs.map(p=>'PR #'+p.number)].join(' ').toLowerCase().includes(q));
+ const candidates=s==='Done'?recentDone(data.issues):data.issues.filter(i=>statusName(i)===s);
+ const matches=candidates.filter(i=>!q||[i.title,i.number,i.type,...i.labels.map(l=>l.name),...i.prs.map(p=>'PR #'+p.number)].join(' ').toLowerCase().includes(q));
  head.append(el('span','dot '+colors[n]),el('span','',s),el('span','count',String(matches.length)));sect.append(head);
- const stack=el('div','cards');if(matches.length)matches.forEach(i=>stack.append(card(i)));else stack.append(el('div','empty',s==='Done'&&!$('closed').checked&&repo!=='demo/spectral'?'Enable Include closed':'No matching issues'));
- sect.append(stack);board.append(sect);
+ const stack=el('div','cards');if(matches.length)matches.forEach(i=>stack.append(card(i)));else stack.append(el('div','empty',s==='Done'&&!q?'No closed issues yet':'No matching issues'));
+ sect.append(stack);
+ if(s==='Done'){const url=closedIssuesUrl(data.repo);if(url)sect.append(link('View all closed issues on GitHub ↗',url,'done-link'));}
+ board.append(sect);
  }board.scrollLeft=scroll;
  if(track){
   const i=data.issues.find(i=>i.number===track.issue), p=i?.prs.find(p=>p.number===track.pr);
@@ -325,7 +313,7 @@ function draw(keepOpen=false){
 async function load(force=false){
  if(loading&&!force){refreshPending=true;return}
  const c=++seq,current=repo;loading=true;
- try{const x=await req('/api/board?repo='+encodeURIComponent(current)+'&closed='+($('closed').checked?1:0)+(force?'&fresh=1':''));if(c===seq){const next=JSON.stringify(x);data=x;if(force||next!==lastPayload){lastPayload=next;draw(true)}}}catch(e){if(c===seq){notice(e.message,true);if(data?.repo!==current){data=null;board.replaceChildren()}}}finally{if(c===seq){loading=false;if(refreshPending){refreshPending=false;void load()}}}
+ try{const x=await req('/api/board?repo='+encodeURIComponent(current)+'&closed=1'+(force?'&fresh=1':''));if(c===seq){const next=JSON.stringify(x);data=x;if(force||next!==lastPayload){lastPayload=next;draw(true)}}}catch(e){if(c===seq){notice(e.message,true);if(data?.repo!==current){data=null;board.replaceChildren()}}}finally{if(c===seq){loading=false;if(refreshPending){refreshPending=false;void load()}}}
 }
 let notifyRepo,notifyFeed={events:[]},notifyPending,notifyError=false;
 const notifySettings='spectral:desktop-notifications';
@@ -403,5 +391,5 @@ $('notifications-desktop').addEventListener('click',async()=>{
 window.addEventListener('storage',e=>{if(e.key?.startsWith('spectral:'))drawNotifications()});
 window.addEventListener('focus',()=>{void pollNotifications()});
 $('repos').addEventListener('submit',e=>{e.preventDefault();repo=$('repo').value.trim().toLowerCase();notifyError=false;drawNotifications();void pollNotifications();dialog.close();notice('Loading repository…');load(true).then(()=>{if(data?.repo.toLowerCase()===repo.toLowerCase())notice('')})});
-$('search').addEventListener('input',()=>draw());$('closed').addEventListener('change',()=>load(true));$('refresh').addEventListener('click',()=>{notice('');load(true)});
+$('search').addEventListener('input',()=>draw());$('refresh').addEventListener('click',()=>{notice('');load(true)});
 (async()=>{try{const c=await req('/api/config');token=c.token;reviewFeedback=c.reviewFeedback;repo=c.default;$('repo').value=repo;const dl=$('repo-list');const add=s=>{const o=el('option');o.value=s;dl.append(o)};add('demo/spectral');void pollNotifications();setInterval(pollNotifications,12500);await load();req('/api/repos').then(x=>x.forEach(add)).catch(()=>{});setInterval(()=>{if(!dialog.open&&(!menuOpen()||trackedPR)&&!document.hidden)load()},6500)}catch(e){notice(e.message,true)}})();
