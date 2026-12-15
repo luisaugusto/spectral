@@ -1,9 +1,35 @@
 # Spectral
 
-A standalone, local-first GitHub issue board for macOS. No particular repository, board, or Symphony installation is required. It runs on 127.0.0.1 and uses your own authenticated GitHub CLI. No npm dependencies. Node.js 22+, Git, GitHub CLI, and Codex CLI are required for live work.
+Spectral is a local-first GitHub issue board for macOS. Track issues, dependencies, pull requests, and agent jobs in one place. Pick the work you want to run; Codex runs on your Mac and works in a disposable NoMac session; Spectral brings the results back to the board.
 
-## Try it
-Double-click **Open Spectral.command** in this folder, or run `npm start` and open <http://127.0.0.1:4317>. Keep the local server open. If the initial session was started in the background, use **Stop Spectral.command** to stop it before restarting with live access. To set a local startup repository, add `{"defaultRepository":"owner/repo"}` in `.spectral/preferences.json`. This does not enable write access. The sample repo **demo/spectral** is fully interactive and doesn't touch GitHub or rent a Mac. Select a real repository to read its issues and checks. This preview pulls open issues by default; use **Include closed** for history. Use the PR badge, not card buttons, to open each PR's own action menu. A queued PR has no actions.
+![Spectral’s five-column issue board with sample issues, pull request badges, and a queued pull request](docs/screenshots/issue-board.png)
+
+## What you can do
+
+- **Work from the board.** Switch repositories, see what’s blocked, and track checks, merge conflicts, and merge queue state per pull request.
+- **Run design or implementation when you choose.** A design job posts proposals to the issue. An implementation job opens a linked PR. Batch related issues into one session and one implementation PR.
+- **Repair from a PR badge.** Combine conflicts, failing checks, and review feedback in one job instead of sending multiple workers to the same branch.
+- **See what happened.** Inspect job progress and logs, get desktop notifications, and review the exact diff before workflow or Git configuration changes are pushed to a managed repository.
+
+![The pull request menu on the demo board, combining failed checks, merge conflicts, and review feedback in one action](docs/screenshots/pr-actions.png)
+
+Both screenshots use the built-in demo repository and contain no live account or issue data.
+
+## Run the demo
+
+Requires Node.js 22 or later. There are no npm dependencies.
+
+```sh
+git clone https://github.com/luisaugusto/spectral.git
+cd spectral
+npm start
+```
+
+Open [localhost:4317](http://127.0.0.1:4317) and select **demo/spectral** if it isn’t already selected. The demo doesn’t write to GitHub or rent a Mac. On macOS you can also double-click **Open Spectral.command**. Run `npm test` to check the project.
+
+## Repository setup
+
+Live use requires Git, GitHub CLI, Codex CLI, and a NoMac account. A real repository is read-only until explicitly enabled. Set a local startup repository in `.spectral/preferences.json` with `{"defaultRepository":"owner/repo"}`; this changes only the startup selection. The Done column shows up to the ten most recently updated closed issues and links to the full list on GitHub.
 
 ## Enable real jobs
 Start with a disposable test repository. Don't point Spectral at a repository while another agent is writing to the same issues and branches. Neither the sample nor read-only GitHub browsing needs a NoMac key.
@@ -18,8 +44,6 @@ Start with a disposable test repository. Don't point Spectral at a repository wh
 Spectral polls GitHub, reads native issue statuses and explicit dependencies, and keeps per-run state in `.spectral/`, which is gitignored. Selected repo source is bundled from pinned refs and uploaded to a disposable, no-drive NoMac. Codex runs on the host and drives that session through Spectral's job-scoped NoMac MCP bridge; no global MCP setup is needed by this implementation. The host’s NoMac key is not placed in Codex’s environment or sent to the remote machine; the remote machine never receives your GitHub or Codex login from Spectral. The preflight still rejects automatically installed NoMac secrets; Apple signing identities are managed separately by NoMac. The host validates and publishes returned patches without running repository code locally. Conflict repairs can bring in unchanged workflow and Git configuration files from the pinned base, but hold new changes to those files for owner review. Use **Review changes** to inspect the exact saved diff and choose **Approve and publish** or discard it. NoMac shuts down before review. Approval does not start another rental, change auto-merge, or bypass GitHub protections; changed branch heads or queue state stop publication. Binary changes in a review must be handled outside Spectral. Open **View job** or **Last job** for the current step, latest recorded Mac command and state, last time new output was observed, and whether a patch reached Spectral. The dialog refreshes while a job is active. No recorded output does not prove a quiet or redirected command is stuck. Screenshots and full redacted error details are available in the same dialog. The board and GitHub comments still show a short error summary. Issue and PR metadata are read from GitHub, then refreshed; browser rendering does not execute repository HTML.
 
 This is a local pilot, not a hosted multi-user service. The CLI auth must have permission to write issue statuses, comments, branches, and pull requests for live actions. Workflows rely on repo conventions and have no App Store integration. Before using on production repos, run the complete build → PR → cleanup loop on a test repo. A failure after a branch push can leave that branch; the error will identify it if PR creation failed. A crashed job may need a cleanup check in the NoMac dashboard; the requested provider caps remain in place. Keep this service bound to localhost, and do not expose the local port.
-
-Run automated tests with `npm test`.
 
 During a live job, Codex can ask the same bridge for GitHub issue and PR details, comments and reviews, workflow runs and steps, and paged job logs. These read-only calls are bound to the selected repository and use the host GitHub CLI. Spectral deliberately does not enable global GitHub MCP servers in its automated jobs, so other repositories and GitHub write tools are not exposed through the bridge. Existing GitHub writes still go through Spectral’s controlled publication and board actions.
 
@@ -70,3 +94,7 @@ eligible for:
 The same job appears on every selected card. **View job** opens shared logs and
 **Cancel job** cancels the entire batch. PR-specific repair and merge actions
 are still per PR.
+
+## Maintaining Spectral
+
+This repository is maintained directly on `main`. Commit and push Spectral changes to `main` after tests pass. That applies to **Spectral's own source**, not the review and merge controls it applies to other repositories. Local state, logs, job artifacts, and credentials do not belong in Git.
