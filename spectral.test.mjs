@@ -72,8 +72,8 @@ test('HTTP: sample dependency gate, combined repair, queue lock, CSRF, design an
  const server=spawn(process.execPath,['server.mjs'],{env:{...process.env,PORT:String(port),SPECTRAL_DATA:dir,SPECTRAL_LIVE_REPOS:''},stdio:['ignore','pipe','inherit']});
  try{
  await Promise.race([once(server.stdout,'data'),sleep(1500)]);
- const {token,default:initial,nomacLimits}=await (await fetch(origin+'/api/config')).json();
- assert.equal(initial,'demo/spectral');
+ const {token,default:initial,nomacLimits,nomacQueueSeconds}=await (await fetch(origin+'/api/config')).json();
+ assert.equal(initial,'demo/spectral');assert.equal(nomacQueueSeconds,3600);
  assert.equal((await fetch(origin+'/core.mjs')).status,200);
  assert.match(await (await fetch(origin+'/board.js')).text(),/if\(canQueue\(p\)\)add\('queue'\)/);
  assert.equal(nomacLimits.spend_cap_microunits,'4000000');assert.equal(nomacLimits.max_duration_seconds,10800);

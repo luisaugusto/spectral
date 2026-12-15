@@ -11,7 +11,7 @@ export async function mac(url,{method='GET',body,key,signal}={}){
  const timeout=AbortSignal.timeout(65000);
  const r=await fetch('https://nomac.app/api/v1'+url,{method,signal:signal?AbortSignal.any([signal,timeout]):timeout,redirect:'error',headers:{authorization:'Bearer '+token,'content-type':'application/json',...(key?{'Idempotency-Key':key}:{})},...(body===undefined?{}:{body:JSON.stringify(body)})});
  const d=await r.json().catch(()=>({}));
- if(!r.ok){const e=Error('NoMac '+r.status+': '+(d.error?.code||'request failed')+(d.error?.message?' ('+d.error.message+')':''));e.status=r.status;throw e}
+ if(!r.ok){const e=Error('NoMac '+r.status+': '+(d.error?.code||'request failed')+(d.error?.message?' ('+d.error.message+')':''));e.status=r.status;e.code=d.error?.code;throw e}
  return d;
 }
 export const sessionPath=id=>{if(typeof id!=='string'||!/^ses_[\w-]{6,120}$/.test(id))throw Error('Invalid NoMac session ID.');return '/mac/sessions/'+id};

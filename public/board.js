@@ -4,6 +4,7 @@ const $=id=>document.getElementById(id), board=$('board'),dialog=$('dialog'),bod
 const col=['Backlog','Todo','In progress','In review','Done'], colors=['','todo','progress','review','done'];
 const names={todo:'Move to Todo',design:'Start Design',implement:'Implement','fix-checks':'Fix Failing Checks','fix-conflicts':'Fix Conflicts','fix-both':'Fix Checks & Conflicts',ready:'Merge when Ready','disable-auto':'Disable auto-merge',merge:'Merge',queue:'Add to Merge Queue','not-planned':'Close as Not Planned',duplicate:'Close as Duplicate'};
 const jobsLabels={design:'Design in progress',implement:'Implementing','fix-checks':'Fixing checks','fix-conflicts':'Fixing conflicts','fix-both':'Fixing checks and conflicts'};
+const jobStatus=j=>j.phase==='waiting-for-mac'?'Waiting for a Mac':j.phase==='starting-mac'?'Starting Mac':j.state==='publishing'?'Publishing changes':j.state==='submitting'?'Starting job':jobsLabels[j.kind]||j.kind;
 const activeLabels=['design pending','implementing','Fixing Conflicts','Fixing Signals','Fixing Conflicts and Signals'];
 let data,repo,token,nomacLimits,lastPayload,loading=false,seq=0,refreshPending=false;
 let menuAnchor=null, trackedPR=null;
@@ -92,7 +93,7 @@ function workNote(j){
   void req('/api/job-details',{id:j.id}).then(r=>{if(message.isConnected){message.textContent=r.detail;loading.remove()}})
    .catch(()=>{if(loading.isConnected)loading.textContent='Could not load the full details. Reopen this job to try again.'});
  }
- if(j.state==='running')d.append(btn('Cancel job',async()=>{try{await req('/api/cancel',{id:j.id});dialog.close();await load(true)}catch(e){notice(e.message,true)}}));
+ if(j.state==='running')d.append(btn(j.phase==='waiting-for-mac'?'Cancel queued job':'Cancel job',async()=>{try{await req('/api/cancel',{id:j.id});dialog.close();await load(true)}catch(e){notice(e.message,true)}}));
  for(const s of j.shots||[]){const img=el('img','shot');img.alt='Simulator screenshot';img.src='/artifact/'+j.id+'/'+s;d.append(img)}
 }
 
@@ -102,7 +103,7 @@ function badge(p,i,j){
  if(p.queued)indicators.push(['◷','pending','In merge queue']);
  else if(p.state==='MERGED')indicators.push(['✓','ok','Merged']);
  else if(p.state==='CLOSED')indicators.push(['×','','Closed']);
- else{if(j?.pr===p.number)indicators.push(['◷','busy',j.state==='submitting'?'Starting repair':jobsLabels[j.kind]]);if(st.conflict)indicators.push(['⚡','conflict','Merge conflict']);if(st.failed)indicators.push(['×','error','Checks failed']);if(st.running)indicators.push(['◷','pending','Checks running']);if(p.rollup==='SUCCESS')indicators.push(['✓','ok','Checks passed']);if(p.auto)indicators.push(['↪','ok','Auto-merge enabled']);if(!indicators.length)indicators.push(['◇','','No check result']);}
+ else{if(j?.pr===p.number)indicators.push(['◷','busy',jobStatus(j)]);if(st.conflict)indicators.push(['⚡','conflict','Merge conflict']);if(st.failed)indicators.push(['×','error','Checks failed']);if(st.running)indicators.push(['◷','pending','Checks running']);if(p.rollup==='SUCCESS')indicators.push(['✓','ok','Checks passed']);if(p.auto)indicators.push(['↪','ok','Auto-merge enabled']);if(!indicators.length)indicators.push(['◇','','No check result']);}
  for(const [symbol,cl] of indicators)v.append(el('span',cl,symbol+' '));
  d.append(v,document.createTextNode('PR #'+p.number));d.title=indicators.map(x=>x[2]).join(' · ');
  d.dataset.issue=String(i.number);d.dataset.pr=String(p.number);
@@ -126,7 +127,7 @@ function prMenu(anchor,p,i,j){
  if(p.draft){d.append(el('p','hint','Draft pull request'));return}
  if(j){
   const same=j.pr===p.number;
-  d.append(statusLine(same?(j.state==='submitting'?'◷ Starting repair…':'◷ '+jobsLabels[j.kind]+'…'):'◷ Another job is active on this issue.'));
+  d.append(statusLine(same?'◷ '+jobStatus(j)+'…':'◷ Another job is active on this issue.'));
   if(j.note)d.append(el('p','hint',j.note));
   if(j.id){const m=el('div','menu');m.append(btn('View job',()=>workNote(j)));d.append(m);}
   return;
@@ -206,7 +207,7 @@ function card(i){
  if(!running&&last?.state==='needs-review')meta.append(el('span','pending','◷ Review changes'));
  if(!running&&i.labels.some(l=>l.name.toLowerCase()==='automation error'))meta.append(el('span','error','● Error'));
  if(i.blockers.length)meta.append(el('span','pending','⊘ Blocked'));
- if(running)meta.append(el('span','busy','◷ '+(running.state==='submitting'?'Starting job…':jobsLabels[running.kind])));
+ if(running)meta.append(el('span','busy','◷ '+jobStatus(running)));
  meta.append(el('span','spacer'),markTrigger(btn('⋯',e=>issueMenu(e.currentTarget,i),'compact',false,'Issue actions')));card.append(meta,link(i.title,i.url,'issue-link'));
  const tags=el('div','chips');if(i.type)tags.append(el('span','tag type',i.type));i.labels.filter(l=>!running||!['automation error',...activeLabels.map(n=>n.toLowerCase())].includes(l.name.toLowerCase())).forEach(l=>tags.append(el('span','tag',l.name)));if(tags.childElementCount)card.append(tags);
  const columns=el('div','actions');const stage=i.state==='closed'?'Done':i.status?.name||'Backlog';

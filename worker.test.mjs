@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {checkAccount,sessionOptions,codexOptions,codexFailure,verifyRepairTarget} from './worker.mjs';
+import {checkAccount,sessionOptions,codexOptions,codexFailure,verifyRepairTarget,allocate,makeAdmissionLane} from './worker.mjs';
 
 const fixture=secrets=>async path=>{
  assert.equal(path,'/secrets','Preflight must not check Apple signing or allocate a session');
@@ -20,6 +20,7 @@ test('NoMac session start sends the spend cap as a string with the configured se
  assert.equal(request.key,'test-job');
  assert.deepEqual(JSON.parse(JSON.stringify(request.body)),{
   limits:{max_duration_seconds:10800,idle_timeout_seconds:3600,spend_cap_microunits:'4000000'},
+  queue_seconds:3600,
   access:{drive:'none',prompts:'ask'},
  });
 });
@@ -53,4 +54,70 @@ test('pre-push verification compares the pinned base against the live branch, no
  await assert.rejects(check({base:'main'}),/retargeted/);
  await assert.rejects(check({state:'CLOSED'}),/no longer open/);
  await assert.rejects(check({mergeable:'MERGEABLE'}),/no longer reports a repairable/);
+});
+
+const noMacError=(status,code)=>Object.assign(new Error(code),{status,code});
+test('NoMac capacity refuses without failing the job and queued sessions are tracked and polled',async()=>{
+ const paths=[],keys=[],notes=[],track=[];
+ const response=await allocate({id:'job-1'},new AbortController().signal,id=>track.push(id),(...note)=>notes.push(note),{
+  lane:makeAdmissionLane(),pause:async()=>{},
+  request:async(path,opts)=>{
+   paths.push(path);
+   if(opts.method==='POST'){
+    keys.push(opts.key);assert.equal(opts.body.queue_seconds,3600);
+    if(keys.length===1)throw noMacError(409,'session_limit_reached');
+    if(keys.length===2)throw noMacError(409,'queue_full');
+    return {session:{id:'ses_firstJob',state:'queued',waiting_for:'account_limit'}};
+   }
+   return {session:{state:'ready'}};
+  },
+ });
+ assert.deepEqual(response,{id:'ses_firstJob',waited:true});
+ assert.deepEqual(keys,['job-1','job-1-admit-1','job-1-admit-2']);
+ assert.deepEqual(track,['ses_firstJob']);
+ assert.match(paths.at(-1),/ses_firstJob\?wait=20/);
+ assert.ok(notes.some(([n,phase])=>phase==='waiting-for-mac'&&n.includes('at capacity')));
+});
+test('expired provider queue entries rejoin only after cleanup; uncertain POST retries use the same key',async()=>{
+ const tracked=[],keys=[],stopped=[];
+ const answer=await allocate({id:'job-2'},new AbortController().signal,id=>tracked.push(id),()=>{},{
+  lane:makeAdmissionLane(),pause:async()=>{},stop:async id=>stopped.push(id),
+  request:async(path,opts)=>{
+   if(opts.method!=='POST')return {session:{state:'failed',failure_reason:'queue_expired'}};
+   keys.push(opts.key);
+   if(keys.length===1)throw new Error('connection lost');
+   return keys.length===2?{session:{id:'ses_expired',state:'queued'}}:{session:{id:'ses_second',state:'ready'}};
+  },
+ });
+ assert.deepEqual(keys,['job-2','job-2','job-2-admit-1']);
+ assert.deepEqual(stopped,['ses_expired']);
+ assert.deepEqual(tracked,['ses_expired',null,'ses_second']);
+ assert.deepEqual(answer,{id:'ses_second',waited:true});
+});
+test('queue cancellation preserves the known session for cleanup and billing errors do not retry',async()=>{
+ const ctrl=new AbortController(),tracked=[];let calls=0;
+ await assert.rejects(allocate({id:'job-3'},ctrl.signal,id=>tracked.push(id),()=>{},{
+  lane:makeAdmissionLane(),pause:async()=>{},
+  request:async(path,opts)=>{
+   calls++;
+   if(opts.method==='POST')return {session:{id:'ses_cancelled',state:'queued'}};
+   assert.equal(opts.signal,ctrl.signal);ctrl.abort();throw ctrl.signal.reason;
+  },
+ }),/aborted/i);
+ assert.equal(calls,2);assert.deepEqual(tracked,['ses_cancelled']);
+ calls=0;
+ await assert.rejects(allocate({id:'job-4'},new AbortController().signal,()=>{},()=>{},{
+  lane:makeAdmissionLane(),request:async()=>{calls++;throw noMacError(402,'insufficient_credit')},
+ }),/insufficient_credit/);
+ assert.equal(calls,1);
+});
+test('local queue admits in order and drops a canceled waiter without allocating',async()=>{
+ const lane=makeAdmissionLane(),log=[],ctrl=new AbortController();
+ let release;const first=lane(new AbortController().signal,()=>new Promise(ok=>{log.push(1);release=ok}));
+ const canceled=lane(ctrl.signal,()=>{log.push(2)});
+ const third=lane(new AbortController().signal,()=>{log.push(3)});
+ const fourth=lane(new AbortController().signal,()=>{log.push(4)});
+ ctrl.abort();await assert.rejects(canceled,/aborted/i);
+ assert.deepEqual(log,[1]);release();await Promise.all([first,third,fourth]);
+ assert.deepEqual(log,[1,3,4]);
 });

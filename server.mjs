@@ -7,7 +7,7 @@ import {api,pages,gh,board,pr,status,comment,label,deps,disableAutoMerge} from '
 import {JOBS,validRepo,issueActions,statusName,prState,staleJobLabels,canQueue,workflowCount} from './core.mjs';
 import {sample} from './demo.mjs';
 import {redactGitHubText} from './github-read.mjs';
-import {execute,cleanup,nomacKey,readReview,approveReview} from './worker.mjs';
+import {execute,cleanup,nomacKey,readReview,approveReview,NOMAC_QUEUE_SECONDS} from './worker.mjs';
 import {NOMAC_LIMITS} from './nomac.mjs';
 const root=path.dirname(fileURLToPath(import.meta.url)), dir=path.resolve(process.env.SPECTRAL_DATA||path.join(root,'.spectral'));
 mkdirSync(dir,{recursive:true,mode:0o700});
@@ -26,7 +26,7 @@ function defaultRepo(){
 const isLive=r=>live.has(r.toLowerCase());
 const sameRepo=(a,b)=>a.toLowerCase()===b.toLowerCase();
 const busy=(r,n,p)=>db.jobs.some(j=>sameRepo(j.repo,r)&&(j.state==='running'||j.session||active.has(j.id))&&(j.issue===n||(p&&j.pr===p)));
-const safeFailure=e=>redactGitHubText(String(e?.message||e)).replace(/(?:https:\/\/[^\s]+\?[^\s]+|(?:nmk_|gh[pousr]_)[A-Za-z0-9_]+)/g,'[redacted]').trim();
+const safeFailure=e=>redactGitHubText(String(e?.message||e)).replace(/(?:https:\/\/[^\s]+\?[^\s]+|(?:nmk_|gh[pousr]_)[A-Za-z0-9_]+|\bses_[A-Za-z0-9_-]{6,}\b)/g,'[redacted]').trim();
 const brief=text=>text.length>420?text.slice(0,419).trimEnd()+'…':text;
 const fail=e=>brief(safeFailure(e));
 function rememberFailure(j,e){
@@ -47,10 +47,10 @@ function jobDetail(j){
    if(r.outcome==='blocked'&&note.startsWith(raw.slice(0,420)))detail=safeFailure([r.summary,r.evidence].filter(Boolean).join('\n\n'));
   }catch{}
  }
- if(!detail)return note;
+ if(!detail)return safeFailure(note);
  const summary=j.errorDetail?brief(j.errorDetail):note.slice(0,420);
  const suffix=note.startsWith(summary)?note.slice(summary.length).trim():'';
- return suffix?detail+'\n\n'+suffix:detail;
+ return safeFailure(suffix?detail+'\n\n'+suffix:detail);
 }
 async function getBoard(repo,closed,force=false){
  if(isDemo(repo))return db.demo;
@@ -62,14 +62,14 @@ async function getBoard(repo,closed,force=false){
  return cached.get(k).promise;
 }
 const flush=repo=>{for(const k of cached.keys())if(k.startsWith(repo+':'))cached.delete(k)};
-const describeJob=({issue,pr,kind,state,id,note,shots,started})=>({issue,pr,kind,state,id,note,shots,started});
+const describeJob=({issue,pr,kind,state,id,note,shots,started,phase})=>({issue,pr,kind,state,id,note:fail(note),shots,started,phase});
 function decorate(b){
  const jobs=db.jobs.filter(j=>sameRepo(j.repo,b.repo));
  return {...b,runningWorkflows:workflowCount(db.jobs,b.repo),supportsDisableAutoMerge:true,writable:isDemo(b.repo)||isLive(b.repo),workerReady:isDemo(b.repo)||!!nomacKey(),
   jobs:jobs.filter((j,n)=>n>=jobs.length-40||j.state==='needs-review'||active.has(j.id)).map(describeJob)};
 }
 async function finish(j,ctx,controller){
- const demo=isDemo(j.repo); const event=s=>{j.note=s;save()};
+ const demo=isDemo(j.repo); const event=(s,phase)=>{if(j.note!==s||j.phase!==phase){j.note=s;j.phase=phase;save()}};
  let result;
  try{
  const item=ctx.board.issues.find(i=>i.number===j.issue);
@@ -104,7 +104,7 @@ async function finish(j,ctx,controller){
  try{await label(j.repo,j.issue,JOBS[j.kind],false)}catch{j.note+=' Could not clear the running label.'}
  if(j.session){try{await cleanup(j.session);j.session=null}catch{j.note+=' NoMac stop could not be confirmed. Check your NoMac dashboard; the session has a time and spend cap.'}}
  }
- active.delete(j.id);flush(j.repo);save();
+ delete j.phase;active.delete(j.id);flush(j.repo);save();
  }
 }
 async function action(x){
@@ -202,7 +202,7 @@ const listener=http.createServer(async(req,res)=>{
  if(req.method==='POST'&&(req.headers.origin!=='http://'+host+':'+port||req.headers['x-spectral-token']!==token||req.headers['content-type']!=='application/json'))return out(403,{error:'Only this local Spectral tab can make changes.'});
  if(req.method==='GET'&&u.pathname==='/core.mjs'){res.writeHead(200,{...headers,'Content-Type':'text/javascript'});res.end(readFileSync(path.join(root,'core.mjs')));return}
  if(req.method==='GET'&&assets[u.pathname]){const [f,m]=assets[u.pathname];res.writeHead(200,{...headers,'Content-Type':m});res.end(readFileSync(path.join(root,'public',f)));return}
- if(req.method==='GET'&&u.pathname==='/api/config')return out(200,{token,default:defaultRepo(),nomacLimits:NOMAC_LIMITS});
+ if(req.method==='GET'&&u.pathname==='/api/config')return out(200,{token,default:defaultRepo(),nomacLimits:NOMAC_LIMITS,nomacQueueSeconds:NOMAC_QUEUE_SECONDS});
  if(req.method==='GET'&&u.pathname==='/api/repos'){
  const names=await pages('user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member');return out(200,names.map(r=>r.full_name).filter(validRepo))}
  if(req.method==='GET'&&u.pathname==='/api/board'){

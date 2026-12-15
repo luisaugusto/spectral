@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {setTimeout as waitAbortable} from 'node:timers/promises';
 import {mkdirSync,writeFileSync,readFileSync,rmSync} from 'node:fs';
 import {spawn,spawnSync} from 'node:child_process';
 import {createServer} from 'node:net';
@@ -37,18 +38,83 @@ async function broker(session,repo,issue,pull){
  await new Promise((ok,bad)=>{server.once('error',bad);server.listen(sock,ok)});
  return {sock,close(){for(const s of clients)s.destroy();server.close();rmSync(temp,{recursive:true,force:true})}};
 }
-export const sessionOptions=job=>({method:'POST',key:job.id,body:{limits:NOMAC_LIMITS,access:{drive:'none',prompts:'ask'}}});
-async function allocate(job,signal,track){
- let d;
- const args=sessionOptions(job);
- try{d=await mac('/mac/sessions',args)}catch(e){if(e.status)throw e;d=await mac('/mac/sessions',args)}
- let s=d.session||d;const id=s.id||s.session_id;sessionPath(id);track(id);signal.throwIfAborted();
- while(true){
+export const NOMAC_QUEUE_SECONDS=3600;
+export const sessionOptions=(job,attempt=0)=>({method:'POST',key:attempt?job.id+'-admit-'+attempt:job.id,
+ body:{limits:NOMAC_LIMITS,access:{drive:'none',prompts:'ask'},queue_seconds:NOMAC_QUEUE_SECONDS}});
+const capacityRefused=e=>e?.status===409&&['session_limit_reached','queue_full'].includes(e.code);
+const expireCodes=new Set(['queue_expired','capacity_unavailable']);
+const failureCode=s=>[s.error?.code,s.failure?.code,s.failure_code,s.error_code,s.failure_reason,s.reason,s.stop_reason,s.status_reason,s.state]
+ .find(code=>expireCodes.has(code));
+const waitMs=(ms,signal)=>waitAbortable(ms,undefined,{signal});
+
+export function makeAdmissionLane(){
+ const pending=[];
+ let busy=false;
+ function pump(){
+  if(busy)return;
+  const next=pending.shift();
+  if(!next)return;
+  busy=true;
+  next.signal.removeEventListener('abort',next.abort);
+  Promise.resolve().then(()=>{next.signal.throwIfAborted();return next.run()})
+   .then(next.ok,next.bad).finally(()=>{busy=false;pump()});
+ }
+ return (signal,run,onWait)=>new Promise((ok,bad)=>{
   signal.throwIfAborted();
-  if(s.state==='ready')return id;
-  if(!['queued','starting','allocating','booting','provisioning','requested','pending'].includes(s.state))throw Error('NoMac session: '+s.state);
-  const start=Date.now();d=await mac(sessionPath(id)+'?wait=20',{signal});s=d.session||d;
-  if(s.state!=='ready'&&Date.now()-start<500)await delay(500);
+  const next={signal,run,ok,bad,abort:()=>{
+   const index=pending.indexOf(next);
+   if(index!==-1)pending.splice(index,1);
+   bad(signal.reason);
+  }};
+  if(busy||pending.length)onWait?.();
+  pending.push(next);
+  signal.addEventListener('abort',next.abort,{once:true});
+  pump();
+ });
+}
+
+const providerLane=makeAdmissionLane();
+export async function allocate(job,signal,track,event,{request=mac,stop=cleanup,pause=waitMs,lane=providerLane}={}){
+ let attempt=0,waited=false;
+ const waiting=note=>{waited=true;event(note,'waiting-for-mac')};
+ const localWait=()=>waiting('Waiting for a Mac. Spectral will join NoMac’s queue when a spot opens.');
+ for(;;){
+  const initial=await lane(signal,async()=>{
+   for(;;){
+    signal.throwIfAborted();
+    const args=sessionOptions(job,attempt);
+    let d;
+    try{
+     // An abort during POST must not lose the session ID. Recover uncertain
+     // acceptance with the same idempotency key, then let cleanup stop that ID.
+     try{d=await request('/mac/sessions',args)}catch(e){if(e.status&&e.status<500)throw e;d=await request('/mac/sessions',args);}
+    }catch(e){
+     if(!capacityRefused(e))throw e;
+     attempt++;localWait();await pause(15000,signal);continue;
+    }
+    const s=d.session||d,id=s.id||s.session_id;
+    sessionPath(id);track(id);
+    return {s,id};
+   }
+  },localWait);
+  let {s}=initial;const {id}=initial;
+  for(;;){
+   signal.throwIfAborted();
+   if(s.state==='ready')return {id,waited};
+   const code=failureCode(s);
+   if(code&&['failed','stopped','queue_expired','capacity_unavailable'].includes(s.state)){
+    // Only re-enter after the previous admission is known terminal and cleaned.
+    await stop(id);track(null);attempt++;
+    waiting('Still waiting for a Mac. NoMac’s queue window ended; rejoining when there’s room.');
+    await pause(15000,signal);break;
+   }
+   if(!['queued','starting','allocating','booting','provisioning','requested','pending'].includes(s.state))
+    throw Error('NoMac did not start the session (state: '+s.state+').');
+   if(s.state==='queued')waiting(s.waiting_for==='account_limit'?'Waiting for a Mac. Your NoMac account is at capacity.':'Waiting for a Mac in NoMac’s queue.');
+   else event('NoMac is provisioning the Mac…','starting-mac');
+   const start=Date.now(),d=await request(sessionPath(id)+'?wait=20',{signal});s=d.session||d;
+   if(s.state!=='ready'&&Date.now()-start<500)await pause(500,signal);
+  }
  }
 }
 async function runRemote(id,argv,signal){
@@ -173,7 +239,13 @@ export async function execute(job,ctx,dir,signal,event,track){
  const servers=await checkCodex(empty,codexEnv,signal);
  await checkAccount(signal);
  event('Starting a capped NoMac session…');
- const session=await allocate(job,signal,track);
+ const {id:session,waited}=await allocate(job,signal,track,event);
+ if(waited){
+  event('Rechecking GitHub before starting the queued job…');
+  if(p)await verifyRepairTarget({repo,number:p.number,head,base,baseRef,headRef:p.head});
+  else if((await api(`repos/${repo}/issues/${issue}`))?.state!=='open'||(await api(branchPath(repo,baseRef)))?.commit?.sha!==base)
+   throw Error('The issue closed or the target branch advanced while queued. Nothing was pushed.');
+ }
  event('Transferring the pinned source to NoMac…');
  await transferBundle(session,bundle,signal);
  await runRemote(session,['git','clone','--branch','spectral-head','/tmp/spectral-source.bundle',checkout],signal);
