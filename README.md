@@ -45,3 +45,9 @@ Spectral rechecks the selected feedback and PR before publishing. It posts a
 single PR summary (including when no patch was needed). It only resolves inline
 threads for verified published fixes; new replies, unclear findings, and
 decisions stay open. It does not auto-approve or merge the PR.
+
+When a job implements a request from an issue comment, its PR gets a receipt
+linking to the original comment. GitHub issue comments are not resolvable review
+threads. For inline PR threads, Spectral posts the receipt once GitHub confirms
+the pushed commit, even if auto-merge queued it, and only resolves verified
+threads while the PR is open and outside the queue.

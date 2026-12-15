@@ -72,3 +72,50 @@ test('publishes one summary, accounts for changes in the meantime, and resolves 
  assert.match(posts[0],new RegExp('spectral-handled:'+items[4].key));
  assert.doesNotMatch(posts[0],new RegExp('spectral-handled:'+items[1].key));
 });
+
+test('after a push, reporting waits for GitHub to catch up and posts even if auto-merge queued the exact commit',async()=>{
+ const [item]=pick([thread('1','claude','Handle empty input.')]);
+ const rows=[{key:item.key,status:'fixed',note:'Handled in App.swift.'}];
+ const responses=[{state:'OPEN',sha:'old',queued:false},{state:'OPEN',sha:'new',queued:true,queue:{position:1}}],posts=[],waits=[];
+ const pending={repo,pull:n,expectedHead:'new',previousHead:'old',rows,evidence:'Passed focused test.',commit:'new'};
+ await publishFeedback(pending,{
+  readPR:async()=>responses.shift(),pause:async ms=>waits.push(ms),load:async()=>[item],
+  write:async(_r,_n,body)=>posts.push(body),request:async()=>assert.fail('Queued PR threads must not be resolved'),
+ });
+ assert.equal(waits.length,1);
+ assert.equal(posts.length,1);
+ assert.match(posts[0],/Fixed/);
+ await publishFeedback(pending,{
+  readPR:async()=>({state:'MERGED',sha:'new',queued:false}),load:async()=>[item],
+  write:async(_r,_n,body)=>posts.push(body),request:async()=>assert.fail('Do not resolve a thread after merge'),
+ });
+ assert.equal(posts.length,2);
+ await assert.rejects(publishFeedback(pending,{readPR:async()=>({state:'OPEN',sha:'somebody-elses-push'}),
+  write:async()=>assert.fail('Never report against a different commit'),pause:async()=>assert.fail('Never wait on someone else’s branch change')
+ }),/did not confirm the published commit/);
+});
+
+test('new PR receipts link just the unchanged owner comments backed by a published diff',async()=>{
+ const {issueFeedback,postIssueFeedback,publishedPRNumber}=await import('./review-feedback.mjs');
+ const original='https://github.com/'+repo+'/issues/41#issuecomment-';
+ const note=(id,login,body)=>({id,user:{login},body,html_url:original+id});
+ const comments=[note(1,owner,'Keep portrait mode.'),note(2,owner,'Use the compact layout.'),
+  note(3,'claude[bot]','Apply this.'),note(4,owner,'Thanks!'),note(5,owner,'Use the native picker.')];
+ const selected=issueFeedback(repo,41,comments,owner);
+ assert.deepEqual(selected.map(c=>c.id),[1,2,5]);
+ const rows=reviewResults(selected,[
+  {key:selected[0].key,status:'fixed',paths:['App.swift'],note:'Preserved portrait mode.'},
+  {key:selected[1].key,status:'fixed',paths:['App.swift'],note:'Uses compact layout.'},
+  {key:selected[2].key,status:'fixed',paths:['Unchanged.swift'],note:'Someone said it was done.'},
+ ],{hasChanges:true,paths:['App.swift'],evidence:'Swift checks passed'});
+ const posts=[];
+ const params={repo,pull:publishedPRNumber(repo,link),expectedHead:'new',issue:41,owner,issueRows:rows,commit:'new'};
+ await postIssueFeedback(params,{
+  read:async()=>comments.map(x=>x.id===2?{...x,body:'Updated design request.'}:x),
+  readPR:async()=>({state:'OPEN',queued:false,sha:'new'}),
+  write:async(_repo,_pr,body)=>posts.push(body),
+ });
+ assert.equal(posts.length,1);assert.match(posts[0],/issuecomment-1/);
+ assert.doesNotMatch(posts[0],/issuecomment-(?:2|3|4|5)/);
+ assert.throws(()=>publishedPRNumber(repo,'https://github.com/other/project/pull/4'));
+});

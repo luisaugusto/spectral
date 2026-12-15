@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {setTimeout as delay} from 'node:timers/promises';
 import {api,comment,graph,pages,pr} from './github.mjs';
 import {redactGitHubText} from './github-read.mjs';
 
@@ -94,10 +95,45 @@ export async function verifyFeedback(repo,n,selected,load=loadFeedback){
  if(selected.some(x=>!latest.has(x.key)))throw Error('Selected PR feedback was edited, answered, or resolved during this run. Nothing was pushed. Reopen the PR menu to review the latest feedback.');
 }
 const safeMarkdown=s=>redactGitHubText(String(s)).replace(/[\r\n]+/g,' ').replace(/[\\`*_{}\[\]()<>#!|@]/g,'\\$&');
-export async function publishFeedback({repo,pull,expectedHead,rows,evidence,commit},{load=loadFeedback,write=comment,request=graph,readPR=pr}={}){
- const now=await readPR(repo,pull);
- if(now.state!=='OPEN'||now.queued!==false||now.queue||now.sha!==expectedHead)throw Error('PR changed or entered the merge queue before review reporting.');
- const live=new Map((await load(repo,pull)).map(c=>[c.key,c]));
+export function issueFeedback(repo,n,comments,owner){
+ const expected='https://github.com/'+repo+'/issues/'+n+'#issuecomment-';
+ return comments.slice(-30).filter(c=>Number.isSafeInteger(c.id)&&c.user?.login?.toLowerCase()===owner.toLowerCase()&&c.html_url===expected+c.id&&!noise(c.body)).map(c=>({
+  id:c.id,key:hash(['issue-comment',c.id,c.updated_at??null,c.body]),url:expected+c.id,
+ }));
+}
+export async function issueFeedbackBullets({repo,issue,issueRows,owner},{read=pages}={}){
+ if(!issueRows?.length)return [];
+ const live=new Map(issueFeedback(repo,issue,await read(`repos/${repo}/issues/${issue}/comments?per_page=100`),owner).map(i=>[i.key,i]));
+ return issueRows.filter(row=>row.status==='fixed'&&live.has(row.key))
+  .map(row=>'- [Issue comment]('+live.get(row.key).url+'): **Implemented.** '+safeMarkdown(row.note));
+}
+export function publishedPRNumber(repo,url){
+ const base='https://github.com/'+repo+'/pull/';
+ if(typeof url!=='string'||!url.startsWith(base)||!/^[1-9]\d*$/.test(url.slice(base.length)))throw Error('GitHub did not return the expected PR link.');
+ const n=Number(url.slice(base.length));
+ if(!Number.isSafeInteger(n))throw Error('GitHub returned an invalid PR number.');
+ return n;
+}
+export async function waitForReportedHead({repo,pull,expectedHead,previousHead},{readPR=pr,pause=delay}={}){
+ for(const ms of [0,300,600,1000,1800,3000,4500,5500]){
+  if(ms)await pause(ms);
+  const now=await readPR(repo,pull);
+  if(now.sha===expectedHead&&['OPEN','MERGED'].includes(now.state))return now;
+  if(!previousHead||now.sha!==previousHead||now.state!=='OPEN')break;
+ }
+ throw Error('GitHub did not confirm the published commit on this PR.');
+}
+export async function postIssueFeedback({repo,pull,expectedHead,previousHead,issue,owner,issueRows,commit},{write=comment,read=pages,readPR=pr,pause=delay}={}){
+ const bullets=await issueFeedbackBullets({repo,issue,owner,issueRows},{read});
+ if(!bullets.length)return false;
+ await waitForReportedHead({repo,pull,expectedHead,previousHead},{readPR,pause});
+ await write(repo,pull,['### Spectral implemented issue feedback','Commit: `'+commit+'`',...bullets].join('\n\n'));
+ return true;
+}
+export async function publishFeedback({repo,pull,expectedHead,previousHead,rows,evidence,commit,issue,issueRows,owner},{load=loadFeedback,write=comment,request=graph,readPR=pr,pause=delay,read=pages}={}){
+ const now=await waitForReportedHead({repo,pull,expectedHead,previousHead},{readPR,pause});
+ const [currentFeedback,issueBullets]=await Promise.all([load(repo,pull),issueFeedbackBullets({repo,issue,issueRows,owner},{read})]);
+ const live=new Map(currentFeedback.map(c=>[c.key,c]));
  const bullets=[], resolved=[], handled=[];
  for(const row of rows){
   const item=live.get(row.key);
@@ -105,9 +141,9 @@ export async function publishFeedback({repo,pull,expectedHead,rows,evidence,comm
   const label={fixed:'Fixed', 'already-fixed':'Already addressed', 'left-open':'Left open', 'needs-decision':'Needs your decision'}[row.status];
   bullets.push('- ['+(item.type==='thread'?'Inline thread':item.type==='review'?'Review':'PR comment')+']('+item.url+'): **'+label+'.** '+safeMarkdown(row.note));
   if(item.type!=='thread'&&['fixed','already-fixed'].includes(row.status))handled.push(row.key);
-  if(commit&&item.type==='thread'&&item.canResolve&&row.status==='fixed')resolved.push({id:item.id,key:item.key});
+  if(commit&&now.state==='OPEN'&&now.queued===false&&!now.queue&&item.type==='thread'&&item.canResolve&&row.status==='fixed')resolved.push({id:item.id,key:item.key});
  }
- const body=[heading,commit?'Commit: `'+commit+'`':'No code changes were pushed.',...bullets,
+ const body=[heading,commit?'Commit: `'+commit+'`':'No code changes were pushed.',...bullets,...issueBullets,
   ...(bullets.length<rows.length?['Feedback changed during the job; changed or closed items were not marked handled.']:[]),
   ...(evidence?['Validation: '+safeMarkdown(evidence).slice(0,1300)]:[]),...handled.map(k=>'<!-- spectral-handled:'+k+' -->')].join('\n\n');
  await write(repo,pull,body);
