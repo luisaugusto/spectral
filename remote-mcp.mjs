@@ -1,10 +1,12 @@
 import {createInterface} from 'node:readline';
 import {mac,remote,sessionPath,readRemote} from './nomac.mjs';
 import {safeOutputPath} from './core.mjs';
+import {createCommandTracker} from './job-progress.mjs';
 import {githubTools,githubReader} from './github-read.mjs';
 const id=process.env.SPECTRAL_NOMAC_SESSION;
 const github=process.env.SPECTRAL_JOB_REPO?githubReader({repo:process.env.SPECTRAL_JOB_REPO,issue:Number(process.env.SPECTRAL_JOB_ISSUE),pull:Number(process.env.SPECTRAL_JOB_PR)||null}):null;
 const checkout='/tmp/spectral-checkout';
+const progress=createCommandTracker(event=>{if(process.connected)process.send(event,()=>{})});
 const str={type:'string'}, num={type:'integer'};
 const specs=[
  ['exec','Run a command only on this job’s disposable remote Mac. CWD defaults to the repository. Long commands return a job ID.',{argv:{type:'array',items:str,minItems:1,maxItems:100},timeout_seconds:num},['argv']],
@@ -16,8 +18,14 @@ const asText=v=>({content:[{type:'text',text:JSON.stringify(v)}]});
 const asJob=d=>asText({id:d.job_id||d.job?.id||d.id,state:d.state||d.job?.state,exit_code:d.exit_code??d.job?.exit_code,stdout:String(d.stdout??d.job?.stdout??'').slice(-32000),stderr:String(d.stderr??d.job?.stderr??'').slice(-12000)});
 async function call(name,a){
  if(github&&githubTools.some(t=>t.name===name))return asText(await github(name,a));
- if(name==='exec'&&Array.isArray(a.argv)&&a.argv.length&&a.argv.every(x=>typeof x==='string'))return asJob(await remote(id,a.argv,{cwd:checkout,timeout:Math.max(1,Math.min(3600,a.timeout_seconds||300))}));
- if(name==='job'&&typeof a.id==='string'&&/^[\w-]{6,150}$/.test(a.id)){const d=await mac(sessionPath(id)+'/jobs/'+a.id+'?wait=35');return asJob(d)}
+ if(name==='exec'&&Array.isArray(a.argv)&&a.argv.length&&a.argv.every(x=>typeof x==='string')){
+  const command=progress.started(a.argv);
+  try{
+   const d=await remote(id,a.argv,{cwd:checkout,timeout:Math.max(1,Math.min(3600,a.timeout_seconds||300))});
+   progress.received(d,command);return asJob(d);
+  }catch(e){progress.failed(command);throw e}
+ }
+ if(name==='job'&&typeof a.id==='string'&&/^[\w-]{6,150}$/.test(a.id)){const d=await mac(sessionPath(id)+'/jobs/'+a.id+'?wait=35');progress.received({...d,job_id:a.id});return asJob(d)}
  if(name==='write'&&typeof a.path==='string'&&a.path.length<400&&!a.path.startsWith('/')&&!a.path.split('/').some(x=>['','.','..','.git'].includes(x))&&typeof a.content==='string'&&a.content.length<500000){
  await mac(sessionPath(id)+'/files',{method:'POST',body:{path:checkout+'/'+a.path,content:a.content}});return asText({written:a.path});
  }

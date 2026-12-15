@@ -74,6 +74,7 @@ test('HTTP: sample dependency gate, combined repair, queue lock, CSRF, design an
  mkdirSync(detail,{recursive:true});
  const report={outcome:'blocked',summary:'Source transfer failed.',evidence:'Verification detail. '.repeat(35)+'Final cause: Mac stopped. TOKEN=fixture-secret'};
  writeFileSync(detail+'/result.json',JSON.stringify(report));
+ writeFileSync(dir+'/runs/'+legacyID+'/changes.patch','synthetic patch');
  writeFileSync(dir+'/state.json',JSON.stringify({demo,jobs:[{
   id:legacyID,repo:'demo/spectral',issue:32,kind:'fix-both',state:'failed',note:[report.summary,report.evidence].join(' ').slice(0,420),
  }]}));
@@ -93,6 +94,11 @@ test('HTTP: sample dependency gate, combined repair, queue lock, CSRF, design an
  assert.equal((await jobDetails('https://example.invalid')).status,403);
  const details=await (await jobDetails(origin)).json();
  assert.match(details.detail,/Final cause: Mac stopped/);
+ assert.ok(details.progress.patchSavedAt);
+ assert.equal(details.progress.step,'Failed');
+ assert.equal(details.progress.command,null);
+ assert.equal(details.progress.lastOutputAt,null);
+ assert.doesNotMatch(JSON.stringify(details.progress),/synthetic patch/);
  assert.match(details.detail,/TOKEN=\[redacted\]/);
  assert.doesNotMatch(details.detail,/fixture-secret/);
  assert.ok((await load()).jobs.find(j=>j.id===legacyID).note.length<=420);
@@ -119,6 +125,9 @@ test('HTTP: sample dependency gate, combined repair, queue lock, CSRF, design an
  assert.equal(during.runningWorkflows,3);
  assert.equal(during.jobs.find(j=>j.id===other.job).state,'running');
  assert.equal(during.jobs.find(j=>j.id===retry.job).state,'running');
+ const activeDetail=await (await fetch(origin+'/api/job-details',{method:'POST',headers:{'content-type':'application/json',origin,'x-spectral-token':token},body:JSON.stringify({id:retry.job})})).json();
+ assert.equal(activeDetail.progress.state,'running');
+ assert.equal(activeDetail.progress.patchSavedAt,null);
  assert.equal(during.issues.find(i=>i.number===41).labels.some(l=>l.name==='Automation Error'),false);
  await wait(retry.job);await wait(other.job);await wait(another.job);
  const started=await (await post({issue:28,pr:82,kind:'fix-both'})).json();

@@ -1,5 +1,5 @@
 import http from 'node:http';
-import {readFileSync,mkdirSync,writeFileSync,renameSync,existsSync} from 'node:fs';
+import {readFileSync,mkdirSync,writeFileSync,renameSync,existsSync,statSync} from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
@@ -7,6 +7,7 @@ import {api,pages,gh,board,pr,status,comment,label,deps,disableAutoMerge} from '
 import {JOBS,validRepo,issueActions,statusName,prState,staleJobLabels,canQueue,canEnableAutoMerge,workflowCount} from './core.mjs';
 import {sample} from './demo.mjs';
 import {redactGitHubText} from './github-read.mjs';
+import {updateJobProgress} from './job-progress.mjs';
 import {execute,cleanup,nomacKey,readReview,approveReview,NOMAC_QUEUE_SECONDS} from './worker.mjs';
 import {NOMAC_LIMITS} from './nomac.mjs';
 const root=path.dirname(fileURLToPath(import.meta.url)), dir=path.resolve(process.env.SPECTRAL_DATA||path.join(root,'.spectral'));
@@ -52,6 +53,23 @@ function jobDetail(j){
  const suffix=note.startsWith(summary)?note.slice(summary.length).trim():'';
  return safeFailure(suffix?detail+'\n\n'+suffix:detail);
 }
+function publicProgress(j){
+ const p=j.progress||{}, command=p.command;
+ let patchSavedAt=null;
+ if(!['design'].includes(j.kind)){
+  try{
+   const patch=statSync(path.join(dir,'runs',j.id,'changes.patch'));
+   if(patch.isFile())patchSavedAt=p.patchSavedAt||patch.mtime.toISOString();
+  }catch{}
+ }
+ return {
+  state:j.state,phase:j.phase??null,kind:j.kind,
+  step:fail(j.state==='running'||j.state==='publishing'?j.note:j.state==='needs-review'?'Ready for review':j.state==='complete'?'Completed':j.state==='failed'?'Failed':j.state==='canceled'?'Canceled':j.state),
+  stepSince:j.stepSince||j.started||null,
+  command:command?{label:command.label,state:command.state,startedAt:command.startedAt,finishedAt:command.finishedAt??null}:null,
+  lastOutputAt:p.lastOutputAt??null,patchSavedAt,shots:j.shots||[],
+ };
+}
 async function getBoard(repo,closed,force=false){
  if(isDemo(repo))return db.demo;
  const k=repo+':'+closed;
@@ -69,7 +87,7 @@ function decorate(b){
   jobs:jobs.filter((j,n)=>n>=jobs.length-40||j.state==='needs-review'||active.has(j.id)).map(describeJob)};
 }
 async function finish(j,ctx,controller){
- const demo=isDemo(j.repo); const event=(s,phase)=>{if(j.note!==s||j.phase!==phase){j.note=s;j.phase=phase;save()}};
+ const demo=isDemo(j.repo); const event=(s,phase)=>{if(j.note!==s||j.phase!==phase){j.note=s;j.phase=phase;j.stepSince=new Date().toISOString();save()}};
  let result;
  try{
  const item=ctx.board.issues.find(i=>i.number===j.issue);
@@ -87,7 +105,9 @@ async function finish(j,ctx,controller){
  await label(j.repo,j.issue,JOBS[j.kind],true);
  flush(j.repo);
  if(!j.pr)await status(j.repo,j.issue,'In progress');
- result=await execute(j,ctx,dir,controller.signal,event,s=>{j.session=s;save()});
+ result=await execute(j,ctx,dir,controller.signal,event,s=>{j.session=s;save()},detail=>{
+  const p=j.progress??={};if(updateJobProgress(p,detail))save();
+ });
  if(j.kind==='design'){await comment(j.repo,j.issue,result.comment);await label(j.repo,j.issue,'design ready',true)}
  }
  j.shots=result?.shots||[];j.state=result?.review?'needs-review':'complete';if(result?.review)j.review=result.review;j.note=result?.note||'Complete. GitHub checks may still be running.';
@@ -104,7 +124,7 @@ async function finish(j,ctx,controller){
  try{await label(j.repo,j.issue,JOBS[j.kind],false)}catch{j.note+=' Could not clear the running label.'}
  if(j.session){try{await cleanup(j.session);j.session=null}catch{j.note+=' NoMac stop could not be confirmed. Check your NoMac dashboard; the session has a time and spend cap.'}}
  }
- delete j.phase;active.delete(j.id);flush(j.repo);save();
+ j.stepSince=new Date().toISOString();delete j.phase;active.delete(j.id);flush(j.repo);save();
  }
 }
 async function action(x){
@@ -202,7 +222,7 @@ const listener=http.createServer(async(req,res)=>{
  if(req.method==='POST'&&(req.headers.origin!=='http://'+host+':'+port||req.headers['x-spectral-token']!==token||req.headers['content-type']!=='application/json'))return out(403,{error:'Only this local Spectral tab can make changes.'});
  if(req.method==='GET'&&u.pathname==='/core.mjs'){res.writeHead(200,{...headers,'Content-Type':'text/javascript'});res.end(readFileSync(path.join(root,'core.mjs')));return}
  if(req.method==='GET'&&assets[u.pathname]){const [f,m]=assets[u.pathname];res.writeHead(200,{...headers,'Content-Type':m});res.end(readFileSync(path.join(root,'public',f)));return}
- if(req.method==='GET'&&u.pathname==='/api/config')return out(200,{token,default:defaultRepo(),nomacLimits:NOMAC_LIMITS,nomacQueueSeconds:NOMAC_QUEUE_SECONDS});
+ if(req.method==='GET'&&u.pathname==='/api/config')return out(200,{token,default:defaultRepo(),nomacLimits:NOMAC_LIMITS,nomacQueueSeconds:NOMAC_QUEUE_SECONDS,jobProgress:true});
  if(req.method==='GET'&&u.pathname==='/api/repos'){
  const names=await pages('user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member');return out(200,names.map(r=>r.full_name).filter(validRepo))}
  if(req.method==='GET'&&u.pathname==='/api/board'){
@@ -217,7 +237,7 @@ const listener=http.createServer(async(req,res)=>{
  const {id}=await body(req);
  const j=typeof id==='string'&&/^[0-9a-f-]{36}$/.test(id)&&db.jobs.find(j=>j.id===id&&(isDemo(j.repo)||isLive(j.repo)));
  if(!j)return out(404,{error:'No job details.'});
- return out(200,{detail:jobDetail(j)});
+ return out(200,{detail:jobDetail(j),progress:publicProgress(j)});
  }
  if(req.method==='POST'&&u.pathname==='/api/review')return out(200,await reviewAction(await body(req)));
  if(req.method==='POST'&&u.pathname==='/api/action')return out(200,await action(await body(req)));

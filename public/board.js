@@ -84,17 +84,64 @@ async function reviewNote(j){
   m.append(publish,discard);d.append(m,message);
  }catch(e){if(dialog.open&&$('dialog-title').textContent==='Review changes')d.replaceChildren(el('p','error',e.message));}
 }
+function progressCard(p){
+ const panel=el('dl','job-diagnostics');
+ const time=s=>s?new Date(s).toLocaleTimeString([], {hour:'numeric',minute:'2-digit',second:'2-digit'}):'';
+ const row=(name,value)=>panel.append(el('dt','',name),el('dd','',value));
+ row('Current step',p.step+(p.stepSince?' · since '+time(p.stepSince):''));
+ const c=p.command;
+ row('Last Mac command',c?c.label+' · '+c.state+(c.startedAt?' · '+time(c.startedAt):''):'None recorded');
+ row('Last log output seen',p.lastOutputAt?time(p.lastOutputAt):'None observed yet');
+ row('Patch saved locally',p.kind==='design'?'Not part of a design job':p.patchSavedAt?'Yes · '+time(p.patchSavedAt):'No');
+ return panel;
+}
 function workNote(j){
  if(j.state==='needs-review'){void reviewNote(j);return}
  const d=show('Workflow · '+(jobsLabels[j.kind]||j.kind));
- const message=el('p','dialog-note',j.note||j.state);d.append(message);
- if(['failed','canceled'].includes(j.state)){
-  const loading=el('p','hint','Loading full error details…');d.append(loading);
-  void req('/api/job-details',{id:j.id}).then(r=>{if(message.isConnected){message.textContent=r.detail;loading.remove()}})
-   .catch(()=>{if(loading.isConnected)loading.textContent='Could not load the full details. Reopen this job to try again.'});
+ const status=el('div','job-detail'), note=el('p','dialog-note',j.note||j.state);
+ const diagnostics=el('div',''), actions=el('div','menu'), images=el('div',''), feedback=el('p','hint','Loading job details…');
+ const pollIsCurrent=()=>dialog.open&&status.isConnected;
+ status.append(diagnostics,note,actions,feedback,images);d.append(status);
+ let timer,shotKey='';
+ const onClose=()=>clearTimeout(timer);
+ dialog.addEventListener('close',onClose,{once:true});
+ const updateShots=shots=>{
+  if(JSON.stringify(shots)===shotKey)return;
+  shotKey=JSON.stringify(shots);images.replaceChildren();
+  for(const s of shots){const img=el('img','shot');img.alt='Simulator screenshot';img.src='/artifact/'+j.id+'/'+s;images.append(img)}
+ };
+ const renderActions=(p)=>{
+  actions.replaceChildren();
+  if(p.state==='needs-review'){actions.append(btn('Review changes',()=>reviewNote(j),'primary'));return;}
+  if(p.state==='running')actions.append(btn(p.phase==='waiting-for-mac'?'Cancel queued job':'Cancel job',async e=>{
+   const button=e.currentTarget;button.disabled=true;
+   try{await req('/api/cancel',{id:j.id});dialog.close();await load(true)}
+   catch(e){notice(e.message,true);button.disabled=false}
+  }));
+ };
+ renderActions(j);updateShots(j.shots||[]);
+ async function poll(){
+  if(!pollIsCurrent())return;
+  try{
+   const r=await req('/api/job-details',{id:j.id});
+   if(!pollIsCurrent())return;
+   const p=r.progress;
+   note.textContent=r.detail;feedback.textContent='';
+   if(p){
+    const next=JSON.stringify(p);
+    if(next!==diagnostics.dataset.snapshot){
+     diagnostics.dataset.snapshot=next;diagnostics.replaceChildren(progressCard(p));renderActions(p);updateShots(p.shots||[]);
+    }
+    if(!['running','publishing'].includes(p.state)){dialog.removeEventListener('close',onClose);return;}
+   }else{dialog.removeEventListener('close',onClose);return;}
+  }catch(e){
+   if(!pollIsCurrent())return;
+   feedback.textContent='Couldn’t refresh job details. '+e.message;
+   if(!['running','publishing'].includes(j.state)){dialog.removeEventListener('close',onClose);return;}
+  }
+  timer=setTimeout(poll,4000);
  }
- if(j.state==='running')d.append(btn(j.phase==='waiting-for-mac'?'Cancel queued job':'Cancel job',async()=>{try{await req('/api/cancel',{id:j.id});dialog.close();await load(true)}catch(e){notice(e.message,true)}}));
- for(const s of j.shots||[]){const img=el('img','shot');img.alt='Simulator screenshot';img.src='/artifact/'+j.id+'/'+s;d.append(img)}
+ void poll();
 }
 
 function badge(p,i,j){

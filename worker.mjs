@@ -26,12 +26,13 @@ export async function checkAccount(signal,read=mac){
  if(entries.some(x=>x?.delivery!=='on_request'))throw Error('This NoMac account installs secrets on every Mac. Use an account without auto-installed secrets for Spectral.');
 
 }
-async function broker(session,repo,issue,pull){
+async function broker(session,repo,issue,pull,progress){
  const temp=mkdtempSync(path.join('/tmp','sp-')), sock=path.join(temp,'mcp.sock');
  const clients=new Set();
  const server=createServer(socket=>{
   clients.add(socket);
-  const child=spawn(process.execPath,[path.join(baseDir,'remote-mcp.mjs')],{env:{PATH:process.env.PATH,HOME:process.env.HOME,NOMAC_API_KEY:nomacKey(),SPECTRAL_NOMAC_SESSION:session,SPECTRAL_JOB_REPO:repo,SPECTRAL_JOB_ISSUE:String(issue),SPECTRAL_JOB_PR:String(pull||''),...(process.env.GH_CONFIG_DIR?{GH_CONFIG_DIR:process.env.GH_CONFIG_DIR}:{}),...(process.env.GH_TOKEN?{GH_TOKEN:process.env.GH_TOKEN}:{})},stdio:['pipe','pipe','ignore']});
+  const child=spawn(process.execPath,[path.join(baseDir,'remote-mcp.mjs')],{env:{PATH:process.env.PATH,HOME:process.env.HOME,NOMAC_API_KEY:nomacKey(),SPECTRAL_NOMAC_SESSION:session,SPECTRAL_JOB_REPO:repo,SPECTRAL_JOB_ISSUE:String(issue),SPECTRAL_JOB_PR:String(pull||''),...(process.env.GH_CONFIG_DIR?{GH_CONFIG_DIR:process.env.GH_CONFIG_DIR}:{}),...(process.env.GH_TOKEN?{GH_TOKEN:process.env.GH_TOKEN}:{})},stdio:['pipe','pipe','ignore','ipc']});
+  child.on('message',progress);
   child.stdin.on('error',()=>{});child.on('error',()=>socket.destroy());socket.on('error',()=>{});
   socket.pipe(child.stdin);child.stdout.pipe(socket);child.on('exit',()=>socket.destroy());socket.on('close',()=>{clients.delete(socket);child.kill()});
  });
@@ -209,7 +210,7 @@ export async function verifyRepairTarget({repo,number,head,base,baseRef,headRef}
  if(!prState(now).repair)stop('GitHub no longer reports a repairable conflict or failing check.');
 }
 
-export async function execute(job,ctx,dir,signal,event,track){
+export async function execute(job,ctx,dir,signal,event,track,progress=()=>{}){
  const {repo,issue,kind}=job, p=ctx.pr;
  const run=path.join(dir,'runs',job.id), bare=path.join(run,'git'), empty=path.join(run,'codex'), bundle=path.join(run,'source.bundle');
  mkdirSync(empty,{recursive:true,mode:0o700});
@@ -252,7 +253,7 @@ export async function execute(job,ctx,dir,signal,event,track){
  await runRemote(session,['git','-C',checkout,'branch','spectral-base','origin/spectral-base'],signal);
  await runRemote(session,['mkdir','-p',checkout+'/.spectral'],signal);
  event('Codex is working on the remote Mac…');
- const shim=await broker(session,repo,issue,p?.number);
+ const shim=await broker(session,repo,issue,p?.number,progress);
  const opts=codexOptions(servers,shim.sock);
  const schemaFile=path.join(empty,'result.schema.json'),out=path.join(empty,'result.json');writeFileSync(schemaFile,JSON.stringify(schema));
  try{await codexRun(['exec','--ephemeral','--sandbox','read-only','--skip-git-repo-check','--output-schema',schemaFile,'--output-last-message',out,...opts,'-'],{cwd:empty,env:codexEnv,input:prompt(job,issueData,comments,owner,head,base,p,ci)},signal)}finally{shim.close()}
@@ -264,7 +265,7 @@ export async function execute(job,ctx,dir,signal,event,track){
  try{const bytes=await readRemote(session,checkout+'/'+a,{signal});if(bytes.subarray(0,8).equals(Buffer.from('89504e470d0a1a0a','hex'))){const f=path.basename(a);writeFileSync(path.join(run,f),bytes,{mode:0o600});shots.push(f)}}catch{}
  }
  if(kind==='design')return {shots,note:summary,comment:'### Spectral design proposal\n\n'+summary+'\n\n### Validation\n'+evidence+(shots.length?'\n\n'+shots.length+' Simulator screenshot(s) available in the Spectral job details.':'')+'\n\nReply on the issue with your choice, then click Implement, or run Start Design again to revise.'};
- event('Validating the proposed patch before publishing…');
+ event('Copying the proposed patch from NoMac…');
  const patch=await readRemote(session,checkout+'/.spectral/changes.patch',{signal});
  if(repairMerge){
   const resolved=await waitJob(session,await remote(session,['git','-C',checkout,'rev-parse','--verify','MERGE_HEAD'],{signal}),signal);
@@ -274,6 +275,8 @@ export async function execute(job,ctx,dir,signal,event,track){
  }
  if(!patch.length&&!repairMerge)throw Error('No source patch was returned. '+summary);
  const f=path.join(run,'changes.patch');writeFileSync(f,patch,{mode:0o600});
+ progress({kind:'patchSaved',at:new Date().toISOString()});
+ event('Validating the saved patch before publishing…');
  await git('read-tree',head);
  if(patch.length){await git('apply','--cached','--check',f);await git('apply','--cached',f);}
  const reviewPaths=await validateStagedPatch(git,head,base,repairMerge,{holdForReview:true});
@@ -289,6 +292,7 @@ export async function execute(job,ctx,dir,signal,event,track){
   return {review:{...resultToPublish,digest:diffDigest(resultToPublish,diff)},shots,
    note:'Changes are ready for review. Nothing was pushed.'};
  }
+ event('Publishing the validated patch to GitHub…');
  return publishCommit(resultToPublish,git,signal);
 }
 

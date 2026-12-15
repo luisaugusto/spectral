@@ -17,3 +17,5 @@ dialog{width:min(410px,calc(100vw - 30px));max-height:85vh;overflow:auto;backgro
 .job-progress{font-size:12px;line-height:1.45;overflow-wrap:anywhere}
 
 dialog.review-dialog{width:min(920px,calc(100vw - 30px))}.review-diff{max-height:50vh;overflow:auto;padding:12px;background:var(--bg);border:1px solid var(--line);border-radius:8px;font-size:12px;line-height:1.45;white-space:pre;tab-size:4}
+
+.job-diagnostics{display:grid;grid-template-columns:minmax(100px,2fr) minmax(0,3fr);gap:7px 12px;border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:12px;line-height:1.4}.job-diagnostics dt{color:var(--muted)}.job-diagnostics dd{margin:0;overflow-wrap:anywhere}.job-detail .menu:empty,.job-detail .hint:empty{display:none}
