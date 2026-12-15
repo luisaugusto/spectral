@@ -32,6 +32,9 @@ export function validateEdits(entries,{baselineChanges=entries,allowEmpty=false,
  return reviewPaths;
 }
 
+export const canEnableAutoMerge=(p,repoAllowsAuto)=>!!repoAllowsAuto&&p?.state==='OPEN'&&
+ !p.draft&&!p.auto&&!p.queued&&!p.queue&&!mergeAllowed(p);
+
 export const canQueue=p=>!!p?.queueEnabled&&!p.queued&&!p.queue&&!p.auto&&!p.draft&&
  mergeAllowed(p);
 

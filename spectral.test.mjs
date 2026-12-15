@@ -4,7 +4,7 @@ import {spawn,execFileSync} from 'node:child_process';
 import {mkdtempSync,rmSync,writeFileSync,mkdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {once} from 'node:events';
-import {issueActions,prState,validateEdits,safeOutputPath,staleJobLabels,canQueue,workflowCount} from './core.mjs';
+import {issueActions,prState,validateEdits,safeOutputPath,staleJobLabels,canQueue,canEnableAutoMerge,workflowCount} from './core.mjs';
 import {diffDigest} from './worker.mjs';
 import {sample} from './demo.mjs';
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -35,6 +35,13 @@ test('manual queue follows GitHub merge eligibility, not optional check results'
  for(const change of [{auto:true},{mergeState:'UNKNOWN'},{mergeable:'CONFLICTING'},{queued:true},{queue:{position:1}},{review:'REVIEW_REQUIRED'},{draft:true}])
   assert.equal(canQueue({...p,...change}),false,JSON.stringify(change));
 });
+test('Merge when Ready is offered on a conflicting queue-protected PR only when auto-merge is off',()=>{
+ const p={state:'OPEN',queueEnabled:true,mergeable:'CONFLICTING',mergeState:'DIRTY',auto:false,queued:false};
+ assert.equal(canEnableAutoMerge(p,true),true);
+ assert.equal(canEnableAutoMerge(p,false),false);
+ for(const change of [{auto:true},{queued:true},{queue:{position:1}},{draft:true},{state:'CLOSED'},{mergeable:'MERGEABLE',mergeState:'UNSTABLE'}])
+  assert.equal(canEnableAutoMerge({...p,...change},true),false,JSON.stringify(change));
+});
 test('only upstream CI and Git configuration can pass through a repair merge',()=>{
  assert.throws(()=>validateEdits(['.github/workflows/test.yml']),/requires manual review/);
  assert.throws(()=>validateEdits(['.gitmodules']),/requires manual review/);
@@ -60,6 +67,7 @@ test('HTTP: sample dependency gate, combined repair, queue lock, CSRF, design an
   {...model,number:199,queueEnabled:true,rollup:'FAILURE',mergeState:'UNSTABLE'},
   {...model,number:200,queueEnabled:true,rollup:'FAILURE',mergeState:'BLOCKED'},
   {...model,number:201,queueEnabled:true,auto:true},
+  {...model,number:202,queueEnabled:true,rollup:'FAILURE',mergeable:'CONFLICTING',mergeState:'DIRTY'},
  ]});
  const legacyID='33333333-3333-4333-8333-333333333333';
  const detail=dir+'/runs/'+legacyID+'/codex';
@@ -92,6 +100,10 @@ test('HTTP: sample dependency gate, combined repair, queue lock, CSRF, design an
  assert.equal((await post({issue:42,kind:'todo'},'https://invalid.example')).status,403);
  assert.equal((await post({issue:99,pr:200,kind:'queue'})).status,400);
  assert.equal((await post({issue:99,pr:201,kind:'queue'})).status,400);
+ assert.equal((await post({issue:99,pr:202,kind:'queue'})).status,400);
+ assert.equal((await post({issue:99,pr:202,kind:'ready'})).status,200);
+ assert.equal((await load()).issues.find(i=>i.number===99).prs.find(p=>p.number===202).auto,true);
+ assert.equal((await post({issue:99,pr:202,kind:'ready'})).status,400);
  assert.equal((await post({issue:99,pr:199,kind:'queue'})).status,200);
  assert.equal((await post({issue:45,kind:'todo'})).status,400);
  assert.equal((await post({issue:30,pr:85,kind:'fix-checks'})).status,400);

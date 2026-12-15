@@ -4,7 +4,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {api,pages,gh,board,pr,status,comment,label,deps,disableAutoMerge} from './github.mjs';
-import {JOBS,validRepo,issueActions,statusName,prState,staleJobLabels,canQueue,workflowCount} from './core.mjs';
+import {JOBS,validRepo,issueActions,statusName,prState,staleJobLabels,canQueue,canEnableAutoMerge,workflowCount} from './core.mjs';
 import {sample} from './demo.mjs';
 import {redactGitHubText} from './github-read.mjs';
 import {execute,cleanup,nomacKey,readReview,approveReview,NOMAC_QUEUE_SECONDS} from './worker.mjs';
@@ -145,12 +145,12 @@ async function action(x){
  if(!actual||actual.draft)throw Error('This PR is not ready for review.');
  const s=prState(actual);
  if(kind==='merge'&&(!s.merge||actual.queueEnabled))throw Error('GitHub is not ready to merge this PR directly.');
- if(kind==='ready'&&(!b.auto||actual.auto||actual.queueEnabled||s.merge))throw Error('Auto-merge is not available right now.');
+ if(kind==='ready'&&!canEnableAutoMerge(actual,b.auto))throw Error('Auto-merge is not available right now.');
  if(kind==='queue'&&!canQueue(actual))throw Error('The PR is not eligible for manual queueing. Required checks or other branch rules may still be blocking it, or auto-merge may be enabled.');
  if(demo){if(kind==='merge'){actual.state='MERGED';if(!i.prs.some(p=>p.state==='OPEN'))i.state='closed'}else if(kind==='queue'){actual.queued=true;actual.queue={state:'QUEUED'}}else actual.auto=true}
  else{
- const meta=await api(`repos/${repo}`);
- const flags=kind==='queue'?[]:[meta.allow_squash_merge?'--squash':meta.allow_merge_commit?'--merge':'--rebase'];
+ const meta=actual.queueEnabled?null:await api(`repos/${repo}`);
+ const flags=actual.queueEnabled?[]:[meta.allow_squash_merge?'--squash':meta.allow_merge_commit?'--merge':'--rebase'];
  if(kind==='ready')flags.push('--auto');
  await gh('pr','merge',String(pnum),'-R',repo,'--match-head-commit',actual.sha,...flags);
  }

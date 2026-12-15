@@ -1,4 +1,4 @@
-import {canQueue,prState as pstatus} from './core.mjs';
+import {canQueue,canEnableAutoMerge,prState as pstatus} from './core.mjs';
 const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e};
 const $=id=>document.getElementById(id), board=$('board'),dialog=$('dialog'),body=$('dialog-body'), dropdown=$('card-actions');
 const col=['Backlog','Todo','In progress','In review','Done'], colors=['','todo','progress','review','done'];
@@ -145,7 +145,7 @@ function prMenu(anchor,p,i,j){
  if(!external){
  if(canQueue(p))add('queue');
  else if(!p.queueEnabled&&st.merge)add('merge');
- else if(!p.queueEnabled&&data.auto&&!p.auto)add('ready');
+ else if(canEnableAutoMerge(p,data.auto))add('ready');
  if(st.repair)add(st.repair,!data.workerReady||(p.headRepo&&p.headRepo.toLowerCase()!==data.repo.toLowerCase()),'Requires a connected NoMac and a same-repository PR branch');
  }
  d.append(m);
@@ -177,7 +177,7 @@ async function act(kind,i,p,duplicate,anchor,confirmed=false){
  const paid=isJob&&repo!=='demo/spectral';
  if(!confirmed&&(paid||['merge','ready','queue','not-planned'].includes(kind))){
  if(paid&&!nomacLimits){notice('Could not verify the NoMac spending limit. Refresh before starting a job.',true);return;}
- const msg=paid?'Start a new paid NoMac session? Its limits are '+nomacLimits.max_duration_seconds/60+' minutes and '+new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(Number(nomacLimits.spend_cap_microunits)/1e6)+'.':names[kind]+' for '+(p?'PR #'+p.number:'issue #'+i.number)+'?';
+ const msg=paid?'Start a new paid NoMac session? Its limits are '+nomacLimits.max_duration_seconds/60+' minutes and '+new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(Number(nomacLimits.spend_cap_microunits)/1e6)+'.':kind==='ready'&&p?.queueEnabled?'Enable auto-merge for PR #'+p.number+'? GitHub will add it to the merge queue when it meets the requirements.':names[kind]+' for '+(p?'PR #'+p.number:'issue #'+i.number)+'?';
  confirmInline(anchor,names[kind],msg,()=>act(kind,i,p,duplicate,null,true),paid);return;
  }
  const runningRepo=repo;
