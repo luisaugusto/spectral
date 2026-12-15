@@ -7,6 +7,7 @@ import {api,pages,gh,board,pr,status,comment,label,deps,disableAutoMerge,enableA
 import {JOBS,validRepo,issueActions,statusName,prState,staleJobLabels,canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,workflowCount,includesFeedback,repairAction,jobIssues,jobTouches,batchKinds,batchIssueNumbers,commonBatchActions} from './core.mjs';
 import {loadFeedback,feedbackDigest} from './review-feedback.mjs';
 import {sample} from './demo.mjs';
+import {publishScreenshots} from './screenshot-delivery.mjs';
 import {redactGitHubText} from './github-read.mjs';
 import {updateJobProgress} from './job-progress.mjs';
 import {execute,cleanup,nomacKey,readReview,approveReview,NOMAC_QUEUE_SECONDS} from './worker.mjs';
@@ -149,10 +150,12 @@ async function finish(j,ctx,controller){
   controller.signal.throwIfAborted();
   const reports=result.designs||[{issue:j.issue,body:result.comment}];
   const sent=[], missed=[];
+  j.shots=result.shots||[];
   for(const proposal of reports){
    try{
     controller.signal.throwIfAborted();
     await comment(j.repo,proposal.issue,proposal.body);sent.push(proposal.issue);
+    result.note+=await publishScreenshots({repo:j.repo,number:proposal.issue,target:'issue',run:path.join(dir,'runs',j.id),shots:proposal.shots??result.shots});
     await label(j.repo,proposal.issue,'design ready',true);
    }catch{missed.push(proposal.issue)}
   }

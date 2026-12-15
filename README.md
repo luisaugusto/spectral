@@ -29,7 +29,7 @@ Open [localhost:4317](http://127.0.0.1:4317) and select **demo/spectral** if it 
 
 ## Repository setup
 
-Live use requires Git, GitHub CLI, Codex CLI, and a NoMac account. A real repository is read-only until explicitly enabled. Set a local startup repository in `.spectral/preferences.json` with `{"defaultRepository":"owner/repo"}`; this changes only the startup selection. The Done column shows up to the ten most recently updated closed issues and links to the full list on GitHub.
+Live use requires Git, GitHub CLI, Codex CLI, and a NoMac account. To attach Simulator screenshots to design issue comments and implementation or repair PR comments, use a GitHub CLI version with the `comment --attach` flag (tested with 2.107.0). Only use synthetic data in captures: screenshots posted to a public repository are public. Captures remain in Spectral job details if an upload cannot be confirmed. A real repository is read-only until explicitly enabled. Set a local startup repository in `.spectral/preferences.json` with `{"defaultRepository":"owner/repo"}`; this changes only the startup selection. The Done column shows up to the ten most recently updated closed issues and links to the full list on GitHub.
 
 ## Enable real jobs
 Start with a disposable test repository. Don't point Spectral at a repository while another agent is writing to the same issues and branches. Neither the sample nor read-only GitHub browsing needs a NoMac key.
