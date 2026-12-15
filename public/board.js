@@ -6,7 +6,7 @@ const names={todo:'Move to Todo',design:'Start Design',implement:'Implement','fi
 const jobsLabels={design:'Design in progress',implement:'Implementing','fix-checks':'Fixing checks','fix-conflicts':'Fixing conflicts','fix-both':'Fixing checks and conflicts'};
 const jobStatus=j=>j.phase==='waiting-for-mac'?'Waiting for a Mac':j.phase==='starting-mac'?'Starting Mac':j.state==='publishing'?'Publishing changes':j.state==='submitting'?'Starting job':jobsLabels[j.kind]||j.kind;
 const activeLabels=['design pending','implementing','Fixing Conflicts','Fixing Signals','Fixing Conflicts and Signals'];
-let data,repo,token,nomacLimits,lastPayload,loading=false,seq=0,refreshPending=false;
+let data,repo,token,lastPayload,loading=false,seq=0,refreshPending=false;
 let menuAnchor=null, trackedPR=null;
 const submissions=new Map();
 const activeJobs=()=>[...submissions.values()].filter(j=>j.repo===data?.repo).concat((data?.jobs||[]).filter(j=>['running','publishing'].includes(j.state)));
@@ -46,11 +46,11 @@ window.addEventListener('scroll',()=>{if(menuOpen())placeMenu()},{capture:true,p
 function markTrigger(b){
  b.setAttribute('aria-controls',dropdown.id);b.setAttribute('aria-expanded','false');return b;
 }
-function confirmInline(anchor,title,message,confirm,paid=false){
+function confirmInline(anchor,title,message,confirm){
  trackedPR=null;
  const render=d=>{
  d.append(el('p','dropdown-note',message));
- const m=el('div','menu');m.append(btn(paid?'Start NoMac job':title,confirm),btn(paid?'Back without starting':'Cancel',()=>closeMenu(true),'quiet'));
+ const m=el('div','menu');m.append(btn(title,confirm),btn('Cancel',()=>closeMenu(true),'quiet'));
  d.append(m);
  };
  if(menuOpen()&&dropdown.contains(anchor)){render(menuHeading(title));placeMenu();dropdown.querySelector('.quiet').focus({preventScroll:true});}
@@ -221,11 +221,9 @@ async function act(kind,i,p,duplicate,anchor,confirmed=false){
  if(!data.writable)return;
  const key=repo+':'+i.number+':'+(p?.number||''), isJob=!!jobsLabels[kind];
  if(isJob&&activeJobs().some(j=>j.issue===i.number||(p&&j.pr===p.number)))return;
- const paid=isJob&&repo!=='demo/spectral';
- if(!confirmed&&(paid||['merge','ready','queue','not-planned'].includes(kind))){
- if(paid&&!nomacLimits){notice('Could not verify the NoMac spending limit. Refresh before starting a job.',true);return;}
- const msg=paid?'Start a new paid NoMac session? Its limits are '+nomacLimits.max_duration_seconds/60+' minutes and '+new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(Number(nomacLimits.spend_cap_microunits)/1e6)+'.':kind==='ready'&&p?.queueEnabled?'Enable auto-merge for PR #'+p.number+'? GitHub will add it to the merge queue when it meets the requirements.':names[kind]+' for '+(p?'PR #'+p.number:'issue #'+i.number)+'?';
- confirmInline(anchor,names[kind],msg,()=>act(kind,i,p,duplicate,null,true),paid);return;
+ if(!confirmed&&['merge','ready','queue','not-planned'].includes(kind)){
+ const msg=kind==='ready'&&p?.queueEnabled?'Enable auto-merge for PR #'+p.number+'? GitHub will add it to the merge queue when it meets the requirements.':names[kind]+' for '+(p?'PR #'+p.number:'issue #'+i.number)+'?';
+ confirmInline(anchor,names[kind],msg,()=>act(kind,i,p,duplicate,null,true));return;
  }
  const runningRepo=repo;
  if(isJob){
@@ -233,7 +231,7 @@ async function act(kind,i,p,duplicate,anchor,confirmed=false){
   if(p&&(menuOpen()||anchor))trackedPR={issue:i.number,pr:p.number};
   draw(true);
  }else closeMenu();
- if(dialog.open)dialog.close();notice(isJob?(p?'Starting repair for PR #'+p.number+'…':'Starting job for issue #'+i.number+'…'):'Applying '+names[kind].toLowerCase()+'…');
+ if(dialog.open)dialog.close();notice(isJob?'':'Applying '+names[kind].toLowerCase()+'…');
  try{
   const result=await req('/api/action',{repo:runningRepo,issue:i.number,kind,pr:p?.number,sha:p?.sha,duplicate});
   submissions.delete(key);
@@ -299,4 +297,4 @@ async function load(force=false){
 }
 $('repos').addEventListener('submit',e=>{e.preventDefault();repo=$('repo').value.trim().toLowerCase();dialog.close();notice('Loading repository…');load(true).then(()=>{if(data?.repo.toLowerCase()===repo.toLowerCase())notice('')})});
 $('search').addEventListener('input',()=>draw());$('closed').addEventListener('change',()=>load(true));$('refresh').addEventListener('click',()=>{notice('');load(true)});
-(async()=>{try{const c=await req('/api/config');token=c.token;nomacLimits=c.nomacLimits;repo=c.default;$('repo').value=repo;const dl=$('repo-list');const add=s=>{const o=el('option');o.value=s;dl.append(o)};add('demo/spectral');await load();req('/api/repos').then(x=>x.forEach(add)).catch(()=>{});setInterval(()=>{if(!dialog.open&&(!menuOpen()||trackedPR)&&!document.hidden)load()},6500)}catch(e){notice(e.message,true)}})();
+(async()=>{try{const c=await req('/api/config');token=c.token;repo=c.default;$('repo').value=repo;const dl=$('repo-list');const add=s=>{const o=el('option');o.value=s;dl.append(o)};add('demo/spectral');await load();req('/api/repos').then(x=>x.forEach(add)).catch(()=>{});setInterval(()=>{if(!dialog.open&&(!menuOpen()||trackedPR)&&!document.hidden)load()},6500)}catch(e){notice(e.message,true)}})();
