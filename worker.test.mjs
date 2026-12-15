@@ -4,7 +4,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {cmd} from './github.mjs';
 import assert from 'node:assert/strict';
-import {checkAccount,sessionOptions,codexOptions,codexFailure,verifyRepairTarget,allocate,makeAdmissionLane,prompt,followRepairBase,BaseAdvanced,requireForwardBase,materializeCandidate} from './worker.mjs';
+import {checkAccount,sessionOptions,codexOptions,codexFailure,verifyRepairTarget,allocate,makeAdmissionLane,prompt,verifyImplementationTarget,followRepairBase,BaseAdvanced,requireForwardBase,materializeCandidate} from './worker.mjs';
 
 const fixture=secrets=>async path=>{
  assert.equal(path,'/secrets','Preflight must not check Apple signing or allocate a session');
@@ -185,4 +185,60 @@ test('a real Git conflict on newer main preserves the earlier repair and both fi
  assert.equal(await git('show',done+':test.txt'),'existing repair\n');
  assert.equal(await git('show',done+':app.txt'),'source work\nupstream edit\n');
  assert.deepEqual((await git('show','-s','--format=%P',done)).trim().split(' '),[head,next]);
+});
+
+test('implementation retries confirmed advances, but never overwrites a linked PR or follows a renamed default branch',async()=>{
+ const repo='org/project',issue=154,base='a'.repeat(40),next='b'.repeat(40);
+ let branch=next, linked=false, defaultBranch='main', open=true;
+ const read=async path=>path.endsWith('/issues/154')?{state:open?'open':'closed'}:{commit:{sha:branch}};
+ const readBoard=async()=>({default:defaultBranch,issues:[{number:issue,state:'open',prs:linked?[{state:'OPEN'}]:[]}]});
+ const options={read,readBoard}, spec={repo,issue,base,baseRef:'main'};
+ await assert.rejects(verifyImplementationTarget(spec,options),e=>e instanceof BaseAdvanced&&e.next===next);
+ await verifyImplementationTarget({...spec,base:next},options);
+ linked=true;
+ await assert.rejects(verifyImplementationTarget(spec,options),/Another PR was attached/);
+ linked=false;defaultBranch='new-main';
+ await assert.rejects(verifyImplementationTarget(spec,options),/default branch changed/);
+ defaultBranch='main';open=false;
+ await assert.rejects(verifyImplementationTarget(spec,options),/issue is no longer open/);
+ open=true;branch='not-a-sha';
+ await assert.rejects(verifyImplementationTarget(spec,options),e=>!(e instanceof BaseAdvanced)&&/did not confirm/.test(e.message));
+});
+
+test('implementation survives a real target-branch conflict and prepares an exact diff against latest main',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'spectral-implement-base-'));
+ t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const git=(...args)=>cmd('git',['-C',dir,'-c','user.email=test@example.com','-c','user.name=Test',...args]);
+ const save=async(message)=>{
+  await git('add','.');await git('commit','-m',message);return (await git('rev-parse','HEAD')).trim();
+ };
+ await git('init','-b','main');
+ const app=join(dir,'app.txt'),ci=join(dir,'.gitattributes'),tests=join(dir,'tests.txt');
+ writeFileSync(app,'original\n');writeFileSync(ci,'*.txt text\n');
+ const first=await save('initial main');
+ await git('switch','--detach',first);
+ writeFileSync(app,'implementation\n');writeFileSync(tests,'new regression\n');
+ const candidate=await save('saved implementation');
+ await git('switch','main');
+ writeFileSync(app,'upstream\n');writeFileSync(ci,'*.txt text eol=lf\n');
+ const latest=await save('main advanced with unrelated Git configuration');
+ const done=await followRepairBase(async round=>{
+  if(!round)throw new BaseAdvanced(latest);
+  await git('switch','--detach',candidate);
+  await assert.rejects(git('merge','--no-commit','--no-ff',latest),/Command failed/);
+  writeFileSync(app,'upstream\nimplementation\n');
+  await git('add','app.txt');
+  const patch=await git('diff','--cached','--binary','HEAD');
+  return materializeCandidate(git,{start:candidate,head:first,base:latest,repairMerge:true,implementation:true,patch,run:dir,message:'implementation'});
+ },async sha=>requireForwardBase(git,first,sha));
+ assert.equal((await git('show','-s','--format=%P',done.commit)).trim(),latest);
+ assert.equal(await git('show',done.commit+':app.txt'),'upstream\nimplementation\n');
+ assert.equal(await git('show',done.commit+':tests.txt'),'new regression\n');
+ assert.equal(await git('show',done.commit+':.gitattributes'),'*.txt text eol=lf\n');
+ assert.deepEqual(done.reviewPaths,[]);
+ assert.deepEqual((await git('diff','--name-only',latest,done.commit)).trim().split('\n'),['app.txt','tests.txt']);
+ writeFileSync(ci,'*.txt -text\n');await git('add','.gitattributes');
+ const withEdit=await git('diff','--cached','--binary','HEAD');
+ const review=await materializeCandidate(git,{start:candidate,head:first,base:latest,repairMerge:true,implementation:true,patch:withEdit,run:dir,message:'implementation'});
+ assert.deepEqual(review.reviewPaths,['.gitattributes']);
 });
