@@ -10,6 +10,7 @@ import {redactGitHubText} from './github-read.mjs';
 import {updateJobProgress} from './job-progress.mjs';
 import {execute,cleanup,nomacKey,readReview,approveReview,NOMAC_QUEUE_SECONDS} from './worker.mjs';
 import {NOMAC_LIMITS} from './nomac.mjs';
+import {recordJobNotification,observeIssueStatuses} from './notifications.mjs';
 const root=path.dirname(fileURLToPath(import.meta.url)), dir=path.resolve(process.env.SPECTRAL_DATA||path.join(root,'.spectral'));
 mkdirSync(dir,{recursive:true,mode:0o700});
 const file=path.join(dir,'state.json'), live=new Set((process.env.SPECTRAL_LIVE_REPOS||'').toLowerCase().split(',').map(x=>x.trim()).filter(validRepo));
@@ -79,6 +80,23 @@ async function getBoard(repo,closed,force=false){
  }
  return cached.get(k).promise;
 }
+const notificationFetches=new Map();
+const notificationFeed=repo=>((db.notifications??={})[repo]??={seq:0,events:[]});
+async function refreshIssueNotifications(repo){
+ const feed=notificationFeed(repo);
+ if(isDemo(repo)){
+  if(observeIssueStatuses(feed,db.demo.issues))save();
+  return;
+ }
+ const existing=notificationFetches.get(repo);
+ if(existing&&(existing.pending||Date.now()-existing.time<30000))return existing.promise;
+ const entry={time:Date.now(),pending:true};
+ entry.promise=pages(`repos/${repo}/issues?state=all&per_page=100`)
+  .then(issues=>{if(observeIssueStatuses(feed,issues))save();return true;})
+  .catch(()=>false).finally(()=>{entry.pending=false;});
+ notificationFetches.set(repo,entry);
+ return entry.promise;
+}
 const flush=repo=>{for(const k of cached.keys())if(k.startsWith(repo+':'))cached.delete(k)};
 const describeJob=({issue,pr,kind,state,id,note,shots,started,phase})=>({issue,pr,kind,state,id,note:fail(note),shots,started,phase});
 function decorate(b){
@@ -124,6 +142,8 @@ async function finish(j,ctx,controller){
  try{await label(j.repo,j.issue,JOBS[j.kind],false)}catch{j.note+=' Could not clear the running label.'}
  if(j.session){try{await cleanup(j.session);j.session=null}catch{j.note+=' NoMac stop could not be confirmed. Check your NoMac dashboard; the session has a time and spend cap.'}}
  }
+ if(demo)observeIssueStatuses(notificationFeed(j.repo),db.demo.issues);
+ recordJobNotification(notificationFeed(j.repo),j,'running');
  j.stepSince=new Date().toISOString();delete j.phase;active.delete(j.id);flush(j.repo);save();
  }
 }
@@ -136,7 +156,7 @@ async function action(x){
  if(gates.has(gate)||(pnum&&gates.has(pg)))throw Error('Another action is already being checked.');
  gates.add(gate);if(pnum)gates.add(pg);
  try{
- const demo=isDemo(repo); const b=await getBoard(repo,false,!demo);
+ const demo=isDemo(repo); if(demo)await refreshIssueNotifications(repo); const b=await getBoard(repo,false,!demo);
  const i=b.issues.find(i=>i.number===n);
  if(!i||i.state==='closed')throw Error('Issue is no longer open.');
  if(kind!=='disable-auto'&&busy(repo,n,pnum))throw Error('A job is already running on this issue or PR.');
@@ -181,10 +201,11 @@ async function action(x){
  if(!demo&&!nomacKey())throw Error('Connect NoMac before starting a real job. See setup in the README.');
  const j={repo,issue:n,pr:pnum,kind,id:randomUUID(),state:'running',started:new Date().toISOString(),note:'Starting…'};
  const controller=new AbortController();db.jobs.push(j);save();active.set(j.id,controller);
- if(demo&&!pnum)i.status.name='In progress';
+ if(demo&&!pnum){i.status.name='In progress';observeIssueStatuses(notificationFeed(repo),db.demo.issues);save();}
  void finish(j,{board:b,pr:actual},controller);
  return {job:j.id,run:describeJob(j)};
  }else throw Error('Unknown action.');
+ if(demo)await refreshIssueNotifications(repo);
  save();flush(repo);return {ok:true};
  }finally{gates.delete(gate);if(pnum)gates.delete(pg)}
 }
@@ -208,7 +229,7 @@ async function reviewAction({id,choice,digest}){
   j.state='complete';j.note=result.note;delete j.review;delete j.errorDetail;
   return {ok:true,note:j.note};
  }catch(e){j.state=e.branchPublished?'failed':'needs-review';if(e.branchPublished)delete j.review;rememberFailure(j,e);throw e}
- finally{for(const k of keys)gates.delete(k);active.delete(id);flush(j.repo);save()}
+ finally{if(j.state!=='needs-review')recordJobNotification(notificationFeed(j.repo),j,'publishing');for(const k of keys)gates.delete(k);active.delete(id);flush(j.repo);save()}
 }
 const host='127.0.0.1',port=Number(process.env.PORT||4317);
 const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"};
@@ -225,6 +246,14 @@ const listener=http.createServer(async(req,res)=>{
  if(req.method==='GET'&&u.pathname==='/api/config')return out(200,{token,default:defaultRepo(),nomacLimits:NOMAC_LIMITS,nomacQueueSeconds:NOMAC_QUEUE_SECONDS,jobProgress:true});
  if(req.method==='GET'&&u.pathname==='/api/repos'){
  const names=await pages('user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member');return out(200,names.map(r=>r.full_name).filter(validRepo))}
+ if(req.method==='POST'&&u.pathname==='/api/notifications'){
+ const input=await body(req),repo=typeof input.repo==='string'?input.repo.toLowerCase():'';
+ if(!validRepo(repo))throw Error('Enter owner/repository.');
+ // Notification tracking is limited to the selected local demo or enabled live repositories.
+ if(!isDemo(repo)&&!isLive(repo))return out(200,{events:[],supported:false,issueSync:true});
+ const issueSync=(await refreshIssueNotifications(repo))!==false;
+ return out(200,{events:notificationFeed(repo).events,supported:true,issueSync});
+ }
  if(req.method==='GET'&&u.pathname==='/api/board'){
  const repo=u.searchParams.get('repo')||demoID;if(!validRepo(repo))throw Error('Enter owner/repository.');
  return out(200,decorate(await getBoard(repo.toLowerCase(),u.searchParams.get('closed')==='1',u.searchParams.get('fresh')==='1')))}
@@ -250,12 +279,14 @@ const listener=http.createServer(async(req,res)=>{
 listener.listen(port,host,()=>console.log('Spectral: http://'+host+':'+port));
 async function recover(){
  for(const j of db.jobs.filter(j=>j.state==='running'||j.state==='publishing'||j.session)){
+ const previous=j.state;
  if(j.state==='publishing'){j.state='failed';j.note='Spectral stopped during publishing. Check GitHub before trying again.';delete j.review}
  if(j.state==='running'){j.state='failed';j.note='Spectral restarted during this job. Recheck GitHub before retrying.'}
  if(!isDemo(j.repo)&&isLive(j.repo)){
  if(j.session){try{await cleanup(j.session);j.session=null}catch{j.note+=' NoMac stop unconfirmed.'}}
  try{await label(j.repo,j.issue,JOBS[j.kind],false)}catch{}
  }
+ recordJobNotification(notificationFeed(j.repo),j,previous);
  save();
  }
 }

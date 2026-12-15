@@ -43,3 +43,29 @@ test('keep confirmations for merging, auto-merge, queueing, and closing not plan
  assert.equal(calls.length,0);
  assert.equal(confirmations.length,4);
 });
+
+test('desktop alerts are opt-in, generic and not repeated by the next poll',async()=>{
+ const stub={addEventListener(){}};
+ const storage=new Map(), shown=[];
+ // Initialize from the current feed on first view and never replay its history.
+ const context={
+  document:{getElementById:()=>stub},window:{addEventListener(){}},fetch:()=>new Promise(()=>{}),
+  localStorage:{getItem:key=>storage.get(key)??null,setItem:(k,v)=>storage.set(k,String(v))},
+  Notification:class{static permission='granted';constructor(title,options){shown.push({title,...options})}},
+  events:[{id:1,kind:'issue',to:'Sensitive title'}],
+ };
+ const app=runInNewContext(source+`
+ repo='org/project';drawNotifications=()=>{};
+ req=async()=>({events,issueSync:true,supported:true});
+ ({pollNotifications,enable:()=>writeLocal(notifySettings,'on')});
+ `,context);
+ await app.pollNotifications();
+ context.events.push({id:2,kind:'job',title:'Job completed'});
+ await app.pollNotifications();
+ assert.equal(shown.length,0);
+ app.enable();
+ context.events.push({id:3,kind:'issue',to:'Sensitive title'});
+ await app.pollNotifications();await app.pollNotifications();
+ assert.equal(shown.length,1);
+ assert.equal(shown[0].body,'An issue moved to a different status.');
+});

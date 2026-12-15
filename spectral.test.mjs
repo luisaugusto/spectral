@@ -90,6 +90,11 @@ test('HTTP: sample dependency gate, combined repair, queue lock, CSRF, design an
  assert.equal((await (await fetch(origin+'/api/config')).json()).default,'sample/projects');
  const post=async (data,site=origin)=>fetch(origin+'/api/action',{method:'POST',headers:{'content-type':'application/json',origin:site,'x-spectral-token':token},body:JSON.stringify({repo:'demo/spectral',...data})});
  const load=async()=> (await (await fetch(origin+'/api/board')).json());
+ const notifications=async(site=origin,repo='demo/spectral')=>fetch(origin+'/api/notifications',{method:'POST',headers:{'content-type':'application/json',origin:site,'x-spectral-token':token},body:JSON.stringify({repo})});
+ assert.equal((await notifications('https://example.invalid')).status,403);
+ assert.equal((await (await notifications(origin,'org/readonly')).json()).supported,false);
+ assert.deepEqual((await (await notifications()).json()).events,[]);
+ assert.match(await (await fetch(origin)).text(),/id="notification-panel"/);
  const jobDetails=async(site)=>fetch(origin+'/api/job-details',{method:'POST',headers:{'content-type':'application/json',origin:site,'x-spectral-token':token},body:JSON.stringify({id:legacyID})});
  assert.equal((await jobDetails('https://example.invalid')).status,403);
  const details=await (await jobDetails(origin)).json();
@@ -146,6 +151,12 @@ test('HTTP: sample dependency gate, combined repair, queue lock, CSRF, design an
  assert.equal((await post({issue:42,pr:142,kind:'disable-auto'})).status,400);
  assert.equal((await post({issue:30,pr:85,kind:'disable-auto'})).status,400);
  assert.equal((await load()).issues.find(i=>i.number===30).prs[0].queue.position,2);
+ const feed=await (await notifications()).json();
+ assert.equal(feed.issueSync,true);
+ assert.ok(feed.events.some(e=>e.kind==='issue'&&e.issue===42&&e.from==='Backlog'&&e.to==='Todo'));
+ assert.ok(feed.events.some(e=>e.kind==='issue'&&e.issue===42&&e.to==='In review'));
+ assert.equal(feed.events.filter(e=>e.job===started.job&&e.title==='Job completed').length,1);
+ assert.deepEqual((await (await notifications()).json()).events,feed.events);
  }finally{server.kill('SIGTERM');await once(server,'exit');rmSync(dir,{recursive:true,force:true})}
 });
 

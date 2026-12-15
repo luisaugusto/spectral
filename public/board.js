@@ -295,6 +295,81 @@ async function load(force=false){
  const c=++seq,current=repo;loading=true;
  try{const x=await req('/api/board?repo='+encodeURIComponent(current)+'&closed='+($('closed').checked?1:0)+(force?'&fresh=1':''));if(c===seq){const next=JSON.stringify(x);data=x;if(force||next!==lastPayload){lastPayload=next;draw(true)}}}catch(e){if(c===seq){notice(e.message,true);if(data?.repo!==current){data=null;board.replaceChildren()}}}finally{if(c===seq){loading=false;if(refreshPending){refreshPending=false;void load()}}}
 }
-$('repos').addEventListener('submit',e=>{e.preventDefault();repo=$('repo').value.trim().toLowerCase();dialog.close();notice('Loading repository…');load(true).then(()=>{if(data?.repo.toLowerCase()===repo.toLowerCase())notice('')})});
+let notifyRepo,notifyFeed={events:[]},notifyPending,notifyError=false;
+const notifySettings='spectral:desktop-notifications';
+const readLocal=k=>{try{return localStorage.getItem(k)}catch{return null}};
+const writeLocal=(k,v)=>{try{localStorage.setItem(k,v)}catch{}};
+const notifyKey=(r,type)=>'spectral:notifications:'+r+':'+type;
+const readCursor=(r,type)=>Number(readLocal(notifyKey(r,type)))||0;
+const desktopsOn=()=>typeof Notification!=='undefined'&&Notification.permission==='granted'&&readLocal(notifySettings)==='on';
+function drawNotifications(){
+ const list=$('notification-list'), n=$('notification-count'), msg=$('notification-message'), desktop=$('notifications-desktop');
+ const mine=notifyRepo===repo, events=mine?notifyFeed.events:[];
+ const read=readCursor(repo,'read'), unread=events.filter(e=>e.id>read).length;
+ n.textContent=unread>99?'99+':String(unread);n.hidden=!unread;
+ $('notifications').setAttribute('aria-label',unread?'Notifications, '+unread+' unread':'Notifications');
+ $('notifications-read').disabled=!unread;
+ const unsupported=typeof Notification==='undefined'||!window.isSecureContext;
+ desktop.disabled=unsupported||notifyFeed.supported===false||repo==='demo/spectral'||(!unsupported&&Notification.permission==='denied');
+ desktop.textContent=unsupported?'Desktop alerts unavailable in this browser':Notification.permission==='denied'?'Desktop alerts blocked by browser':desktopsOn()?'Disable desktop alerts':'Enable desktop alerts';
+ msg.textContent=notifyError?'Could not check for notifications. Trying again soon.':
+  !mine?'Checking for updates…':notifyFeed.supported===false?'Notifications are available for writable repositories.':
+  !notifyFeed.issueSync?'Could not refresh GitHub issue changes. Job updates are still shown.':
+  !events.length?'No new activity yet.':'';
+ msg.hidden=!msg.textContent;
+ list.replaceChildren();
+ for(const e of [...events].reverse()){
+  const li=el('li',e.id>read?'unread':'');
+  const title=e.kind==='issue'?'Issue #'+e.issue+' moved to '+e.to:e.title+' · '+(e.pr?'PR #'+e.pr:'Issue #'+e.issue);
+  li.append(el('strong','',title),el('span','hint',e.kind==='issue'?e.from+' → '+e.to:(jobsLabels[e.workflow]||e.workflow||'Spectral workflow')));
+  const row=el('div','notification-row');
+  row.append(el('time','hint',new Date(e.at).toLocaleString()));
+  const job=e.job&&data?.jobs?.find(j=>j.id===e.job);
+  if(job)row.append(btn('View job',()=>{$('notification-panel').hidePopover();workNote(job)},'quiet'));
+  else if(repo!=='demo/spectral')row.append(link('Open on GitHub','https://github.com/'+repo+'/'+(e.pr?'pull/'+e.pr:'issues/'+e.issue)));
+  li.append(row);list.append(li);
+ }
+}
+function desktopAlert(event,current){
+ try {
+  const n=new Notification('Spectral', {body:event.kind==='issue'?'An issue moved to a different status.':event.title+'.',tag:'spectral:'+current+':'+event.id});
+  n.onclick=()=>{window.focus();const panel=$('notification-panel');if(!panel.matches(':popover-open'))panel.showPopover();n.close();};
+ }catch{} // The inbox remains usable when the OS or browser suppresses alerts.
+}
+async function pollNotifications(){
+ if(!repo||notifyPending===repo)return;
+ const current=repo;notifyPending=current;
+ try{
+  const fresh=await req('/api/notifications',{repo:current});
+  if(repo!==current)return;
+  notifyRepo=current;notifyFeed=fresh;notifyError=false;
+  const max=fresh.events.at(-1)?.id;
+  if(max!==undefined&&current!=='demo/spectral'){
+   const raw=readLocal(notifyKey(current,'delivered'));
+   const previous=Number(raw)||0;
+   // Claim delivery before notifying, so another open tab sees the new cursor.
+   if(raw===null||max>previous){
+    writeLocal(notifyKey(current,'delivered'),max);
+    if(raw!==null&&desktopsOn())for(const e of fresh.events.filter(e=>e.id>previous))desktopAlert(e,current);
+   }
+  }
+ }catch{if(repo===current)notifyError=true;}
+ finally{if(notifyPending===current)notifyPending=null;if(repo===current)drawNotifications();}
+}
+$('notifications').addEventListener('click',()=>{drawNotifications();void pollNotifications()});
+$('notifications-read').addEventListener('click',()=>{
+ if(notifyRepo===repo)writeLocal(notifyKey(repo,'read'),notifyFeed.events.at(-1)?.id||0);
+ drawNotifications();
+});
+$('notifications-desktop').addEventListener('click',async()=>{
+ if(desktopsOn())writeLocal(notifySettings,'off');
+ else if(typeof Notification!=='undefined'){
+  try{if(await Notification.requestPermission()==='granted')writeLocal(notifySettings,'on');}catch{}
+ }
+ drawNotifications();
+});
+window.addEventListener('storage',e=>{if(e.key?.startsWith('spectral:'))drawNotifications()});
+window.addEventListener('focus',()=>{void pollNotifications()});
+$('repos').addEventListener('submit',e=>{e.preventDefault();repo=$('repo').value.trim().toLowerCase();notifyError=false;drawNotifications();void pollNotifications();dialog.close();notice('Loading repository…');load(true).then(()=>{if(data?.repo.toLowerCase()===repo.toLowerCase())notice('')})});
 $('search').addEventListener('input',()=>draw());$('closed').addEventListener('change',()=>load(true));$('refresh').addEventListener('click',()=>{notice('');load(true)});
-(async()=>{try{const c=await req('/api/config');token=c.token;repo=c.default;$('repo').value=repo;const dl=$('repo-list');const add=s=>{const o=el('option');o.value=s;dl.append(o)};add('demo/spectral');await load();req('/api/repos').then(x=>x.forEach(add)).catch(()=>{});setInterval(()=>{if(!dialog.open&&(!menuOpen()||trackedPR)&&!document.hidden)load()},6500)}catch(e){notice(e.message,true)}})();
+(async()=>{try{const c=await req('/api/config');token=c.token;repo=c.default;$('repo').value=repo;const dl=$('repo-list');const add=s=>{const o=el('option');o.value=s;dl.append(o)};add('demo/spectral');void pollNotifications();setInterval(pollNotifications,12500);await load();req('/api/repos').then(x=>x.forEach(add)).catch(()=>{});setInterval(()=>{if(!dialog.open&&(!menuOpen()||trackedPR)&&!document.hidden)load()},6500)}catch(e){notice(e.message,true)}})();

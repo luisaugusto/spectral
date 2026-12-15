@@ -19,3 +19,13 @@ dialog{width:min(410px,calc(100vw - 30px));max-height:85vh;overflow:auto;backgro
 dialog.review-dialog{width:min(920px,calc(100vw - 30px))}.review-diff{max-height:50vh;overflow:auto;padding:12px;background:var(--bg);border:1px solid var(--line);border-radius:8px;font-size:12px;line-height:1.45;white-space:pre;tab-size:4}
 
 .job-diagnostics{display:grid;grid-template-columns:minmax(100px,2fr) minmax(0,3fr);gap:7px 12px;border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:12px;line-height:1.4}.job-diagnostics dt{color:var(--muted)}.job-diagnostics dd{margin:0;overflow-wrap:anywhere}.job-detail .menu:empty,.job-detail .hint:empty{display:none}
+#notification-panel{position:fixed;inset:58px 28px auto auto;margin:0;width:min(380px,calc(100vw - 24px));max-height:75vh;overflow:auto;padding:12px;color:var(--ink);background:#261e33;border:1px solid #5a466e;border-radius:10px;box-shadow:0 12px 30px #100a1db3}
+.notification-head,.notification-row{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.notification-head{padding-bottom:8px;border-bottom:1px solid var(--line)}
+#notification-list{list-style:none;margin:6px 0 10px;padding:0}
+#notification-list li{padding:8px 9px;border-bottom:1px solid var(--line)}
+#notification-list li.unread{border-left:2px solid var(--accent);background:#31253f}
+#notification-list li>span{display:block;margin:2px 0}
+.notification-row .hint{margin-top:0}.notification-row a{font-size:11px;color:var(--accent)}
+.notification-count{margin-left:3px;padding:1px 5px;border-radius:8px;background:var(--accent);color:#221333}
+@media(max-width:660px){#notification-panel{right:12px;top:53px}}
