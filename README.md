@@ -22,3 +22,7 @@ This is a local pilot, not a hosted multi-user service. The CLI auth must have p
 Run automated tests with `npm test`.
 
 During a live job, Codex can ask the same bridge for GitHub issue and PR details, comments and reviews, workflow runs and steps, and paged job logs. These read-only calls are bound to the selected repository and use the host GitHub CLI. Spectral deliberately does not enable global GitHub MCP servers in its automated jobs, so other repositories and GitHub write tools are not exposed through the bridge. Existing GitHub writes still go through Spectral’s controlled publication and board actions.
+
+### Repair validation
+
+Conflict-only jobs run relevant fast checks instead of booting the Simulator for UI tests. Check repairs (including combined repairs after conflicts are resolved) use CI evidence to rerun just the failing test, suite, or build step. The job summary reports what ran and what still needs CI. The full iOS suite and coverage remain with repository CI (the merge queue for Tabletop Ledger).

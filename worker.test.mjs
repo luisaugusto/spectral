@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {checkAccount,sessionOptions,codexOptions,codexFailure,verifyRepairTarget,allocate,makeAdmissionLane} from './worker.mjs';
+import {checkAccount,sessionOptions,codexOptions,codexFailure,verifyRepairTarget,allocate,makeAdmissionLane,prompt} from './worker.mjs';
 
 const fixture=secrets=>async path=>{
  assert.equal(path,'/secrets','Preflight must not check Apple signing or allocate a session');
@@ -120,4 +120,17 @@ test('local queue admits in order and drops a canceled waiter without allocating
  ctrl.abort();await assert.rejects(canceled,/aborted/i);
  assert.deepEqual(log,[1]);release();await Promise.all([first,third,fourth]);
  assert.deepEqual(log,[1,3,4]);
+});
+
+test('repair brief scopes validation to the selected action and leaves the full suite to CI',()=>{
+ const brief=kind=>prompt({kind},{number:1,title:'Test repair',body:''},[],'owner','head','base',null,[]);
+ const conflict=brief('fix-conflicts'), checks=brief('fix-checks'), both=brief('fix-both');
+ for(const text of [conflict,checks,both])assert.match(text,/Do not run the full iOS\/Simulator suite or the full coverage job on NoMac/);
+ assert.match(conflict,/run fast checks only/);
+ assert.doesNotMatch(conflict,/-only-testing/);
+ assert.match(checks,/-only-testing/);
+ assert.match(checks,/do not widen to the full suite/);
+ assert.match(both,/Resolve conflicts first, then reassess/);
+ assert.match(both,/-only-testing/);
+ for(const kind of ['design','implement'])assert.doesNotMatch(brief(kind),/Do not run the full iOS\/Simulator suite/);
 });
