@@ -37,11 +37,21 @@ test('all live workflow buttons dispatch directly and show no launch banner',asy
  await invoke('fix-both',5,15);
  assert.equal(calls.length,5,'does not launch another repair on an active issue');
 });
-test('keep confirmations for merging, auto-merge, queueing, and closing not planned',async()=>{
+test('keep confirmations for merging, queueing, and closing not planned',async()=>{
  const {invoke,calls,confirmations}=setup();
- for(const kind of ['merge','ready','queue','not-planned'])await invoke(kind,1,kind==='not-planned'?undefined:10);
+ for(const kind of ['merge','queue','not-planned'])await invoke(kind,1,kind==='not-planned'?undefined:10);
  assert.equal(calls.length,0);
- assert.equal(confirmations.length,4);
+ assert.equal(confirmations.length,3);
+});
+
+test('Merge when Ready enables auto-merge directly with no banner',async()=>{
+ const {invoke,calls,notices,confirmations}=setup();
+ await invoke('ready',1,10);
+ assert.equal(calls.length,1);
+ assert.equal(calls[0].body.kind,'ready');
+ assert.equal(calls[0].body.sha,'expected');
+ assert.equal(confirmations.length,0);
+ assert.ok(notices.every(n=>!n.msg));
 });
 
 test('desktop alerts are opt-in, generic and not repeated by the next poll',async()=>{

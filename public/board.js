@@ -221,8 +221,8 @@ async function act(kind,i,p,duplicate,anchor,confirmed=false){
  if(!data.writable)return;
  const key=repo+':'+i.number+':'+(p?.number||''), isJob=!!jobsLabels[kind];
  if(isJob&&activeJobs().some(j=>j.issue===i.number||(p&&j.pr===p.number)))return;
- if(!confirmed&&['merge','ready','queue','not-planned'].includes(kind)){
- const msg=kind==='ready'&&p?.queueEnabled?'Enable auto-merge for PR #'+p.number+'? GitHub will add it to the merge queue when it meets the requirements.':names[kind]+' for '+(p?'PR #'+p.number:'issue #'+i.number)+'?';
+ if(!confirmed&&['merge','queue','not-planned'].includes(kind)){
+ const msg=names[kind]+' for '+(p?'PR #'+p.number:'issue #'+i.number)+'?';
  confirmInline(anchor,names[kind],msg,()=>act(kind,i,p,duplicate,null,true));return;
  }
  const runningRepo=repo;
@@ -231,7 +231,7 @@ async function act(kind,i,p,duplicate,anchor,confirmed=false){
   if(p&&(menuOpen()||anchor))trackedPR={issue:i.number,pr:p.number};
   draw(true);
  }else closeMenu();
- if(dialog.open)dialog.close();notice(isJob?'':'Applying '+names[kind].toLowerCase()+'…');
+ if(dialog.open)dialog.close();notice(isJob||kind==='ready'?'':'Applying '+names[kind].toLowerCase()+'…');
  try{
   const result=await req('/api/action',{repo:runningRepo,issue:i.number,kind,pr:p?.number,sha:p?.sha,duplicate});
   submissions.delete(key);
