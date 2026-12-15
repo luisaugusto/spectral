@@ -79,3 +79,29 @@ test('desktop alerts are opt-in, generic and not repeated by the next poll',asyn
  assert.equal(shown.length,1);
  assert.equal(shown[0].body,'An issue moved to a different status.');
 });
+
+test('toasts dismiss or expire without hiding errors on a timer',()=>{
+ const nodes=new Map();
+ const lookup=id=>{
+  if(!nodes.has(id))nodes.set(id,{addEventListener(){},setAttribute(key,value){this[key]=value;}});
+  return nodes.get(id);
+ };
+ const timers=new Map();let id=0;
+ const open=runInNewContext(source+'\nnotice;',{
+  document:{getElementById:lookup},window:{addEventListener(){}},fetch:()=>new Promise(()=>{}),
+  setTimeout:callback=>{timers.set(++id,callback);return id;},clearTimeout:id=>timers.delete(id),
+ });
+ open('Saved');
+ assert.equal(lookup('notice').className,'toast');
+ assert.equal(lookup('notice').hidden,false);
+ assert.equal(lookup('toast-message').textContent,'Saved');
+ assert.equal(lookup('toast-message').role,'status');
+ assert.equal(timers.size,1);
+ [...timers.values()][0]();
+ assert.equal(lookup('notice').hidden,true);
+ open('Could not save',true);
+ assert.equal(lookup('toast-message').role,'alert');
+ assert.equal(timers.size,0);
+ open('');
+ assert.equal(lookup('notice').hidden,true);
+});

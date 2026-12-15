@@ -57,7 +57,17 @@ function confirmInline(anchor,title,message,confirm){
  else showMenu(anchor,title,render);
 }
 
-function notice(msg,bad=false){const n=$('notice');n.textContent=msg;n.className='notice'+(bad?' error':'');n.hidden=!msg}
+let toastTimer;
+function notice(msg,bad=false){
+ clearTimeout(toastTimer);
+ const toast=$('notice'), message=$('toast-message');
+ toast.className='toast'+(bad?' error':'');
+ toast.hidden=!msg;
+ message.setAttribute('role',bad?'alert':'status');
+ message.textContent=msg;
+ if(msg&&!bad)toastTimer=setTimeout(()=>notice(''),5000);
+}
+$('toast-dismiss').addEventListener('click',()=>notice(''));
 async function req(url,payload){const r=await fetch(url,payload?{method:'POST',headers:{'Content-Type':'application/json','X-Spectral-Token':token},body:JSON.stringify(payload)}:{});const x=await r.json();if(!r.ok)throw Error(x.error);return x}
 function link(label,url,cls){const a=el('a',cls,label);if(typeof url==='string'&&/^https:\/\/github\.com\//.test(url)){a.href=url;a.target='_blank';a.rel='noopener noreferrer'}return a}
 function btn(label,f,cls='',disabled=false,title){const b=el('button',cls,label);b.type='button';b.disabled=disabled;if(title)b.title=title;b.addEventListener('click',f);return b}
