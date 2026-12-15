@@ -68,8 +68,9 @@ async function reviewNote(j){
  try{
   const review=await req('/api/review',{id:j.id,choice:'show'});
   if(!dialog.open||$('dialog-title').textContent!=='Review changes')return;
-  const {diff,digest,paths,target,repo}=review;
+  const {diff,digest,paths,target,repo,refreshed}=review;
   d.replaceChildren(el('p','dialog-note','Nothing has been pushed. Review the exact changes for '+repo+' → '+target+'.'));
+  if(refreshed)d.append(el('p','dialog-note','Updated to the latest target branch. Review this diff and approve again. Prior checks ran on the earlier base.'));
   d.append(el('p','hint','Needs review: '+paths.join(', ')));
   const patch=el('pre','review-diff',diff);patch.tabIndex=0;patch.setAttribute('aria-label','Proposed Git diff');d.append(patch);
   d.append(el('p','hint','Publishing can start GitHub Actions. Existing auto-merge settings stay in effect.'));
@@ -77,7 +78,11 @@ async function reviewNote(j){
   const m=el('div','menu');
   const run=async choice=>{
    publish.disabled=discard.disabled=true;message.textContent=choice==='approve'?'Publishing approved diff…':'Discarding…';
-   try{const x=await req('/api/review',{id:j.id,choice,digest:choice==='approve'?digest:undefined});dialog.close();notice(x.note);await load(true)}
+   try{
+    const x=await req('/api/review',{id:j.id,choice,digest:choice==='approve'?digest:undefined});
+    if(x.needsReview){await reviewNote(j);return}
+    dialog.close();notice(x.note);await load(true);
+   }
    catch(e){message.textContent=e.message;publish.disabled=discard.disabled=false;}
   };
   const publish=btn('Approve and publish',()=>run('approve'),'primary');

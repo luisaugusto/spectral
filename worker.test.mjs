@@ -284,3 +284,47 @@ test('NoMac reference is included in an applicable implementation batch only',()
  assert.match(brief('implement',[pair]),/Verified public GitHub Actions reference/);
  assert.doesNotMatch(brief('design',[pair]),/Verified public GitHub Actions reference/);
 });
+
+test('stale implementation review is refreshed without publishing, with fresh approval bound to the new base',async t=>{
+ const {refreshImplementationReview,diffDigest}=await import('./worker.mjs');
+ const dir=mkdtempSync(join(tmpdir(),'spectral-refresh-review-'));
+ t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const raw=(...args)=>cmd('git',['-C',dir,'-c','commit.gpgsign=false','-c','user.email=test@example.com','-c','user.name=Test',...args]);
+ const log=[];
+ const git=async(...args)=>{
+  log.push(args[0]);
+  if(args[0]==='fetch')return ''; // All fixture commits are present already.
+  if(args[0]==='push')assert.fail('Refresh must never push');
+  return raw(...args);
+ };
+ const save=async message=>{await raw('add','-A');await raw('commit','-m',message);return (await raw('rev-parse','HEAD')).trim()};
+ await raw('init','-b','main'); const ci=join(dir,'.gitattributes');
+ writeFileSync(ci,'*.txt text\n');writeFileSync(join(dir,'source.txt'),'old base\n');
+ const base=await save('base');
+ await raw('switch','-c','work');
+ writeFileSync(ci,'*.txt -text\n');
+ const commit=await save('worker');
+ const diff=await raw('diff','--binary','--full-index','--no-renames',base,commit);
+ await raw('switch','main');
+ writeFileSync(join(dir,'source.txt'),'upstream\n');
+ const latest=await save('upstream');
+ const r={repo:'org/test',issue:170,pull:null,head:base,base,baseRef:'main',target:'spectral/issue-170-test',commit,evidence:'Checks passed.',reviewPaths:['.gitattributes']};
+ r.digest=diffDigest(r,diff);
+ let verified;
+ const fresh=await refreshImplementationReview(r,diff,git,dir,latest,{verify:async x=>{verified=x.base}});
+ assert.equal(verified,latest);
+ assert.equal(fresh.base,latest);assert.equal(fresh.head,latest);
+ assert.equal((await raw('show','-s','--format=%P',fresh.commit)).trim(),latest);
+ assert.equal(await raw('show',fresh.commit+':source.txt'),'upstream\n');
+ assert.equal(await raw('show',fresh.commit+':.gitattributes'),'*.txt -text\n');
+ assert.notEqual(fresh.digest,r.digest);
+ assert.deepEqual(fresh.reviewPaths,r.reviewPaths);
+ assert.match(fresh.evidence,/earlier base/);
+ assert.ok(!log.includes('push'));
+ assert.equal(r.commit,commit);
+ await raw('read-tree',latest);
+ writeFileSync(ci,'*.txt binary\n');
+ const conflict=await save('an overlapping upstream change');
+ await assert.rejects(refreshImplementationReview(r,diff,git,dir,conflict,{verify:async()=>assert.fail()}),/overlap.*original diff is still available/);
+ assert.equal(await raw('show',commit+':.gitattributes'),'*.txt -text\n');
+});

@@ -493,14 +493,48 @@ async function checkedReview(j,dir,signal){
 }
 export async function readReview(j,dir){
  const {r,diff}=await checkedReview(j,dir);
- return {diff,digest:r.digest,paths:r.reviewPaths,repo:r.repo,target:r.target,baseRef:r.baseRef};
+ return {diff,digest:r.digest,paths:r.reviewPaths,repo:r.repo,target:r.target,baseRef:r.baseRef,refreshed:!!r.refreshed};
+}
+// Reapply a complete, digest-checked implementation diff without a checkout,
+// conflict resolution, repository execution, or any GitHub write. Only a fresh
+// approval can publish the result. PR repairs have different ancestry and leases.
+export async function refreshImplementationReview(r,diff,git,run,next,{verify=verifyImplementationTarget}={}){
+ if(r.pull||r.head!==r.base)throw Error('Only a saved new-PR implementation can be refreshed without a worker.');
+ if(!/^[a-f0-9]{40}$/.test(next||''))throw Error('GitHub did not confirm a new target commit.');
+ await git('fetch','--no-tags','https://github.com/'+r.repo+'.git',next);
+ await requireForwardBase(git,r.base,next);
+ let candidate;
+ try{
+  candidate=await materializeCandidate(git,{start:next,head:next,base:next,repairMerge:false,patch:diff,run,
+   implementation:true,message:'Spectral: implement issue #'+r.issue});
+ }catch(e){
+  if(/(?:patch does not apply|already exists in index|does not exist in index|does not match index|patch failed)/i.test(e.stderr||e.message))
+   throw Error('The saved changes overlap with new changes on the target branch. Nothing was pushed; the original diff is still available. A worker must resolve the overlap before it can be approved.');
+  throw e;
+ }
+ if(!candidate.reviewPaths.length)throw Error('The refreshed changes no longer require the same review. Nothing was pushed; the original diff is still available.');
+ const fresh={...r,head:next,base:next,commit:candidate.commit,reviewPaths:candidate.reviewPaths,refreshed:true,
+  evidence:String(r.evidence||'').split('\n\nTarget branch refreshed from ')[0]+'\n\nTarget branch refreshed from '+r.base.slice(0,7)+' to '+next.slice(0,7)+'. The saved patch applied cleanly; the previous validation ran on the earlier base. GitHub checks must validate this combination.'};
+ const freshDiff=await reviewDiff(git,fresh);
+ if(!freshDiff||/^GIT binary patch$/m.test(freshDiff))throw Error('The refreshed diff cannot be shown in full. Nothing was pushed.');
+ await verify(fresh);
+ fresh.digest=diffDigest(fresh,freshDiff);
+ await git('update-ref','refs/spectral/reviews/'+fresh.digest,fresh.commit);
+ return fresh;
 }
 export async function approveReview(j,dir,digest,signal){
  if(!digest||digest!==j.review?.digest)throw Error('Review this exact diff before approving it.');
- const {r,git}=await checkedReview(j,dir,signal);
+ const {r,git,diff}=await checkedReview(j,dir,signal);
  try{return await publishCommit(r,git,signal)}catch(e){
-  if(e instanceof BaseAdvanced)throw Error('The target branch advanced after this diff was prepared. Nothing was pushed. The saved diff is still available; discard it and restart the job to prepare a fresh review.');
-  throw e;
+  if(!(e instanceof BaseAdvanced))throw e;
+  if(r.pull)throw Error('The target branch advanced after this PR repair was prepared. Nothing was pushed. The original diff is still available; this repair needs to be updated and reviewed again.');
+  const run=path.join(dir,'runs',j.id);
+  let next;
+  const review=await followRepairBase(round=>{
+   if(!round)throw e;
+   return refreshImplementationReview(r,diff,git,run,next);
+  },async sha=>{next=sha});
+  return {review,note:'The target branch moved. Spectral refreshed the saved diff. Review it and approve again; nothing was pushed.'};
  }
 }
 

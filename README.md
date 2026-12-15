@@ -51,7 +51,7 @@ During a live job, Codex can ask the same bridge for GitHub issue and PR details
 
 Conflict-only jobs run relevant fast checks instead of booting the Simulator for UI tests. Check repairs (including combined repairs after conflicts are resolved) use CI evidence to rerun just the failing test, suite, or build step. The job summary reports what ran and what still needs CI. The full iOS suite and coverage remain with repository CI (the merge queue for Tabletop Ledger).
 
-If the target branch advances during a PR repair, Spectral keeps the saved candidate and continues on the same NoMac session, merging the newer target commits before publication. It can follow up to three successive advances during repair. Source branch changes, retargeting, queue entry, or target history rewrites still stop publication. Already saved human approvals always apply to the exact reviewed diff and are never carried forward automatically.
+If the target branch advances during a PR repair, Spectral keeps the saved candidate and continues on the same NoMac session, merging the newer target commits before publication. It can follow up to three successive advances during repair. Source branch changes, retargeting, queue entry, or target history rewrites still stop publication. Already saved human approvals always apply to the exact reviewed diff and are never carried forward automatically. If the default branch advances while a new issue implementation is waiting for review, Spectral can reapply the saved patch when it still fits, without renting another Mac. The refreshed diff requires a fresh approval. Conflicts leave the original saved diff intact.
 
 ### Notifications
 

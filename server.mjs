@@ -306,6 +306,10 @@ async function reviewAction({id,choice,digest}){
  j.state='publishing';j.note='Publishing the approved diff…';save();
  try{
   const result=await approveReview(j,dir,digest,controller.signal);
+  if(result.review){
+   j.state='needs-review';j.review=result.review;j.note=result.note;delete j.errorDetail;
+   return {ok:true,needsReview:true,note:j.note};
+  }
   j.state='complete';j.note=result.note+(result.opened?await markBatchInReview(j):'');delete j.review;delete j.errorDetail;
   return {ok:true,note:j.note};
  }catch(e){j.state=e.branchPublished?'failed':'needs-review';if(e.branchPublished)delete j.review;rememberFailure(j,e);throw e}
