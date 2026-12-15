@@ -81,8 +81,8 @@ test('HTTP: sample dependency gate, combined repair, queue lock, CSRF, design an
  const server=spawn(process.execPath,['server.mjs'],{env:{...process.env,PORT:String(port),SPECTRAL_DATA:dir,SPECTRAL_LIVE_REPOS:''},stdio:['ignore','pipe','inherit']});
  try{
  await Promise.race([once(server.stdout,'data'),sleep(1500)]);
- const {token,default:initial,nomacLimits,nomacQueueSeconds}=await (await fetch(origin+'/api/config')).json();
- assert.equal(initial,'demo/spectral');assert.equal(nomacQueueSeconds,3600);
+ const {token,default:initial,nomacLimits,nomacQueueSeconds,reviewFeedback}=await (await fetch(origin+'/api/config')).json();
+ assert.equal(reviewFeedback,true);assert.equal(initial,'demo/spectral');assert.equal(nomacQueueSeconds,3600);
  assert.equal((await fetch(origin+'/core.mjs')).status,200);
  assert.match(await (await fetch(origin+'/board.js')).text(),/if\(canQueue\(p\)\)add\('queue'\)/);
  assert.equal(nomacLimits.spend_cap_microunits,'4000000');assert.equal(nomacLimits.max_duration_seconds,10800);
@@ -135,13 +135,17 @@ test('HTTP: sample dependency gate, combined repair, queue lock, CSRF, design an
  assert.equal(activeDetail.progress.patchSavedAt,null);
  assert.equal(during.issues.find(i=>i.number===41).labels.some(l=>l.name==='Automation Error'),false);
  await wait(retry.job);await wait(other.job);await wait(another.job);
- const started=await (await post({issue:28,pr:82,kind:'fix-both'})).json();
+ const started=await (await post({issue:28,pr:82,kind:'fix-all'})).json();
  assert.ok(started.job);
- assert.deepEqual({id:started.run.id,state:started.run.state,kind:started.run.kind,pr:started.run.pr},{id:started.job,state:'running',kind:'fix-both',pr:82});
+ assert.deepEqual({id:started.run.id,state:started.run.state,kind:started.run.kind,pr:started.run.pr},{id:started.job,state:'running',kind:'fix-all',pr:82});
  const duplicate=await post({issue:28,pr:82,kind:'fix-both'});
  assert.equal(duplicate.status,400);assert.match((await duplicate.json()).error,/already running/);
  assert.equal((await post({issue:28,pr:81,kind:'merge'})).status,400);
- let end=await wait(started.job);assert.equal(end.j.state,'complete');assert.equal(end.b.issues.find(i=>i.number===28).prs[1].rollup,'PENDING');
+ const reviewItems=(issue,pr)=>fetch(origin+'/api/pr-feedback',{method:'POST',headers:{'content-type':'application/json',origin,'x-spectral-token':token},body:JSON.stringify({repo:'demo/spectral',issue,pr})}).then(r=>r.json());
+ assert.equal((await reviewItems(28,81)).count,2);
+ assert.equal((await reviewItems(30,85)).count,0);
+ let end=await wait(started.job);assert.equal(end.j.state,'complete');
+ assert.equal((await reviewItems(28,82)).count,0);assert.equal(end.b.issues.find(i=>i.number===28).prs[1].rollup,'PENDING');
  let step=await (await post({issue:42,kind:'design'})).json();end=await wait(step.job);assert.ok(end.b.issues.find(i=>i.number===42).labels.some(l=>l.name==='design ready'));
  step=await (await post({issue:42,kind:'implement'})).json();end=await wait(step.job);const issue=end.b.issues.find(i=>i.number===42);assert.equal(issue.status.name,'In review');assert.equal(issue.prs.length,1);
  assert.equal((await post({issue:42,pr:142,kind:'ready'})).status,200);

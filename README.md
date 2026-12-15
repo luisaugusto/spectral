@@ -32,3 +32,16 @@ If the target branch advances during a PR repair, Spectral keeps the saved candi
 ### Notifications
 
 Open **Notifications** to see job outcomes and issue moves for the selected writable repository. Mark the inbox read to clear the badge. Choose **Enable desktop alerts** and allow your browser to notify you; leave Spectral open in a tab for delivery, even in the background. The inbox still records job outcomes while the tab is closed, and checks for the latest issue status when you return. Issue moves are sampled from GitHub, so a quick move through several columns may appear as one change. Desktop alerts show generic summaries without issue titles.
+
+### Addressing PR review feedback
+
+Open a PR’s badge menu. Spectral looks for unresolved GitHub review threads
+and unaddressed PR feedback from the signed-in GitHub user, Claude, and Codex.
+If there are failing checks or conflicts, the menu combines them with review
+feedback into a single job. No job starts until you click. Queued PRs are
+read-only, and the existing exact-diff review still applies to CI/Git changes.
+
+Spectral rechecks the selected feedback and PR before publishing. It posts a
+single PR summary (including when no patch was needed). It only resolves inline
+threads for verified published fixes; new replies, unclear findings, and
+decisions stay open. It does not auto-approve or merge the PR.

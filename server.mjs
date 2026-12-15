@@ -4,7 +4,8 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {api,pages,gh,board,pr,status,comment,label,deps,disableAutoMerge} from './github.mjs';
-import {JOBS,validRepo,issueActions,statusName,prState,staleJobLabels,canQueue,canEnableAutoMerge,workflowCount} from './core.mjs';
+import {JOBS,validRepo,issueActions,statusName,prState,staleJobLabels,canQueue,canEnableAutoMerge,workflowCount,includesFeedback,repairAction} from './core.mjs';
+import {loadFeedback,feedbackDigest} from './review-feedback.mjs';
 import {sample} from './demo.mjs';
 import {redactGitHubText} from './github-read.mjs';
 import {updateJobProgress} from './job-progress.mjs';
@@ -117,7 +118,7 @@ async function finish(j,ctx,controller){
  const i=db.demo.issues.find(i=>i.number===j.issue),p=i.prs.find(p=>p.number===j.pr);
  if(j.kind==='design'){i.labels=i.labels.filter(l=>l.name!=='design ready');i.labels.push({name:'design ready',color:'2D9E87'});result={note:'Design ready. Suggested approach: show the most recent activity first; group older entries by day.'}}
  else if(j.kind==='implement'){i.status.name='In review';i.prs.push({number:100+j.issue,title:'Implement '+i.title,state:'OPEN',mergeable:'MERGEABLE',mergeState:'BLOCKED',rollup:'PENDING'})}
- else if(p){p.mergeable='MERGEABLE';p.mergeState='BLOCKED';p.rollup='PENDING'}
+ else if(p){p.mergeable='MERGEABLE';p.mergeState='BLOCKED';p.rollup='PENDING';if(includesFeedback(j.kind))p.feedbackCount=0}
  }else{
  await Promise.all(stale.map(name=>label(j.repo,j.issue,name,false)));
  await label(j.repo,j.issue,JOBS[j.kind],true);
@@ -166,7 +167,7 @@ async function action(x){
  if(new URL(p.url).pathname.toLowerCase().split('/pull/')[0]!=='/'+repo.toLowerCase())throw Error('Open cross-repository pull requests on GitHub.');
  actual=await pr(repo,pnum);if(actual.state!=='OPEN'||!sha||actual.sha!==sha)throw Error('This PR changed. Refresh and try again.');
  }
- if(pnum&&(!actual||actual.queued))throw Error('Queued or unlinked pull requests cannot be changed here.');
+ if(pnum&&(!actual||actual.queued||actual.queue))throw Error('Queued or unlinked pull requests cannot be changed here.');
  if(kind==='todo'){
  if(statusName(i)!=='Backlog'||(demo?i.blockers:await deps(repo,n)).length)throw Error('Resolve blocking issues first.');
  if(demo)i.status.name='Todo';else if((await status(repo,n,'Todo')).status?.name!=='Todo')throw Error('GitHub did not accept the Todo status.');
@@ -196,13 +197,22 @@ async function action(x){
  }
  }else if(Object.hasOwn(JOBS,kind)){
  if(db.jobs.some(j=>sameRepo(j.repo,repo)&&j.state==='needs-review'&&(j.issue===n||(pnum&&j.pr===pnum))))throw Error('Review or discard the saved changes before starting another job.');
- if(kind.startsWith('fix-')&&(!actual||actual.draft||prState(actual).repair!==kind||(!demo&&actual.headRepo?.toLowerCase()!==repo.toLowerCase())))throw Error('That repair is not available for this PR.');
+ let feedback=[];
+ if(kind.startsWith('fix-')){
+  if(!actual||actual.draft||(!demo&&(actual.queued!==false||actual.headRepo?.toLowerCase()!==repo.toLowerCase())))throw Error('That repair is not available for this PR.');
+  if(includesFeedback(kind)&&!demo){
+   feedback=await loadFeedback(repo,pnum);
+   if(!feedback.length||feedbackDigest(feedback)!==x.feedback)throw Error('PR feedback changed. Reopen the PR menu and try again.');
+  }
+  const count=includesFeedback(kind)?(demo?actual.feedbackCount:feedback.length):0;
+  if(repairAction(actual,count)!==kind)throw Error('The PR status changed. Reopen the PR menu and try again.');
+ }
  if(!kind.startsWith('fix-')&&!issueActions(i,false).includes(kind))throw Error('That issue action is no longer available.');
  if(!demo&&!nomacKey())throw Error('Connect NoMac before starting a real job. See setup in the README.');
  const j={repo,issue:n,pr:pnum,kind,id:randomUUID(),state:'running',started:new Date().toISOString(),note:'Starting…'};
  const controller=new AbortController();db.jobs.push(j);save();active.set(j.id,controller);
  if(demo&&!pnum){i.status.name='In progress';observeIssueStatuses(notificationFeed(repo),db.demo.issues);save();}
- void finish(j,{board:b,pr:actual},controller);
+ void finish(j,{board:b,pr:actual,feedback},controller);
  return {job:j.id,run:describeJob(j)};
  }else throw Error('Unknown action.');
  if(demo)await refreshIssueNotifications(repo);
@@ -243,9 +253,21 @@ const listener=http.createServer(async(req,res)=>{
  if(req.method==='POST'&&(req.headers.origin!=='http://'+host+':'+port||req.headers['x-spectral-token']!==token||req.headers['content-type']!=='application/json'))return out(403,{error:'Only this local Spectral tab can make changes.'});
  if(req.method==='GET'&&u.pathname==='/core.mjs'){res.writeHead(200,{...headers,'Content-Type':'text/javascript'});res.end(readFileSync(path.join(root,'core.mjs')));return}
  if(req.method==='GET'&&assets[u.pathname]){const [f,m]=assets[u.pathname];res.writeHead(200,{...headers,'Content-Type':m});res.end(readFileSync(path.join(root,'public',f)));return}
- if(req.method==='GET'&&u.pathname==='/api/config')return out(200,{token,default:defaultRepo(),nomacLimits:NOMAC_LIMITS,nomacQueueSeconds:NOMAC_QUEUE_SECONDS,jobProgress:true});
+ if(req.method==='GET'&&u.pathname==='/api/config')return out(200,{token,default:defaultRepo(),nomacLimits:NOMAC_LIMITS,nomacQueueSeconds:NOMAC_QUEUE_SECONDS,jobProgress:true,reviewFeedback:true});
  if(req.method==='GET'&&u.pathname==='/api/repos'){
  const names=await pages('user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member');return out(200,names.map(r=>r.full_name).filter(validRepo))}
+ if(req.method==='POST'&&u.pathname==='/api/pr-feedback'){
+ const input=await body(req),repo=typeof input.repo==='string'?input.repo.toLowerCase():'';
+ if(!validRepo(repo)||!Number.isSafeInteger(input.pr)||input.pr<1||!Number.isSafeInteger(input.issue)||input.issue<1)throw Error('Choose a linked PR.');
+ if(!isDemo(repo)&&!isLive(repo))return out(200,{count:0});
+ const b=await getBoard(repo,false);
+ const p=b.issues.find(i=>i.number===input.issue&&i.state==='open')?.prs.find(p=>p.number===input.pr&&p.state==='OPEN');
+ if(!p||p.draft||p.queued||p.queue)return out(200,{count:0});
+ if(isDemo(repo))return out(200,{count:p.feedbackCount||0});
+ if(p.headRepo?.toLowerCase()!==repo||new URL(p.url).pathname.toLowerCase().split('/pull/')[0]!=='/'+repo)return out(200,{count:0});
+ const items=await loadFeedback(repo,p.number);
+ return out(200,{count:items.length,digest:feedbackDigest(items)});
+ }
  if(req.method==='POST'&&u.pathname==='/api/notifications'){
  const input=await body(req),repo=typeof input.repo==='string'?input.repo.toLowerCase():'';
  if(!validRepo(repo))throw Error('Enter owner/repository.');

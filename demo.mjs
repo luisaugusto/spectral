@@ -7,7 +7,7 @@ i(45,'Send a recap when a project ships','Backlog','Feature',['notifications'],{
 i(36,'Make keyboard shortcuts discoverable','Todo','Feature',[l('ui','379580')]),
 i(38,'Finish the notification preferences','In progress','Task',['design ready']),
 i(41,'Save the last-used board filter','In progress','Bug',[l('Automation Error','D85D68')]),
-i(28,'Add a compact board layout','In review','Feature',['enhancement'],{prs:[p(81,'Add compact density controls'),p(82,'Tighten snapshot assertions',{rollup:'FAILURE',mergeable:'CONFLICTING',mergeState:'DIRTY'})]}),
+i(28,'Add a compact board layout','In review','Feature',['enhancement'],{prs:[p(81,'Add compact density controls',{feedbackCount:2}),p(82,'Tighten snapshot assertions',{feedbackCount:3,rollup:'FAILURE',mergeable:'CONFLICTING',mergeState:'DIRTY'})]}),
 i(30,'Keep the settings panel in sync','In review','Bug',[],{prs:[p(85,'Refresh saved preferences',{queued:true,queueEnabled:true,queue:{position:2,state:'AWAITING_CHECKS'},rollup:'PENDING',mergeState:'BLOCKED'})]}),
 i(32,'Improve empty-state illustrations','In review','Feature',['design'],{prs:[p(88,'Illustrate the empty backlog',{auto:true,rollup:'PENDING',mergeState:'BLOCKED'})]}),
 i(19,'Add repository switching','Done','Feature')

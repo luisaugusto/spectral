@@ -1,7 +1,9 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {runInNewContext} from 'node:vm';
+import {runInNewContext as vm} from 'node:vm';
+import {JOBS,prState as pstatus,repairAction,canQueue,canEnableAutoMerge} from './core.mjs';
+const runInNewContext=(src,ctx)=>vm(src,{JOBS,pstatus,repairAction,canQueue,canEnableAutoMerge,...ctx});
 
 const source=readFileSync(new URL('./public/board.js',import.meta.url),'utf8').replace(/^import[^\n]+\n/,'');
 function setup(){
@@ -21,21 +23,22 @@ function setup(){
   if(body.kind==='fix-conflicts')throw Error('NoMac unavailable');
   return {run:{id:'new-job-'+body.issue,state:'running',issue:body.issue,pr:body.pr}};
  };
- (kind,issue,pr)=>act(kind,{number:issue},pr?{number:pr,sha:'expected'}:null);
+ (kind,issue,pr,feedback)=>act(kind,{number:issue},pr?{number:pr,sha:'expected'}:null,undefined,null,false,feedback);
  `,context);
  return {invoke,calls,notices,confirmations};
 }
 test('all live workflow buttons dispatch directly and show no launch banner',async()=>{
  const {invoke,calls,notices,confirmations}=setup();
- const jobs=['design','implement','fix-checks','fix-conflicts','fix-both'];
- for(const [idx,kind] of jobs.entries())await invoke(kind,idx+1,idx>=2?idx+11:undefined);
+ const jobs=Object.keys(JOBS);
+ for(const [idx,kind] of jobs.entries())await invoke(kind,idx+1,idx>=2?idx+11:undefined,idx>=5?'feedback-snapshot':undefined);
  assert.deepEqual(calls.map(c=>c.body.kind),jobs);
  assert.ok(calls.every(c=>c.path==='/api/action'));
  assert.equal(calls[4].body.sha,'expected');
  assert.equal(confirmations.length,0);
  assert.deepEqual(notices.filter(n=>n.msg).map(n=>[n.msg,n.bad]),[['NoMac unavailable',true]]);
+ assert.equal(calls[5].body.feedback,'feedback-snapshot');
  await invoke('fix-both',5,15);
- assert.equal(calls.length,5,'does not launch another repair on an active issue');
+ assert.equal(calls.length,jobs.length,'does not launch another repair on an active issue');
 });
 test('keep confirmations for merging, queueing, and closing not planned',async()=>{
  const {invoke,calls,confirmations}=setup();

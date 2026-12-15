@@ -1,6 +1,6 @@
 export const columns=['Backlog','Todo','In progress','In review','Done'];
 export const statusName=i=>i.state==='closed'?'Done':(columns.includes(i.status?.name)?i.status.name:'Backlog');
-export const JOBS={'design':'design pending','implement':'implementing','fix-checks':'Fixing Signals','fix-conflicts':'Fixing Conflicts','fix-both':'Fixing Conflicts and Signals'};
+export const JOBS={'design':'design pending','implement':'implementing','fix-checks':'Fixing Signals','fix-conflicts':'Fixing Conflicts','fix-both':'Fixing Conflicts and Signals','fix-comments':'Addressing Review Comments','fix-checks-comments':'Fixing Checks and Review Comments','fix-conflicts-comments':'Fixing Conflicts and Review Comments','fix-all':'Fixing Checks, Conflicts and Review Comments'};
 const transientJobLabels=new Set(['automation error',...Object.values(JOBS).map(n=>n.toLowerCase())]);
 export const staleJobLabels=(labels,kind)=>labels.map(l=>l.name).filter(name=>transientJobLabels.has(name.toLowerCase())||(kind==='design'&&name.toLowerCase()==='design ready'));
 
@@ -13,6 +13,14 @@ export function prState(p){
  const conflict=p.mergeable==='CONFLICTING', failed=p.rollup==='FAILURE'||p.rollup==='ERROR', running=p.rollup==='PENDING'||p.rollup==='EXPECTED';
  const merge=mergeAllowed(p);
  return {conflict,failed,running,merge,repair:conflict&&failed?'fix-both':conflict?'fix-conflicts':failed?'fix-checks':null};
+}
+export const includesFeedback=kind=>['fix-comments','fix-checks-comments','fix-conflicts-comments','fix-all'].includes(kind);
+export const includesConflicts=kind=>['fix-conflicts','fix-both','fix-conflicts-comments','fix-all'].includes(kind);
+export const includesChecks=kind=>['fix-checks','fix-both','fix-checks-comments','fix-all'].includes(kind);
+export function repairAction(p,count=0){
+ const {repair}=prState(p);
+ if(!count)return repair;
+ return ({'fix-both':'fix-all','fix-checks':'fix-checks-comments','fix-conflicts':'fix-conflicts-comments'})[repair]||'fix-comments';
 }
 export function issueActions(i,busy){
  if(busy||i.state==='closed')return [];
