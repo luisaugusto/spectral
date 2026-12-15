@@ -57,6 +57,17 @@ export async function board(repo,closed=false){
  return {repo,default:meta.default_branch,auto:meta.allow_auto_merge,visibility:meta.visibility,issues:closed?[...issues.filter(i=>i.state==='open'&&i.status?.name!=='Done'),...recentDone([...issues,...recent])]:issues};
 }
 export const pr=async(repo,n)=>{const [o,r]=repo.split('/');return norm((await graph(`query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){${fields}}}}`,{o,r,n})).repository.pullRequest)};
+// Use an auto-merge-only mutation during a repair; never fall back to an
+// immediate merge or queue entry if the base advances between checks.
+export async function enableAutoMergeOnly(id,sha,method,request=graph){
+ if(typeof id!=='string'||!id||!/^[a-f0-9]{40}$/.test(sha||''))throw Error('Could not identify the GitHub pull request and head commit.');
+ if(method&&!['SQUASH','MERGE','REBASE'].includes(method))throw Error('Unknown GitHub merge method.');
+ const methodVar=method?',$method:PullRequestMergeMethod':'';
+ const methodField=method?',mergeMethod:$method':'';
+ const data=await request(`mutation($id:ID!,$head:GitObjectID!${methodVar}){enablePullRequestAutoMerge(input:{pullRequestId:$id,expectedHeadOid:$head${methodField}}){pullRequest{id autoMergeRequest{enabledAt}}}}`,{id,head:sha,...(method?{method}:{})});
+ const p=data?.enablePullRequestAutoMerge?.pullRequest;
+ if(p?.id!==id||!p.autoMergeRequest?.enabledAt)throw Error('GitHub did not confirm that auto-merge was enabled.');
+}
 export async function disableAutoMerge(id,request=graph){
  if(typeof id!=='string'||!id)throw Error('Could not identify the GitHub pull request.');
  const data=await request(`mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id}){pullRequest{id autoMergeRequest{enabledAt}}}}`,{id});

@@ -1,5 +1,5 @@
 const l=(name,color='7E60CA')=>({name,color});
-const p=(number,title,opts={})=>({number,title,state:'OPEN',sha:'example',mergeable:'MERGEABLE',mergeState:'CLEAN',rollup:'SUCCESS',...opts});
+const p=(number,title,opts={})=>({number,title,state:'OPEN',queued:false,sha:'example',mergeable:'MERGEABLE',mergeState:'CLEAN',rollup:'SUCCESS',...opts});
 const i=(number,title,status,type,labels=[],etc={})=>({number,title,state:status==='Done'?'closed':'open',status:{name:status},type,labels:labels.map(s=>typeof s==='string'?l(s):s),blockKnown:true,blockers:[],prs:[],...etc});
 export function sample(){return {repo:'demo/spectral',visibility:'demo',auto:true,default:'main',issues:[
 i(42,'Add an activity timeline to the workspace','Backlog','Feature',['enhancement',l('ui','379580')]),

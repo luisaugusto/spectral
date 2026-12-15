@@ -3,8 +3,8 @@ import {readFileSync,mkdirSync,writeFileSync,renameSync,existsSync,statSync} fro
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
-import {api,pages,gh,board,pr,status,comment,label,deps,disableAutoMerge} from './github.mjs';
-import {JOBS,validRepo,issueActions,statusName,prState,staleJobLabels,canQueue,canEnableAutoMerge,workflowCount,includesFeedback,repairAction,jobIssues,jobTouches,batchKinds,batchIssueNumbers,commonBatchActions} from './core.mjs';
+import {api,pages,gh,board,pr,status,comment,label,deps,disableAutoMerge,enableAutoMergeOnly} from './github.mjs';
+import {JOBS,validRepo,issueActions,statusName,prState,staleJobLabels,canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,workflowCount,includesFeedback,repairAction,jobIssues,jobTouches,batchKinds,batchIssueNumbers,commonBatchActions} from './core.mjs';
 import {loadFeedback,feedbackDigest} from './review-feedback.mjs';
 import {sample} from './demo.mjs';
 import {redactGitHubText} from './github-read.mjs';
@@ -191,7 +191,8 @@ async function action(x){
  const demo=isDemo(repo); if(demo)await refreshIssueNotifications(repo); const b=await getBoard(repo,false,!demo);
  const i=b.issues.find(i=>i.number===n);
  if(!i||i.state==='closed')throw Error('Issue is no longer open.');
- if(kind!=='disable-auto'&&busy(repo,n,pnum))throw Error('A job is already running on this issue or PR.');
+ const working=busy(repo,n,pnum);
+ if(kind!=='disable-auto'&&kind!=='ready'&&working)throw Error('A job is already running on this issue or PR.');
  const p=i.prs.find(p=>p.number===pnum&&p.state==='OPEN');
  let actual=p;
  if(p&&!demo){
@@ -199,6 +200,10 @@ async function action(x){
  actual=await pr(repo,pnum);if(actual.state!=='OPEN'||!sha||actual.sha!==sha)throw Error('This PR changed. Refresh and try again.');
  }
  if(pnum&&(!actual||actual.queued||actual.queue))throw Error('Queued or unlinked pull requests cannot be changed here.');
+ const repair=working&&kind==='ready'?db.jobs.find(j=>sameRepo(j.repo,repo)&&j.pr===pnum&&j.state==='running'):null;
+ if(kind==='ready'&&working&&!canEnableAutoMergeDuringRepair(actual,b.auto,repair))
+  throw Error('A job is already running. Auto-merge is only available during this repair while GitHub confirms a merge conflict.');
+
  if(kind==='todo'){
  if(statusName(i)!=='Backlog'||(demo?i.blockers:await deps(repo,n)).length)throw Error('Resolve blocking issues first.');
  if(demo)i.status.name='Todo';else if((await status(repo,n,'Todo')).status?.name!=='Todo')throw Error('GitHub did not accept the Todo status.');
@@ -222,9 +227,13 @@ async function action(x){
  if(demo){if(kind==='merge'){for(const item of b.issues.filter(row=>row.prs.some(p=>p.number===pnum))){item.prs.find(p=>p.number===pnum).state='MERGED';if(!item.prs.some(p=>p.state==='OPEN')){item.state='closed';item.updatedAt=new Date().toISOString()}}}else if(kind==='queue'){actual.queued=true;actual.queue={state:'QUEUED'}}else actual.auto=true}
  else{
  const meta=actual.queueEnabled?null:await api(`repos/${repo}`);
- const flags=actual.queueEnabled?[]:[meta.allow_squash_merge?'--squash':meta.allow_merge_commit?'--merge':'--rebase'];
+ const method=actual.queueEnabled?null:meta.allow_squash_merge?'SQUASH':meta.allow_merge_commit?'MERGE':'REBASE';
+ if(repair)await enableAutoMergeOnly(actual.id,actual.sha,method);
+ else{
+ const flags=method?['--'+method.toLowerCase()]:[];
  if(kind==='ready')flags.push('--auto');
  await gh('pr','merge',String(pnum),'-R',repo,'--match-head-commit',actual.sha,...flags);
+ }
  }
  }else if(Object.hasOwn(JOBS,kind)){
  if(db.jobs.some(j=>sameRepo(j.repo,repo)&&j.state==='needs-review'&&(jobTouches(j,n)||(pnum&&j.pr===pnum))))throw Error('Review or discard the saved changes before starting another job.');

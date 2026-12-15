@@ -4,7 +4,7 @@ import {spawn,execFileSync} from 'node:child_process';
 import {mkdtempSync,rmSync,writeFileSync,mkdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {once} from 'node:events';
-import {issueActions,prState,validateEdits,safeOutputPath,staleJobLabels,canQueue,canEnableAutoMerge,workflowCount} from './core.mjs';
+import {issueActions,prState,validateEdits,safeOutputPath,staleJobLabels,canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,workflowCount} from './core.mjs';
 import {diffDigest} from './worker.mjs';
 import {sample} from './demo.mjs';
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -141,6 +141,12 @@ test('HTTP: sample dependency gate, combined repair, queue lock, CSRF, design an
  const duplicate=await post({issue:28,pr:82,kind:'fix-both'});
  assert.equal(duplicate.status,400);assert.match((await duplicate.json()).error,/already running/);
  assert.equal((await post({issue:28,pr:81,kind:'merge'})).status,400);
+ assert.equal((await post({issue:28,pr:81,kind:'ready'})).status,400);
+ assert.equal((await post({issue:28,pr:82,kind:'ready'})).status,200);
+ const duringRepair=(await load()).issues.find(i=>i.number===28).prs.find(p=>p.number===82);
+ assert.equal(duringRepair.auto,true);
+ assert.equal(duringRepair.state,'OPEN');
+ assert.equal(duringRepair.queued,false);
  const reviewItems=(issue,pr)=>fetch(origin+'/api/pr-feedback',{method:'POST',headers:{'content-type':'application/json',origin,'x-spectral-token':token},body:JSON.stringify({repo:'demo/spectral',issue,pr})}).then(r=>r.json());
  assert.equal((await reviewItems(28,81)).count,2);
  assert.equal((await reviewItems(30,85)).count,0);
@@ -278,4 +284,17 @@ test('HTTP: batches require common actions, lock each issue, and share one job a
  const feed=await (await post('/api/notifications',{})).json();
  assert.deepEqual(feed.events.filter(e=>e.job===implementation.job).map(e=>e.issues),[[42,50]]);
  }finally{server.kill('SIGTERM');await once(server,'exit');rmSync(dir,{recursive:true,force:true})}
+});
+
+test('auto-merge during a job requires the same active conflict repair and confirmed unqueued conflict',()=>{
+ const p={number:169,state:'OPEN',mergeable:'CONFLICTING',mergeState:'DIRTY',queued:false};
+ const j={state:'running',pr:169,kind:'fix-conflicts-comments'};
+ assert.equal(canEnableAutoMergeDuringRepair(p,true,j),true);
+ for(const condition of [{queued:null},{queued:true},{auto:true},{draft:true},{queue:{position:1}},{mergeable:'UNKNOWN'},{mergeable:'MERGEABLE',mergeState:'BLOCKED'}]){
+  assert.equal(canEnableAutoMergeDuringRepair({...p,...condition},true,j),false,JSON.stringify(condition));
+ }
+ for(const condition of [{pr:170},{kind:'fix-comments'},{state:'publishing'},{state:'needs-review'}]){
+  assert.equal(canEnableAutoMergeDuringRepair(p,true,{...j,...condition}),false,JSON.stringify(condition));
+ }
+ assert.equal(canEnableAutoMergeDuringRepair(p,false,j),false);
 });

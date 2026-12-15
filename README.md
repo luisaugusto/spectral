@@ -63,7 +63,7 @@ Open a PR’s badge menu. Spectral looks for unresolved GitHub review threads
 and unaddressed PR feedback from the signed-in GitHub user, Claude, and Codex.
 If there are failing checks or conflicts, the menu combines them with review
 feedback into a single job. No job starts until you click. Queued PRs are
-read-only, and the existing exact-diff review still applies to CI/Git changes.
+read-only, and the existing exact-diff review still applies to CI/Git changes. During an active conflict repair, **Merge when Ready** is available only while GitHub still confirms a conflict. It enables auto-merge without requesting an immediate merge or queue entry. It stays unavailable during comment-only or check-only repair.
 
 Spectral rechecks the selected feedback and PR before publishing. It posts a
 single PR summary (including when no patch was needed). It only resolves inline

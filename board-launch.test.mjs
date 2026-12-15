@@ -2,8 +2,8 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {runInNewContext as vm} from 'node:vm';
-import {JOBS,prState as pstatus,repairAction,canQueue,canEnableAutoMerge,statusName,recentDone,closedIssuesUrl,jobIssues,jobTouches,issueActions,commonBatchActions} from './core.mjs';
-const runInNewContext=(src,ctx)=>vm(src,{JOBS,pstatus,repairAction,canQueue,canEnableAutoMerge,statusName,recentDone,closedIssuesUrl,jobIssues,jobTouches,issueActions,commonBatchActions,...ctx});
+import {JOBS,prState as pstatus,repairAction,canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,statusName,recentDone,closedIssuesUrl,jobIssues,jobTouches,issueActions,commonBatchActions} from './core.mjs';
+const runInNewContext=(src,ctx)=>vm(src,{JOBS,pstatus,repairAction,canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,statusName,recentDone,closedIssuesUrl,jobIssues,jobTouches,issueActions,commonBatchActions,...ctx});
 
 const source=readFileSync(new URL('./public/board.js',import.meta.url),'utf8').replace(/^import[^\n]+\n/,'');
 function setup(){

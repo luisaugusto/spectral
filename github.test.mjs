@@ -53,3 +53,16 @@ test('closed issue lookup requests only the ten most recently updated issues, pr
  });
  assert.deepEqual(found.map(x=>[x.number,x.state,x.updatedAt,x.reason,x.type,x.labels[0].name]),[[7,'closed','2026-12-15','completed','Task','ci']]);
 });
+
+test('auto-merge during a repair uses the standalone mutation pinned to the current head',async()=>{
+ const {enableAutoMergeOnly}=await import('./github.mjs');
+ const head='a'.repeat(40);
+ await enableAutoMergeOnly('PR_test',head,null,async(query,vars)=>{
+  assert.match(query,/enablePullRequestAutoMerge/);
+  assert.match(query,/expectedHeadOid:\$head/);
+  assert.doesNotMatch(query,/mergePullRequest|enqueuePullRequest|mergeMethod/);
+  assert.deepEqual(vars,{id:'PR_test',head});
+  return {enablePullRequestAutoMerge:{pullRequest:{id:'PR_test',autoMergeRequest:{enabledAt:'now'}}}};
+ });
+ await assert.rejects(enableAutoMergeOnly('PR_test',head,'SQUASH',async()=>({})),/did not confirm/);
+});

@@ -60,6 +60,11 @@ export function validateEdits(entries,{baselineChanges=entries,allowEmpty=false,
 export const canEnableAutoMerge=(p,repoAllowsAuto)=>!!repoAllowsAuto&&p?.state==='OPEN'&&
  !p.draft&&!p.auto&&!p.queued&&!p.queue&&!mergeAllowed(p);
 
+// Optional failing checks and review comments do not guarantee a merge block.
+export const canEnableAutoMergeDuringRepair=(p,repoAllowsAuto,job)=>
+ job?.state==='running'&&job.pr===p?.number&&includesConflicts(job.kind)&&
+ p?.queued===false&&p.mergeable==='CONFLICTING'&&canEnableAutoMerge(p,repoAllowsAuto);
+
 export const canQueue=p=>!!p?.queueEnabled&&!p.queued&&!p.queue&&!p.auto&&!p.draft&&
  mergeAllowed(p);
 

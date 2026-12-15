@@ -1,4 +1,4 @@
-import {canQueue,canEnableAutoMerge,prState as pstatus,repairAction,JOBS,statusName,recentDone,closedIssuesUrl,jobIssues,jobTouches,issueActions,commonBatchActions} from './core.mjs';
+import {canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,prState as pstatus,repairAction,JOBS,statusName,recentDone,closedIssuesUrl,jobIssues,jobTouches,issueActions,commonBatchActions} from './core.mjs';
 const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e};
 const $=id=>document.getElementById(id), board=$('board'),dialog=$('dialog'),body=$('dialog-body'), dropdown=$('card-actions');
 const col=['Backlog','Todo','In progress','In review','Done'], colors=['','todo','progress','review','done'];
@@ -183,7 +183,12 @@ function prMenu(anchor,p,i,j){
   const same=j.pr===p.number;
   d.append(statusLine(same?'◷ '+jobStatus(j)+'…':'◷ Another job is active on this issue.'));
   if(j.note)d.append(el('p','hint',j.note));
-  if(j.id){const m=el('div','menu');m.append(btn('View job',()=>workNote(j)));d.append(m);}
+  const m=el('div','menu');
+  if(j.id)m.append(btn('View job',()=>workNote(j)));
+  const local=!p.url||new URL(p.url).pathname.toLowerCase().startsWith('/'+data.repo.toLowerCase()+'/pull/');
+  if(data.writable&&local&&canEnableAutoMergeDuringRepair(p,data.auto,j))
+   m.append(btn(names.ready,e=>act('ready',i,p,undefined,e.currentTarget),'',false,'Enable GitHub auto-merge for this conflicted PR'));
+  if(m.childNodes.length)d.append(m);
   return;
  }
  const previous=[...(data.jobs||[])].reverse().find(x=>x.pr===p.number);
