@@ -17,12 +17,15 @@ export function issueActions(i,busy){
 }
 export const validRepo=v=>typeof v==='string'&&/^[\w][\w.-]*\/[\w][\w.-]*$/.test(v);
 export const safeOutputPath=p=>typeof p==='string'&&/^\.spectral\/[a-zA-Z0-9_-]+\.(png|jpg|txt|patch)$/.test(p);
-export function validateEdits(entries,{baselineChanges=entries,allowEmpty=false}={}){
+export function validateEdits(entries,{baselineChanges=entries,allowEmpty=false,holdForReview=false}={}){
  if(!entries.length&&!allowEmpty)throw Error('No source changes were returned.');
  for(const e of entries){
   if(e.split('/').some(s=>s==='..'||s.toLowerCase()==='.git')||/(^|\/)\.spectral(\/|$)/i.test(e))throw Error('Unsafe patch path: '+e);
  }
- for(const e of baselineChanges){
-  if(/^\.github\/(workflows|actions)(\/|$)/i.test(e)||/(^|\/)(?:\.gitmodules|\.gitattributes)(\/|$)/i.test(e))throw Error('Change to CI or Git configuration requires manual review: '+e);
- }
+ const reviewPaths=baselineChanges.filter(e=>/^\.github\/(workflows|actions)(\/|$)/i.test(e)||/(^|\/)(?:\.gitmodules|\.gitattributes)(\/|$)/i.test(e));
+ if(reviewPaths.length&&!holdForReview)throw Error('Change to CI or Git configuration requires manual review: '+reviewPaths[0]);
+ return reviewPaths;
 }
+
+export const canQueue=p=>!!p?.queueEnabled&&!p.queued&&!p.queue&&!p.auto&&!p.draft&&
+ p.mergeable==='MERGEABLE'&&p.rollup==='SUCCESS'&&!['REVIEW_REQUIRED','CHANGES_REQUESTED'].includes(p.review);

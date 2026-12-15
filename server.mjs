@@ -4,9 +4,9 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {api,pages,gh,board,pr,status,comment,label,deps,disableAutoMerge} from './github.mjs';
-import {JOBS,validRepo,issueActions,statusName,prState,staleJobLabels} from './core.mjs';
+import {JOBS,validRepo,issueActions,statusName,prState,staleJobLabels,canQueue} from './core.mjs';
 import {sample} from './demo.mjs';
-import {execute,cleanup,nomacKey} from './worker.mjs';
+import {execute,cleanup,nomacKey,readReview,approveReview} from './worker.mjs';
 import {NOMAC_LIMITS} from './nomac.mjs';
 const root=path.dirname(fileURLToPath(import.meta.url)), dir=path.resolve(process.env.SPECTRAL_DATA||path.join(root,'.spectral'));
 mkdirSync(dir,{recursive:true,mode:0o700});
@@ -36,7 +36,11 @@ async function getBoard(repo,closed,force=false){
 }
 const flush=repo=>{for(const k of cached.keys())if(k.startsWith(repo+':'))cached.delete(k)};
 const describeJob=({issue,pr,kind,state,id,note,shots,started})=>({issue,pr,kind,state,id,note,shots,started});
-function decorate(b){return {...b,supportsDisableAutoMerge:true,writable:isDemo(b.repo)||isLive(b.repo),workerReady:isDemo(b.repo)||!!nomacKey(),jobs:db.jobs.filter(j=>j.repo===b.repo).slice(-40).map(describeJob)}}
+function decorate(b){
+ const jobs=db.jobs.filter(j=>j.repo===b.repo);
+ return {...b,supportsDisableAutoMerge:true,writable:isDemo(b.repo)||isLive(b.repo),workerReady:isDemo(b.repo)||!!nomacKey(),
+  jobs:jobs.filter((j,n)=>n>=jobs.length-40||j.state==='needs-review'||active.has(j.id)).map(describeJob)};
+}
 async function finish(j,ctx,controller){
  const demo=isDemo(j.repo); const event=s=>{j.note=s;save()};
  let result;
@@ -59,7 +63,7 @@ async function finish(j,ctx,controller){
  result=await execute(j,ctx,dir,controller.signal,event,s=>{j.session=s;save()});
  if(j.kind==='design'){await comment(j.repo,j.issue,result.comment);await label(j.repo,j.issue,'design ready',true)}
  }
- j.shots=result?.shots||[];j.state='complete';j.note=result?.note||'Complete. GitHub checks may still be running.';
+ j.shots=result?.shots||[];j.state=result?.review?'needs-review':'complete';if(result?.review)j.review=result.review;j.note=result?.note||'Complete. GitHub checks may still be running.';
  }catch(e){
  j.state=controller.signal.aborted?'canceled':'failed';j.note=fail(e);
  if(demo){if(j.state==='failed'){const i=db.demo.issues.find(i=>i.number===j.issue);if(!i.labels.some(l=>l.name==='Automation Error'))i.labels.push({name:'Automation Error',color:'D85D68'})}}
@@ -114,7 +118,7 @@ async function action(x){
  const s=prState(actual);
  if(kind==='merge'&&(!s.merge||actual.queueEnabled))throw Error('GitHub is not ready to merge this PR directly.');
  if(kind==='ready'&&(!b.auto||actual.auto||actual.queueEnabled||s.merge))throw Error('Auto-merge is not available right now.');
- if(kind==='queue'&&!actual.queueEnabled)throw Error('This branch has no merge queue.');
+ if(kind==='queue'&&!canQueue(actual))throw Error('Wait for green checks and leave queueing to GitHub if auto-merge is enabled.');
  if(demo){if(kind==='merge'){actual.state='MERGED';if(!i.prs.some(p=>p.state==='OPEN'))i.state='closed'}else if(kind==='queue'){actual.queued=true;actual.queue={state:'QUEUED'}}else actual.auto=true}
  else{
  const meta=await api(`repos/${repo}`);
@@ -123,6 +127,7 @@ async function action(x){
  await gh('pr','merge',String(pnum),'-R',repo,'--match-head-commit',actual.sha,...flags);
  }
  }else if(Object.hasOwn(JOBS,kind)){
+ if(db.jobs.some(j=>j.repo===repo&&j.state==='needs-review'&&(j.issue===n||(pnum&&j.pr===pnum))))throw Error('Review or discard the saved changes before starting another job.');
  if(kind.startsWith('fix-')&&(!actual||actual.draft||prState(actual).repair!==kind||(!demo&&actual.headRepo?.toLowerCase()!==repo.toLowerCase())))throw Error('That repair is not available for this PR.');
  if(!kind.startsWith('fix-')&&!issueActions(i,false).includes(kind))throw Error('That issue action is no longer available.');
  if(!demo&&!nomacKey())throw Error('Connect NoMac before starting a real job. See setup in the README.');
@@ -135,6 +140,27 @@ async function action(x){
  }else throw Error('Unknown action.');
  save();flush(repo);return {ok:true};
  }finally{gates.delete(gate);if(pnum)gates.delete(pg)}
+}
+async function reviewAction({id,choice,digest}){
+ const j=db.jobs.find(x=>x.id===id);
+ if(!j||!isLive(j.repo)||j.state!=='needs-review'||!j.review||j.session||active.has(id))
+  throw Error('No saved review is available, or the NoMac session has not stopped.');
+ if(choice==='show')return readReview(j,dir);
+ if(!['approve','discard'].includes(choice))throw Error('Choose a review action.');
+ const keys=[j.repo+':'+j.issue,...(j.pr?[j.repo+':pr:'+j.pr]:[])];
+ if(keys.some(k=>gates.has(k))||busy(j.repo,j.issue,j.pr))throw Error('Another action is active for this issue or PR.');
+ if(choice==='discard'){j.state='discarded';j.note='Saved changes discarded. Nothing was pushed.';delete j.review;save();return {ok:true,note:j.note}}
+ if(typeof digest!=='string'||digest!==j.review.digest)throw Error('Open the saved diff before approving.');
+ for(const k of keys)gates.add(k);
+ const controller=new AbortController();active.set(id,controller);
+ // Persist the attempt first. If interrupted, never silently replay a push.
+ j.state='publishing';j.note='Publishing the approved diff…';save();
+ try{
+  const result=await approveReview(j,dir,digest,controller.signal);
+  j.state='complete';j.note=result.note;delete j.review;
+  return {ok:true,note:j.note};
+ }catch(e){j.state=e.branchPublished?'failed':'needs-review';if(e.branchPublished)delete j.review;j.note=fail(e);throw e}
+ finally{for(const k of keys)gates.delete(k);active.delete(id);flush(j.repo);save()}
 }
 const host='127.0.0.1',port=Number(process.env.PORT||4317);
 const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"};
@@ -158,6 +184,7 @@ const listener=http.createServer(async(req,res)=>{
  if(!j?.shots?.includes(f))return out(404,{error:'No screenshot.'});
  res.writeHead(200,{...headers,'Content-Type':f.endsWith('.png')?'image/png':'image/jpeg'});res.end(readFileSync(path.join(dir,'runs',id,f)));return;
  }
+ if(req.method==='POST'&&u.pathname==='/api/review')return out(200,await reviewAction(await body(req)));
  if(req.method==='POST'&&u.pathname==='/api/action')return out(200,await action(await body(req)));
  if(req.method==='POST'&&u.pathname==='/api/cancel'){
  const {id}=await body(req),c=active.get(id);if(!c)throw Error('No active job.');c.abort();return out(200,{ok:true});
@@ -167,7 +194,8 @@ const listener=http.createServer(async(req,res)=>{
 });
 listener.listen(port,host,()=>console.log('Spectral: http://'+host+':'+port));
 async function recover(){
- for(const j of db.jobs.filter(j=>j.state==='running'||j.session)){
+ for(const j of db.jobs.filter(j=>j.state==='running'||j.state==='publishing'||j.session)){
+ if(j.state==='publishing'){j.state='failed';j.note='Spectral stopped during publishing. Check GitHub before trying again.';delete j.review}
  if(j.state==='running'){j.state='failed';j.note='Spectral restarted during this job. Recheck GitHub before retrying.'}
  if(!isDemo(j.repo)&&isLive(j.repo)){
  if(j.session){try{await cleanup(j.session);j.session=null}catch{j.note+=' NoMac stop unconfirmed.'}}

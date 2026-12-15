@@ -1,10 +1,11 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
-import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+import {spawn,execFileSync} from 'node:child_process';
+import {mkdtempSync,rmSync,writeFileSync,mkdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {once} from 'node:events';
-import {issueActions,prState,validateEdits,safeOutputPath,staleJobLabels} from './core.mjs';
+import {issueActions,prState,validateEdits,safeOutputPath,staleJobLabels,canQueue} from './core.mjs';
+import {diffDigest} from './worker.mjs';
 import {sample} from './demo.mjs';
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 test('eligible issue promotes; open dependencies prevent promotion',()=>{
@@ -16,9 +17,17 @@ test('checks and conflicts are independent and resolve in a single job',()=>{
  assert.equal(prState(one).merge,true);assert.equal(prState(both).repair,'fix-both');
  assert.equal(prState({...one,review:'REVIEW_REQUIRED'}).merge,false);
 });
+test('manual queue requires a mergeable PR with green checks and no GitHub auto-merge',()=>{
+ const p={queueEnabled:true,mergeable:'MERGEABLE',rollup:'SUCCESS'};
+ assert.equal(canQueue(p),true);
+ for(const change of [{auto:true},{rollup:'PENDING'},{rollup:'EXPECTED'},{rollup:null},{rollup:'FAILURE'},{mergeable:'CONFLICTING'},{queued:true},{queue:{position:1}},{review:'REVIEW_REQUIRED'},{draft:true}])
+  assert.equal(canQueue({...p,...change}),false,JSON.stringify(change));
+});
 test('only upstream CI and Git configuration can pass through a repair merge',()=>{
  assert.throws(()=>validateEdits(['.github/workflows/test.yml']),/requires manual review/);
  assert.throws(()=>validateEdits(['.gitmodules']),/requires manual review/);
+ assert.deepEqual(validateEdits(['.github/workflows/test.yml'],{holdForReview:true}),['.github/workflows/test.yml']);
+ assert.throws(()=>validateEdits(['.git/config'],{holdForReview:true}),/Unsafe patch path/);
  assert.doesNotThrow(()=>validateEdits(['Sources/App.swift','Tests/AppTests.swift']));
  assert.doesNotThrow(()=>validateEdits(['.github/workflows/test.yml','Tests/AppTests.swift'],{baselineChanges:['Tests/AppTests.swift']}));
  assert.throws(()=>validateEdits(['.spectral/state.json'],{baselineChanges:[]}),/Unsafe patch path/);
@@ -70,4 +79,70 @@ test('HTTP: sample dependency gate, combined repair, queue lock, CSRF, design an
  assert.equal((await post({issue:30,pr:85,kind:'disable-auto'})).status,400);
  assert.equal((await load()).issues.find(i=>i.number===30).prs[0].queue.position,2);
  }finally{server.kill('SIGTERM');await once(server,'exit');rmSync(dir,{recursive:true,force:true})}
+});
+
+test('HTTP: saved diff is exact, token protected, fail-closed on stale PR, explicit publish and discard without NoMac',{timeout:12000},async()=>{
+ const dir=mkdtempSync(tmpdir()+'/spectral-review-test-'), id='11111111-1111-4111-8111-111111111111';
+ const port=4479, origin='http://127.0.0.1:'+port, repo='org/testing';
+ const gitDir=dir+'/runs/'+id+'/git', src=dir+'/source', bin=dir+'/bin', remote=dir+'/remote.git';
+ let server;
+ try{
+ mkdirSync(gitDir,{recursive:true});mkdirSync(src);mkdirSync(bin);
+ const git=(...args)=>execFileSync('git',['-C',src,...args],{encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
+ git('init','-b','main');git('config','user.name','Test');git('config','user.email','test@example.invalid');
+ mkdirSync(src+'/.github/workflows',{recursive:true});
+ const w=src+'/.github/workflows/test.yml';
+ writeFileSync(w,'name: Old name\n');git('add','.');git('commit','-m','base');
+ const head=git('rev-parse','HEAD');
+ writeFileSync(w,'name: New name\n');git('add','.');git('commit','-m','proposal');
+ const commit=git('rev-parse','HEAD');
+ git('clone','--bare',src,gitDir);git('clone','--bare',src,remote);
+ execFileSync('git',['--git-dir='+remote,'update-ref','refs/heads/pr-branch',head]);
+ const published=()=>execFileSync('git',['--git-dir='+remote,'rev-parse','refs/heads/pr-branch'],{encoding:'utf8'}).trim();
+ writeFileSync(bin+'/git',`#!/bin/sh
+ if [ "$6" = push ]; then
+  [ "$8" = 'https://github.com/org/testing.git' ] || exit 99
+  exec /usr/bin/git "$1" "$2" "$3" "$4" "$5" "$6" "$7" '${remote}' "$9"
+ fi
+ exec /usr/bin/git "$@"
+ `,{mode:0o700});
+ const diff=execFileSync('git',['--git-dir='+gitDir,'diff','--no-ext-diff','--no-textconv','--binary','--full-index','--no-renames','--no-color',head,commit],{encoding:'utf8'});
+ const review={repo,issue:1,pull:2,head,base:head,baseRef:'main',target:'pr-branch',commit,reviewPaths:['.github/workflows/test.yml'],shots:[]};
+ review.digest=diffDigest(review,diff);
+ const discardID='22222222-2222-4222-8222-222222222222';
+ writeFileSync(dir+'/state.json',JSON.stringify({demo:sample(),jobs:[{repo,issue:1,pr:2,id,state:'needs-review',review},{repo,issue:1,pr:2,id:discardID,state:'needs-review',review}]}));
+ const gh={data:{repository:{pullRequest:{state:'OPEN',isInMergeQueue:false,headRefName:'pr-branch',headRefOid:'b'.repeat(40),baseRefName:'main',headRepository:{nameWithOwner:repo},commits:{nodes:[]}}}}};
+ const stubGitHub=sha=>{
+ gh.data.repository.pullRequest.headRefOid=sha;
+ gh.data.repository.pullRequest.mergeable='CONFLICTING';
+ writeFileSync(bin+'/gh',`#!/bin/sh
+ case "$2" in
+  graphql) printf '%s\\n' '${JSON.stringify(gh)}' ;;
+  -H) [ "$4" = 'repos/org/testing/branches/main' ] || exit 99; printf '%s\\n' '${JSON.stringify({commit:{sha:head}})}' ;;
+  *) exit 99 ;;
+ esac
+ `,{mode:0o700});
+ };
+ stubGitHub('b'.repeat(40));
+ server=spawn(process.execPath,['server.mjs'],{env:{...process.env,PATH:bin+':'+process.env.PATH,PORT:String(port),SPECTRAL_DATA:dir,SPECTRAL_LIVE_REPOS:repo},stdio:['ignore','pipe','inherit']});
+ await Promise.race([once(server.stdout,'data'),sleep(1500)]);
+ const {token}=await (await fetch(origin+'/api/config')).json();
+ const post=(choice,digest,site=origin,jobID=id)=>fetch(origin+'/api/review',{method:'POST',headers:{'content-type':'application/json',origin:site,'x-spectral-token':token},body:JSON.stringify({id:jobID,choice,digest})});
+ assert.equal((await post('show',null,'https://example.invalid')).status,403);
+ const shown=await post('show');assert.equal(shown.status,200);
+ const draft=await shown.json();assert.equal(draft.diff,diff);assert.equal(draft.digest,review.digest);assert.deepEqual(draft.paths,review.reviewPaths);
+ assert.equal((await post('approve','wrong')).status,400);
+ const stale=await post('approve',draft.digest);assert.equal(stale.status,400);
+ assert.match((await stale.json()).error,/source branch changed.*Nothing was pushed/);
+ assert.equal((await post('show')).status,200);
+ assert.equal(published(),head);
+ assert.equal((await post('discard',null,origin,discardID)).status,200);
+ assert.equal((await post('approve',draft.digest,origin,discardID)).status,400);
+ assert.equal(published(),head);
+ stubGitHub(head);
+ const approved=await post('approve',draft.digest);assert.equal(approved.status,200,await approved.clone().text());
+ assert.equal(published(),commit);
+ assert.equal((await post('show')).status,400);
+ assert.equal((await post('approve',draft.digest)).status,400);
+ }finally{if(server){server.kill('SIGTERM');await once(server,'exit')}rmSync(dir,{recursive:true,force:true})}
 });

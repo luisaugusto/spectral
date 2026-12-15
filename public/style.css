@@ -15,3 +15,5 @@ dialog{width:min(410px,calc(100vw - 30px));max-height:85vh;overflow:auto;backgro
 .dropdown .menu .quiet{color:var(--muted)}
 .dropdown-note{color:var(--muted);font-size:12px}
 .job-progress{font-size:12px;line-height:1.45;overflow-wrap:anywhere}
+
+dialog.review-dialog{width:min(920px,calc(100vw - 30px))}.review-diff{max-height:50vh;overflow:auto;padding:12px;background:var(--bg);border:1px solid var(--line);border-radius:8px;font-size:12px;line-height:1.45;white-space:pre;tab-size:4}

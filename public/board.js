@@ -7,7 +7,7 @@ const activeLabels=['design pending','implementing','Fixing Conflicts','Fixing S
 let data,repo,token,nomacLimits,lastPayload,loading=false,seq=0,refreshPending=false;
 let menuAnchor=null, trackedPR=null;
 const submissions=new Map();
-const activeJobs=()=>[...submissions.values()].filter(j=>j.repo===data?.repo).concat((data?.jobs||[]).filter(j=>j.state==='running'));
+const activeJobs=()=>[...submissions.values()].filter(j=>j.repo===data?.repo).concat((data?.jobs||[]).filter(j=>['running','publishing'].includes(j.state)));
 const statusLine=text=>{const e=el('p','busy job-progress',text);e.setAttribute('role','status');return e};
 const menuOpen=()=>dropdown.matches(':popover-open');
 function closeMenu(restore=false){
@@ -59,8 +59,30 @@ function notice(msg,bad=false){const n=$('notice');n.textContent=msg;n.className
 async function req(url,payload){const r=await fetch(url,payload?{method:'POST',headers:{'Content-Type':'application/json','X-Spectral-Token':token},body:JSON.stringify(payload)}:{});const x=await r.json();if(!r.ok)throw Error(x.error);return x}
 function link(label,url,cls){const a=el('a',cls,label);if(typeof url==='string'&&/^https:\/\/github\.com\//.test(url)){a.href=url;a.target='_blank';a.rel='noopener noreferrer'}return a}
 function btn(label,f,cls='',disabled=false,title){const b=el('button',cls,label);b.type='button';b.disabled=disabled;if(title)b.title=title;b.addEventListener('click',f);return b}
-function show(title){closeMenu();$('dialog-title').textContent=title;body.replaceChildren();if(!dialog.open)dialog.showModal();return body}
-function workNote(j){const d=show('Workflow · '+(jobsLabels[j.kind]||j.kind));d.append(el('p','dialog-note',j.note||j.state));if(j.state==='running')d.append(btn('Cancel job',async()=>{try{await req('/api/cancel',{id:j.id});dialog.close();await load(true)}catch(e){notice(e.message,true)}}));for(const s of j.shots||[]){const img=el('img','shot');img.alt='Simulator screenshot';img.src='/artifact/'+j.id+'/'+s;d.append(img)}}
+function show(title){closeMenu();dialog.classList.toggle('review-dialog',title==='Review changes');$('dialog-title').textContent=title;body.replaceChildren();if(!dialog.open)dialog.showModal();return body}
+async function reviewNote(j){
+ const d=show('Review changes'); d.append(el('p','dialog-note','Loading saved diff…'));
+ try{
+  const review=await req('/api/review',{id:j.id,choice:'show'});
+  if(!dialog.open||$('dialog-title').textContent!=='Review changes')return;
+  const {diff,digest,paths,target,repo}=review;
+  d.replaceChildren(el('p','dialog-note','Nothing has been pushed. Review the exact changes for '+repo+' → '+target+'.'));
+  d.append(el('p','hint','Needs review: '+paths.join(', ')));
+  const patch=el('pre','review-diff',diff);patch.tabIndex=0;patch.setAttribute('aria-label','Proposed Git diff');d.append(patch);
+  d.append(el('p','hint','Publishing can start GitHub Actions. Existing auto-merge settings stay in effect.'));
+  const message=el('p','dialog-note','');message.setAttribute('role','status');
+  const m=el('div','menu');
+  const run=async choice=>{
+   publish.disabled=discard.disabled=true;message.textContent=choice==='approve'?'Publishing approved diff…':'Discarding…';
+   try{const x=await req('/api/review',{id:j.id,choice,digest:choice==='approve'?digest:undefined});dialog.close();notice(x.note);await load(true)}
+   catch(e){message.textContent=e.message;publish.disabled=discard.disabled=false;}
+  };
+  const publish=btn('Approve and publish',()=>run('approve'),'primary');
+  const discard=btn('Discard saved changes',()=>{if(discard.dataset.confirmed)void run('discard');else{discard.dataset.confirmed='1';discard.textContent='Confirm discard';}},'quiet');
+  m.append(publish,discard);d.append(m,message);
+ }catch(e){if(dialog.open&&$('dialog-title').textContent==='Review changes')d.replaceChildren(el('p','error',e.message));}
+}
+function workNote(j){if(j.state==='needs-review'){void reviewNote(j);return}const d=show('Workflow · '+(jobsLabels[j.kind]||j.kind));d.append(el('p','dialog-note',j.note||j.state));if(j.state==='running')d.append(btn('Cancel job',async()=>{try{await req('/api/cancel',{id:j.id});dialog.close();await load(true)}catch(e){notice(e.message,true)}}));for(const s of j.shots||[]){const img=el('img','shot');img.alt='Simulator screenshot';img.src='/artifact/'+j.id+'/'+s;d.append(img)}}
 const pstatus=p=>{
  const conflict=p.mergeable==='CONFLICTING',failed=['FAILURE','ERROR'].includes(p.rollup),running=['PENDING','EXPECTED'].includes(p.rollup);
  const merge=!p.draft&&p.mergeable==='MERGEABLE'&&['CLEAN','HAS_HOOKS'].includes(p.mergeState)&&!failed&&!running&&!['REVIEW_REQUIRED','CHANGES_REQUESTED'].includes(p.review);
@@ -102,13 +124,17 @@ function prMenu(anchor,p,i,j){
   return;
  }
  const previous=[...(data.jobs||[])].reverse().find(x=>x.pr===p.number);
+ if(previous?.state==='needs-review'){
+  d.append(el('p','pending','Changes awaiting review'),btn('Review changes',()=>reviewNote(previous),'primary'));
+  return;
+ }
  if(previous?.state==='failed')d.append(el('p','error job-progress','Last repair failed: '+previous.note));
  const summary=[st.conflict?'Merge conflicts':null,st.failed?'Checks failed':st.running?'Checks running':p.rollup==='SUCCESS'?'Checks passed':null].filter(Boolean).join(' · ');
  if(summary)d.append(el('p','hint',summary));
  const m=el('div','menu');const add=(k,disabled=false,tip)=>m.append(btn(names[k],e=>act(k,i,p,undefined,e.currentTarget),'',!data.writable||!!j||disabled,tip));
  const external=p.url&&!new URL(p.url).pathname.toLowerCase().startsWith('/'+data.repo.toLowerCase()+'/pull/');
  if(!external){
- if(p.queueEnabled&&!st.conflict)add('queue');
+ if(p.queueEnabled&&!p.auto&&!p.queue&&p.mergeable==='MERGEABLE'&&p.rollup==='SUCCESS'&&!['REVIEW_REQUIRED','CHANGES_REQUESTED'].includes(p.review))add('queue');
  else if(!p.queueEnabled&&st.merge)add('merge');
  else if(!p.queueEnabled&&data.auto&&!p.auto)add('ready');
  if(st.repair)add(st.repair,!data.workerReady||(p.headRepo&&p.headRepo.toLowerCase()!==data.repo.toLowerCase()),'Requires a connected NoMac and a same-repository PR branch');
@@ -169,6 +195,7 @@ function card(i){
  const card=el('article','card'), meta=el('div','meta');meta.append(link('#'+i.number,i.url));
  const jobs=activeJobs(), running=jobs.find(j=>j.issue===i.number)||jobs.find(j=>i.prs.some(p=>p.number===j.pr));
  const last=[...(data.jobs||[])].reverse().find(j=>j.issue===i.number);
+ if(!running&&last?.state==='needs-review')meta.append(el('span','pending','◷ Review changes'));
  if(!running&&i.labels.some(l=>l.name.toLowerCase()==='automation error'))meta.append(el('span','error','● Error'));
  if(i.blockers.length)meta.append(el('span','pending','⊘ Blocked'));
  if(running)meta.append(el('span','busy','◷ '+(running.state==='submitting'?'Starting job…':jobsLabels[running.kind])));
@@ -179,10 +206,10 @@ function card(i){
  if(stage==='Backlog'&&i.blockKnown&&!i.blockers.length)columns.append(btn(names.todo,()=>act('todo',i),'small primary',!data.writable));
  if(stage==='Backlog'&&!i.blockKnown)card.append(el('div','hint','Blockers not verified'));
  if(['Todo','In progress'].includes(stage)&&!i.prs.some(p=>p.state==='OPEN')){
- const off=!data.writable||!data.workerReady||!!running||i.labels.some(l=>activeLabels.includes(l.name));const title=!data.workerReady?'Connect NoMac to start: see Spectral README':'';
+ const off=!data.writable||!data.workerReady||!!running||last?.state==='needs-review'||i.labels.some(l=>activeLabels.includes(l.name));const title=!data.workerReady?'Connect NoMac to start: see Spectral README':'';
  columns.append(markTrigger(btn(names.design,e=>act('design',i,null,undefined,e.currentTarget),'small',off,title)),markTrigger(btn(names.implement,e=>act('implement',i,null,undefined,e.currentTarget),'small primary',off,title)));
  }
- if(running?.id||(!running&&last))columns.append(btn(running?'View job':'Last job',()=>workNote(running||last),'small'));
+ if(running?.id||(!running&&last))columns.append(btn(running?'View job':last.state==='needs-review'?'Review changes':'Last job',()=>workNote(running||last),'small'));
  if(columns.childElementCount)card.append(columns);
  if(i.prs.length){const p=el('div','prs');for(const x of i.prs)p.append(badge(x,i,jobs.find(j=>j.pr===x.number)||running));card.append(p)}
  return card;
