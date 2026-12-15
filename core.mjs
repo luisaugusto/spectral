@@ -4,9 +4,14 @@ export const JOBS={'design':'design pending','implement':'implementing','fix-che
 const transientJobLabels=new Set(['automation error',...Object.values(JOBS).map(n=>n.toLowerCase())]);
 export const staleJobLabels=(labels,kind)=>labels.map(l=>l.name).filter(name=>transientJobLabels.has(name.toLowerCase())||(kind==='design'&&name.toLowerCase()==='design ready'));
 
+// GitHub reports UNSTABLE when a non-passing status does not block merging.
+// Check the merge state, not the rollup of optional and required checks combined.
+const mergeAllowed=p=>!p.draft&&p.mergeable==='MERGEABLE'&&
+ ['CLEAN','HAS_HOOKS','UNSTABLE'].includes(p.mergeState)&&!['REVIEW_REQUIRED','CHANGES_REQUESTED'].includes(p.review);
+
 export function prState(p){
  const conflict=p.mergeable==='CONFLICTING', failed=p.rollup==='FAILURE'||p.rollup==='ERROR', running=p.rollup==='PENDING'||p.rollup==='EXPECTED';
- const merge=!p.draft&&p.mergeable==='MERGEABLE'&&['CLEAN','HAS_HOOKS'].includes(p.mergeState)&&!failed&&!running&&p.review!=='REVIEW_REQUIRED'&&p.review!=='CHANGES_REQUESTED';
+ const merge=mergeAllowed(p);
  return {conflict,failed,running,merge,repair:conflict&&failed?'fix-both':conflict?'fix-conflicts':failed?'fix-checks':null};
 }
 export function issueActions(i,busy){
@@ -28,4 +33,4 @@ export function validateEdits(entries,{baselineChanges=entries,allowEmpty=false,
 }
 
 export const canQueue=p=>!!p?.queueEnabled&&!p.queued&&!p.queue&&!p.auto&&!p.draft&&
- p.mergeable==='MERGEABLE'&&p.rollup==='SUCCESS'&&!['REVIEW_REQUIRED','CHANGES_REQUESTED'].includes(p.review);
+ mergeAllowed(p);

@@ -1,3 +1,4 @@
+import {canQueue,prState as pstatus} from './core.mjs';
 const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e};
 const $=id=>document.getElementById(id), board=$('board'),dialog=$('dialog'),body=$('dialog-body'), dropdown=$('card-actions');
 const col=['Backlog','Todo','In progress','In review','Done'], colors=['','todo','progress','review','done'];
@@ -83,11 +84,6 @@ async function reviewNote(j){
  }catch(e){if(dialog.open&&$('dialog-title').textContent==='Review changes')d.replaceChildren(el('p','error',e.message));}
 }
 function workNote(j){if(j.state==='needs-review'){void reviewNote(j);return}const d=show('Workflow · '+(jobsLabels[j.kind]||j.kind));d.append(el('p','dialog-note',j.note||j.state));if(j.state==='running')d.append(btn('Cancel job',async()=>{try{await req('/api/cancel',{id:j.id});dialog.close();await load(true)}catch(e){notice(e.message,true)}}));for(const s of j.shots||[]){const img=el('img','shot');img.alt='Simulator screenshot';img.src='/artifact/'+j.id+'/'+s;d.append(img)}}
-const pstatus=p=>{
- const conflict=p.mergeable==='CONFLICTING',failed=['FAILURE','ERROR'].includes(p.rollup),running=['PENDING','EXPECTED'].includes(p.rollup);
- const merge=!p.draft&&p.mergeable==='MERGEABLE'&&['CLEAN','HAS_HOOKS'].includes(p.mergeState)&&!failed&&!running&&!['REVIEW_REQUIRED','CHANGES_REQUESTED'].includes(p.review);
- return {conflict,failed,running,merge,repair:conflict&&failed?'fix-both':conflict?'fix-conflicts':failed?'fix-checks':null}
-};
 function badge(p,i,j){
  const st=pstatus(p), d=el('button','badge');d.type='button';const v=el('span','symbols');
  const indicators=[];
@@ -134,7 +130,7 @@ function prMenu(anchor,p,i,j){
  const m=el('div','menu');const add=(k,disabled=false,tip)=>m.append(btn(names[k],e=>act(k,i,p,undefined,e.currentTarget),'',!data.writable||!!j||disabled,tip));
  const external=p.url&&!new URL(p.url).pathname.toLowerCase().startsWith('/'+data.repo.toLowerCase()+'/pull/');
  if(!external){
- if(p.queueEnabled&&!p.auto&&!p.queue&&p.mergeable==='MERGEABLE'&&p.rollup==='SUCCESS'&&!['REVIEW_REQUIRED','CHANGES_REQUESTED'].includes(p.review))add('queue');
+ if(canQueue(p))add('queue');
  else if(!p.queueEnabled&&st.merge)add('merge');
  else if(!p.queueEnabled&&data.auto&&!p.auto)add('ready');
  if(st.repair)add(st.repair,!data.workerReady||(p.headRepo&&p.headRepo.toLowerCase()!==data.repo.toLowerCase()),'Requires a connected NoMac and a same-repository PR branch');

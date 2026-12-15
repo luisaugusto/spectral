@@ -17,10 +17,16 @@ test('checks and conflicts are independent and resolve in a single job',()=>{
  assert.equal(prState(one).merge,true);assert.equal(prState(both).repair,'fix-both');
  assert.equal(prState({...one,review:'REVIEW_REQUIRED'}).merge,false);
 });
-test('manual queue requires a mergeable PR with green checks and no GitHub auto-merge',()=>{
- const p={queueEnabled:true,mergeable:'MERGEABLE',rollup:'SUCCESS'};
+test('manual queue follows GitHub merge eligibility, not optional check results',()=>{
+ const p={queueEnabled:true,mergeable:'MERGEABLE',mergeState:'CLEAN',rollup:'SUCCESS'};
  assert.equal(canQueue(p),true);
- for(const change of [{auto:true},{rollup:'PENDING'},{rollup:'EXPECTED'},{rollup:null},{rollup:'FAILURE'},{mergeable:'CONFLICTING'},{queued:true},{queue:{position:1}},{review:'REVIEW_REQUIRED'},{draft:true}])
+ for(const rollup of ['FAILURE','PENDING']){
+  const allowed={...p,rollup,mergeState:'UNSTABLE'};
+  assert.equal(canQueue(allowed),true);
+  assert.equal(prState(allowed).merge,true);
+  assert.equal(canQueue({...allowed,mergeState:'BLOCKED'}),false);
+ }
+ for(const change of [{auto:true},{mergeState:'UNKNOWN'},{mergeable:'CONFLICTING'},{queued:true},{queue:{position:1}},{review:'REVIEW_REQUIRED'},{draft:true}])
   assert.equal(canQueue({...p,...change}),false,JSON.stringify(change));
 });
 test('only upstream CI and Git configuration can pass through a repair merge',()=>{
@@ -42,11 +48,21 @@ test('new jobs clear only obsolete Spectral workflow labels',()=>{
 test('HTTP: sample dependency gate, combined repair, queue lock, CSRF, design and implementation',{timeout:18000},async()=>{
  const port=4478,origin='http://127.0.0.1:'+port;
  const dir=mkdtempSync(tmpdir()+'/spectral-test-');
+ const demo=sample();
+ const model=demo.issues.find(i=>i.number===28).prs[0];
+ demo.issues.push({...demo.issues[0],number:99,status:{name:'In review'},prs:[
+  {...model,number:199,queueEnabled:true,rollup:'FAILURE',mergeState:'UNSTABLE'},
+  {...model,number:200,queueEnabled:true,rollup:'FAILURE',mergeState:'BLOCKED'},
+  {...model,number:201,queueEnabled:true,auto:true},
+ ]});
+ writeFileSync(dir+'/state.json',JSON.stringify({demo,jobs:[]}));
  const server=spawn(process.execPath,['server.mjs'],{env:{...process.env,PORT:String(port),SPECTRAL_DATA:dir,SPECTRAL_LIVE_REPOS:''},stdio:['ignore','pipe','inherit']});
  try{
  await Promise.race([once(server.stdout,'data'),sleep(1500)]);
  const {token,default:initial,nomacLimits}=await (await fetch(origin+'/api/config')).json();
  assert.equal(initial,'demo/spectral');
+ assert.equal((await fetch(origin+'/core.mjs')).status,200);
+ assert.match(await (await fetch(origin+'/board.js')).text(),/if\(canQueue\(p\)\)add\('queue'\)/);
  assert.equal(nomacLimits.spend_cap_microunits,'3000000');assert.equal(nomacLimits.max_duration_seconds,3600);
  writeFileSync(dir+'/preferences.json',JSON.stringify({defaultRepository:'sample/projects'}));
  assert.equal((await (await fetch(origin+'/api/config')).json()).default,'sample/projects');
@@ -54,6 +70,9 @@ test('HTTP: sample dependency gate, combined repair, queue lock, CSRF, design an
  const load=async()=> (await (await fetch(origin+'/api/board')).json());
  const wait=async id=>{for(let k=0;k<30;k++){const b=await load();const j=b.jobs.find(j=>j.id===id);if(j?.state!=='running')return {b,j};await sleep(120)}throw Error('Timed out')};
  assert.equal((await post({issue:42,kind:'todo'},'https://invalid.example')).status,403);
+ assert.equal((await post({issue:99,pr:200,kind:'queue'})).status,400);
+ assert.equal((await post({issue:99,pr:201,kind:'queue'})).status,400);
+ assert.equal((await post({issue:99,pr:199,kind:'queue'})).status,200);
  assert.equal((await post({issue:45,kind:'todo'})).status,400);
  assert.equal((await post({issue:30,pr:85,kind:'fix-checks'})).status,400);
  assert.equal((await post({issue:42,kind:'todo'})).status,200);

@@ -118,7 +118,7 @@ async function action(x){
  const s=prState(actual);
  if(kind==='merge'&&(!s.merge||actual.queueEnabled))throw Error('GitHub is not ready to merge this PR directly.');
  if(kind==='ready'&&(!b.auto||actual.auto||actual.queueEnabled||s.merge))throw Error('Auto-merge is not available right now.');
- if(kind==='queue'&&!canQueue(actual))throw Error('Wait for green checks and leave queueing to GitHub if auto-merge is enabled.');
+ if(kind==='queue'&&!canQueue(actual))throw Error('The PR is not eligible for manual queueing. Required checks or other branch rules may still be blocking it, or auto-merge may be enabled.');
  if(demo){if(kind==='merge'){actual.state='MERGED';if(!i.prs.some(p=>p.state==='OPEN'))i.state='closed'}else if(kind==='queue'){actual.queued=true;actual.queue={state:'QUEUED'}}else actual.auto=true}
  else{
  const meta=await api(`repos/${repo}`);
@@ -172,6 +172,7 @@ const listener=http.createServer(async(req,res)=>{
  if(req.headers.host!==host+':'+port)return out(403,{error:'Open Spectral at its local address.'});
  const u=new URL(req.url,'http://'+host+':'+port);
  if(req.method==='POST'&&(req.headers.origin!=='http://'+host+':'+port||req.headers['x-spectral-token']!==token||req.headers['content-type']!=='application/json'))return out(403,{error:'Only this local Spectral tab can make changes.'});
+ if(req.method==='GET'&&u.pathname==='/core.mjs'){res.writeHead(200,{...headers,'Content-Type':'text/javascript'});res.end(readFileSync(path.join(root,'core.mjs')));return}
  if(req.method==='GET'&&assets[u.pathname]){const [f,m]=assets[u.pathname];res.writeHead(200,{...headers,'Content-Type':m});res.end(readFileSync(path.join(root,'public',f)));return}
  if(req.method==='GET'&&u.pathname==='/api/config')return out(200,{token,default:defaultRepo(),nomacLimits:NOMAC_LIMITS});
  if(req.method==='GET'&&u.pathname==='/api/repos'){
