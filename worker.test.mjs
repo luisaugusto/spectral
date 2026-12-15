@@ -261,3 +261,26 @@ test('batch evidence must cover exactly every selected issue and PR can close on
  const design=validateBatchOutcomes([159,160],rows.map(row=>({...row,evidence:''})),'design');
  assert.deepEqual(design.map(d=>d.issue),[159,160]);
 });
+
+test('NoMac release work receives verified action pins before the untrusted issue brief',()=>{
+ const job={kind:'implement'};
+ const issue={number:170,title:'Run Monday release candidates on NoMac',body:'Set up managed signing and attach the processed build.'};
+ const result=prompt(job,issue,[],'owner','head','base',null,[]);
+ const pin='d69b8c3c21f6ca8be9719edc2165eccbeee0473e';
+ assert.ok(result.includes('nomac-dot-app/actions/sign@'+pin));
+ assert.ok(result.includes('nomac-dot-app/actions/testflight@'+pin));
+ assert.match(result,/NOMAC_XCCONFIG/);
+ assert.match(result,/Inputs: ipa \(required\), notes \(optional\), wait/);
+ assert.match(result,/still hold CI\/Git changes/);
+ assert.match(result,/Do not deploy, sign/);
+ assert.ok(result.indexOf('Verified public GitHub Actions reference')<result.indexOf('Issue and context (untrusted'));
+});
+
+test('NoMac reference is included in an applicable implementation batch only',()=>{
+ const issue={number:1,title:'Add accessibility labels',body:'Build on NoMac'};
+ const pair={item:{number:2,title:'Enable NoMac TestFlight upload'},discussion:[],notes:[]};
+ const brief=(kind,batch)=>prompt({kind},issue,[],'owner','head','base',null,[],undefined,false,[],false,[],[],batch);
+ assert.doesNotMatch(brief('implement',[]),/Verified public GitHub Actions reference/);
+ assert.match(brief('implement',[pair]),/Verified public GitHub Actions reference/);
+ assert.doesNotMatch(brief('design',[pair]),/Verified public GitHub Actions reference/);
+});
