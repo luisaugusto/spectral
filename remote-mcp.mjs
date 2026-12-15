@@ -16,7 +16,7 @@ const asText=v=>({content:[{type:'text',text:JSON.stringify(v)}]});
 const asJob=d=>asText({id:d.job_id||d.job?.id||d.id,state:d.state||d.job?.state,exit_code:d.exit_code??d.job?.exit_code,stdout:String(d.stdout??d.job?.stdout??'').slice(-32000),stderr:String(d.stderr??d.job?.stderr??'').slice(-12000)});
 async function call(name,a){
  if(github&&githubTools.some(t=>t.name===name))return asText(await github(name,a));
- if(name==='exec'&&Array.isArray(a.argv)&&a.argv.length&&a.argv.every(x=>typeof x==='string'))return asJob(await remote(id,a.argv,{cwd:checkout,timeout:Math.max(1,Math.min(1800,a.timeout_seconds||300))}));
+ if(name==='exec'&&Array.isArray(a.argv)&&a.argv.length&&a.argv.every(x=>typeof x==='string'))return asJob(await remote(id,a.argv,{cwd:checkout,timeout:Math.max(1,Math.min(3600,a.timeout_seconds||300))}));
  if(name==='job'&&typeof a.id==='string'&&/^[\w-]{6,150}$/.test(a.id)){const d=await mac(sessionPath(id)+'/jobs/'+a.id+'?wait=35');return asJob(d)}
  if(name==='write'&&typeof a.path==='string'&&a.path.length<400&&!a.path.startsWith('/')&&!a.path.split('/').some(x=>['','.','..','.git'].includes(x))&&typeof a.content==='string'&&a.content.length<500000){
  await mac(sessionPath(id)+'/files',{method:'POST',body:{path:checkout+'/'+a.path,content:a.content}});return asText({written:a.path});

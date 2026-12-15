@@ -43,8 +43,13 @@ async function allocate(job,signal,track){
  const args=sessionOptions(job);
  try{d=await mac('/mac/sessions',args)}catch(e){if(e.status)throw e;d=await mac('/mac/sessions',args)}
  let s=d.session||d;const id=s.id||s.session_id;sessionPath(id);track(id);signal.throwIfAborted();
- for(let t=0;t<14;t++){if(s.state==='ready')return id;if(!['queued','starting','allocating','booting','provisioning','requested','pending'].includes(s.state))throw Error('NoMac session: '+s.state);d=await mac(sessionPath(id)+'?wait=20',{signal});s=d.session||d}
- throw Error('NoMac did not become ready in time.');
+ while(true){
+  signal.throwIfAborted();
+  if(s.state==='ready')return id;
+  if(!['queued','starting','allocating','booting','provisioning','requested','pending'].includes(s.state))throw Error('NoMac session: '+s.state);
+  const start=Date.now();d=await mac(sessionPath(id)+'?wait=20',{signal});s=d.session||d;
+  if(s.state!=='ready'&&Date.now()-start<500)await delay(500);
+ }
 }
 async function runRemote(id,argv,signal){
  const r=await waitJob(id,await remote(id,argv,{signal}),signal);
@@ -101,7 +106,7 @@ export function codexRun(args,options,signal){
  const child=spawn('codex',args,{...options,stdio:['pipe','ignore','pipe'],detached:true});let stderr='';
  child.stderr.on('data',d=>stderr=(stderr+String(d)).slice(-16000));
  const kill=()=>{try{process.kill(-child.pid,'SIGTERM')}catch{};setTimeout(()=>{try{process.kill(-child.pid,'SIGKILL')}catch{}},1500).unref()};
- const timer=setTimeout(kill,(NOMAC_LIMITS.max_duration_seconds-8*60)*1000);signal.addEventListener('abort',kill,{once:true});if(signal.aborted)kill();
+ const timer=setTimeout(kill,NOMAC_LIMITS.max_duration_seconds*1000);signal.addEventListener('abort',kill,{once:true});if(signal.aborted)kill();
  child.on('error',reject);child.stdin.on('error',()=>{});child.stdin.end(options.input);
  child.on('close',code=>{clearTimeout(timer);signal.removeEventListener('abort',kill);if(signal.aborted)reject(Error('Canceled'));else if(code!==0)reject(Error(codexFailure(stderr,code)));else resolve()});
  });
@@ -163,7 +168,6 @@ export async function execute(job,ctx,dir,signal,event,track){
  await git('init','--bare',bare);
  await git('fetch','--no-tags','https://github.com/'+repo+'.git',base+':refs/heads/spectral-base',head+':refs/heads/spectral-head');
  await git('bundle','create',bundle,'refs/heads/spectral-head','refs/heads/spectral-base');
- const b=readFileSync(bundle);if(b.length>75*1024*1024)throw Error('Bundle exceeds the preview’s 75 MB limit.');
  const auth=spawnSync('codex',['login','status'],{encoding:'utf8',timeout:15000});if(auth.status!==0||!/logged in using chatgpt/i.test(auth.stdout+auth.stderr))throw Error('Sign in to Codex with ChatGPT on this Mac first.');
  const codexEnv={PATH:process.env.PATH,HOME:process.env.HOME,USER:process.env.USER,LOGNAME:process.env.LOGNAME,TMPDIR:process.env.TMPDIR,...(process.env.CODEX_HOME?{CODEX_HOME:process.env.CODEX_HOME}:{})};
  const servers=await checkCodex(empty,codexEnv,signal);
@@ -171,7 +175,7 @@ export async function execute(job,ctx,dir,signal,event,track){
  event('Starting a capped NoMac session…');
  const session=await allocate(job,signal,track);
  event('Transferring the pinned source to NoMac…');
- await transferBundle(session,b,signal);
+ await transferBundle(session,bundle,signal);
  await runRemote(session,['git','clone','--branch','spectral-head','/tmp/spectral-source.bundle',checkout],signal);
  await runRemote(session,['git','-C',checkout,'branch','spectral-base','origin/spectral-base'],signal);
  await runRemote(session,['mkdir','-p',checkout+'/.spectral'],signal);

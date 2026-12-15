@@ -1,7 +1,7 @@
-import {readFileSync} from 'node:fs';
+import {readFileSync,createReadStream} from 'node:fs';
 import {homedir} from 'node:os';
 import {randomUUID,createHash} from 'node:crypto';
-export const NOMAC_LIMITS=Object.freeze({max_duration_seconds:3600,idle_timeout_seconds:420,spend_cap_microunits:'3000000'});
+export const NOMAC_LIMITS=Object.freeze({max_duration_seconds:10800,idle_timeout_seconds:3600,spend_cap_microunits:'4000000'});
 export function nomacKey(){
  if(process.env.NOMAC_API_KEY?.startsWith('nmk_'))return process.env.NOMAC_API_KEY;
  try{const x=JSON.parse(readFileSync(homedir()+'/.nomac/credentials.json','utf8'));return Object.values(x).find(v=>typeof v==='string'&&/^nmk_[A-Za-z0-9_-]+$/.test(v))||null}catch{return null}
@@ -39,20 +39,32 @@ export async function readRemote(id,p,{signal,max=3*1024*1024}={}){
 const SOURCE='/tmp/spectral-source.bundle';
 const CHUNK_BYTES=2*1024*1024;
 // Keep repo bytes on NoMac's authenticated API; do not follow public upload links.
-export async function transferBundle(id,bytes,signal,{write=mac,run=remote,wait=waitJob}={}){
- if(!Buffer.isBuffer(bytes)||bytes.length<1||bytes.length>75*1024*1024)throw Error('Invalid source bundle size.');
+export async function transferBundle(id,source,signal,{write=mac,run=remote,wait=waitJob}={}){
+ const isBuffer=Buffer.isBuffer(source);
+ if(!isBuffer&&typeof source!=='string')throw Error('Invalid source bundle.');
  const endpoint=sessionPath(id)+'/files';
+ const hash=createHash('sha256');
  const chunks=[];
- for(let offset=0;offset<bytes.length;offset+=CHUNK_BYTES){
-  signal?.throwIfAborted();
-  const path=SOURCE+'.part-'+chunks.length;
-  const part=bytes.subarray(offset,offset+CHUNK_BYTES);
-  try{await write(endpoint,{method:'POST',body:{path,content_base64:part.toString('base64')},signal});}
-  catch(e){if(signal?.aborted)throw e;throw Error('NoMac source transfer failed on part '+(chunks.length+1)+': '+e.message);}
-  chunks.push(path);
+ let count=0, first=true;
+ const parts=isBuffer?(function*(){for(let i=0;i<source.length;i+=CHUNK_BYTES)yield source.subarray(i,i+CHUNK_BYTES)})():createReadStream(source,{highWaterMark:CHUNK_BYTES,signal});
+ async function appendParts(){
+  if(!chunks.length)return;
+  const script='umask 077; destination="$1"; mode="$2"; shift 2; if [ "$mode" = first ]; then /bin/cat "$@" > "$destination"; else /bin/cat "$@" >> "$destination"; fi && /bin/rm -f "$@"';
+  const result=await wait(id,await run(id,['/bin/sh','-c',script,'spectral-transfer',SOURCE,first?'first':'append',...chunks],{signal}),signal);
+  if(result.exit_code!==0)throw Error('NoMac could not assemble the source bundle; repository code was not run.');
+  first=false;chunks.length=0;
  }
- const script='umask 077; destination="$1"; shift; /bin/cat "$@" > "$destination" && /usr/bin/shasum -a 256 "$destination" && /bin/rm -f "$@"';
- const result=await wait(id,await run(id,['/bin/sh','-c',script,'spectral-transfer',SOURCE,...chunks],{signal}),signal);
- const expected=createHash('sha256').update(bytes).digest('hex');
- if(result.exit_code!==0||String(result.stdout||'').trim().split(/\s+/)[0]!==expected)throw Error('NoMac could not assemble or verify the source bundle; repository code was not run.');
+ for await(const part of parts){
+  signal?.throwIfAborted();
+  const path=SOURCE+'.part-'+count++;
+  hash.update(part);
+  try{await write(endpoint,{method:'POST',body:{path,content_base64:part.toString('base64')},signal});}
+  catch(e){if(signal?.aborted)throw e;throw Error('NoMac source transfer failed on part '+count+': '+e.message);}
+  chunks.push(path);
+  if(chunks.length===32)await appendParts();
+ }
+ if(!count)throw Error('The source bundle is empty.');
+ await appendParts();
+ const result=await wait(id,await run(id,['/usr/bin/shasum','-a','256',SOURCE],{signal}),signal);
+ if(result.exit_code!==0||String(result.stdout||'').trim().split(/\s+/)[0]!==hash.digest('hex'))throw Error('NoMac could not assemble or verify the source bundle; repository code was not run.');
 }

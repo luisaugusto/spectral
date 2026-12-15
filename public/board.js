@@ -216,9 +216,9 @@ function draw(keepOpen=false){
  closeMenu();
  const q=$('search').value.trim().toLowerCase(), scroll=board.scrollLeft;
  board.replaceChildren();$('mode').textContent=repo==='demo/spectral'?'Demo · no changes online':data.writable?(data.workerReady?'Live enabled':'Writes enabled · NoMac not connected'):'GitHub · read only';
- const slots=data.workflowCapacity;
+ const running=data.runningWorkflows;
  $('subtitle').textContent=repo==='demo/spectral'?'Try the issue and PR workflows with sample data. No GitHub changes or NoMac charges.':data.issues.length+' GitHub issues · '+data.repo+
-  (data.writable&&slots?' · '+slots.running+'/'+slots.limit+' workflow slots in use':'');
+  (data.writable&&Number.isSafeInteger(running)?' · '+running+' active workflow'+(running===1?'':'s'):'');
  for(const [n,s] of col.entries()){
  const sect=el('section','column'), head=el('div','col-top');
  const matches=data.issues.filter(i=>(i.state==='closed'?'Done':col.includes(i.status?.name)?i.status.name:'Backlog')===s).filter(i=>!q||[i.title,i.number,i.type,...i.labels.map(l=>l.name),...i.prs.map(p=>'PR #'+p.number)].join(' ').toLowerCase().includes(q));

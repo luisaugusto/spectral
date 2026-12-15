@@ -4,7 +4,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {api,pages,gh,board,pr,status,comment,label,deps,disableAutoMerge} from './github.mjs';
-import {JOBS,validRepo,issueActions,statusName,prState,staleJobLabels,canQueue,workflowCapacity} from './core.mjs';
+import {JOBS,validRepo,issueActions,statusName,prState,staleJobLabels,canQueue,workflowCount} from './core.mjs';
 import {sample} from './demo.mjs';
 import {execute,cleanup,nomacKey,readReview,approveReview} from './worker.mjs';
 import {NOMAC_LIMITS} from './nomac.mjs';
@@ -12,8 +12,6 @@ const root=path.dirname(fileURLToPath(import.meta.url)), dir=path.resolve(proces
 mkdirSync(dir,{recursive:true,mode:0o700});
 const file=path.join(dir,'state.json'), live=new Set((process.env.SPECTRAL_LIVE_REPOS||'').toLowerCase().split(',').map(x=>x.trim()).filter(validRepo));
 let db=existsSync(file)?JSON.parse(readFileSync(file,'utf8')):{demo:sample(),jobs:[]};
-const requestedSlots=Number(process.env.SPECTRAL_WORKFLOW_SLOTS||2);
-const workflowSlots=Number.isSafeInteger(requestedSlots)&&requestedSlots>=1&&requestedSlots<=8?requestedSlots:2;
 const token=randomUUID(); const cached=new Map(), active=new Map(), gates=new Set();
 function save(){writeFileSync(file+'.tmp',JSON.stringify(db),{mode:0o600});renameSync(file+'.tmp',file)}
 const demoID='demo/spectral', isDemo=r=>r===demoID;
@@ -26,7 +24,6 @@ function defaultRepo(){
 }
 const isLive=r=>live.has(r.toLowerCase());
 const sameRepo=(a,b)=>a.toLowerCase()===b.toLowerCase();
-const capacity=repo=>workflowCapacity(db.jobs,repo,workflowSlots);
 const busy=(r,n,p)=>db.jobs.some(j=>sameRepo(j.repo,r)&&(j.state==='running'||j.session||active.has(j.id))&&(j.issue===n||(p&&j.pr===p)));
 const fail=e=>String(e?.message||e).replace(/(?:https:\/\/[^\s]+\?[^\s]+|(?:nmk_|gh[pousr]_)[A-Za-z0-9_]+)/g,'[redacted]').slice(0,420);
 async function getBoard(repo,closed,force=false){
@@ -42,7 +39,7 @@ const flush=repo=>{for(const k of cached.keys())if(k.startsWith(repo+':'))cached
 const describeJob=({issue,pr,kind,state,id,note,shots,started})=>({issue,pr,kind,state,id,note,shots,started});
 function decorate(b){
  const jobs=db.jobs.filter(j=>sameRepo(j.repo,b.repo));
- return {...b,workflowCapacity:capacity(b.repo),supportsDisableAutoMerge:true,writable:isDemo(b.repo)||isLive(b.repo),workerReady:isDemo(b.repo)||!!nomacKey(),
+ return {...b,runningWorkflows:workflowCount(db.jobs,b.repo),supportsDisableAutoMerge:true,writable:isDemo(b.repo)||isLive(b.repo),workerReady:isDemo(b.repo)||!!nomacKey(),
   jobs:jobs.filter((j,n)=>n>=jobs.length-40||j.state==='needs-review'||active.has(j.id)).map(describeJob)};
 }
 async function finish(j,ctx,controller){
@@ -136,8 +133,6 @@ async function action(x){
  if(kind.startsWith('fix-')&&(!actual||actual.draft||prState(actual).repair!==kind||(!demo&&actual.headRepo?.toLowerCase()!==repo.toLowerCase())))throw Error('That repair is not available for this PR.');
  if(!kind.startsWith('fix-')&&!issueActions(i,false).includes(kind))throw Error('That issue action is no longer available.');
  if(!demo&&!nomacKey())throw Error('Connect NoMac before starting a real job. See setup in the README.');
- const {running,limit}=capacity(repo);
- if(running>=limit)throw Error('All '+limit+' workflow slots are in use. Wait for a job to finish before starting another.');
  const j={repo,issue:n,pr:pnum,kind,id:randomUUID(),state:'running',started:new Date().toISOString(),note:'Starting…'};
  const controller=new AbortController();db.jobs.push(j);save();active.set(j.id,controller);
  if(demo&&!pnum)i.status.name='In progress';
