@@ -117,6 +117,25 @@ export async function validateStagedPatch(git,head,base,repairMerge){
   if(/^(120000|160000) /m.test(entry))throw Error('Symlinks and submodules need manual review: '+name);
  }
 }
+const branchPath=(repo,ref)=>`repos/${repo}/branches/${encodeURIComponent(ref)}`;
+
+export async function verifyRepairTarget({repo,number,head,base,baseRef,headRef},{readPR=pr,readBranch=api}={}){
+ const now=await readPR(repo,number);
+ const stop=reason=>{throw Error(reason+' Nothing was pushed.');};
+ if(now.state!=='OPEN')stop('The PR is no longer open.');
+ if(now.queued===true||now.queue)stop('The PR entered the merge queue.');
+ if(now.queued!==false)stop('GitHub did not confirm the merge queue status.');
+ if(now.sha!==head||now.head!==headRef||now.headRepo?.toLowerCase()!==repo.toLowerCase())stop('The PR source branch changed during the repair.');
+ if(now.base!==baseRef)stop('The PR was retargeted during the repair.');
+ // Compare with the same live branch endpoint used to pin the base at startup.
+ // The PR's baseRefOid can differ even when that branch has not moved.
+ const current=await readBranch(branchPath(repo,baseRef));
+ const baseSha=current?.commit?.sha;
+ if(!/^[a-f0-9]{40}$/.test(baseSha||''))stop('GitHub did not confirm the target branch commit.');
+ if(baseSha!==base)stop('The target branch advanced during the repair.');
+ if(!prState(now).repair)stop('GitHub no longer reports a repairable conflict or failing check.');
+}
+
 export async function execute(job,ctx,dir,signal,event,track){
  const {repo,issue,kind}=job, p=ctx.pr;
  const run=path.join(dir,'runs',job.id), bare=path.join(run,'git'), empty=path.join(run,'codex'), bundle=path.join(run,'source.bundle');
@@ -127,7 +146,7 @@ export async function execute(job,ctx,dir,signal,event,track){
  const repoMeta=await api(`repos/${repo}`);
  if(!repoMeta.permissions?.push||issueData.state!=='open')throw Error('GitHub write access and an open issue are required.');
  const baseRef=p?.base||repoMeta.default_branch;
- const branch=await api(`repos/${repo}/branches/${encodeURIComponent(baseRef)}`);
+ const branch=await api(branchPath(repo,baseRef));
  const base=branch.commit.sha, head=p?.sha||base;
  if(!/^[a-f0-9]{40}$/.test(base)||! /^[a-f0-9]{40}$/.test(head))throw Error('Invalid GitHub commit.');
  const repairMerge=['fix-conflicts','fix-both'].includes(kind);
@@ -185,7 +204,7 @@ export async function execute(job,ctx,dir,signal,event,track){
  const parents=['-p',head];if(repairMerge&&base!==head)parents.push('-p',base);
  const commit=(await git('commit-tree',tree,...parents,'-m',p?'Spectral: repair PR #'+p.number:'Spectral: implement issue #'+issue)).trim();
  const target=p?.head||'spectral/issue-'+issue+'-'+job.id.slice(0,8);
- if(p){const now=await pr(repo,p.number);if(now.state!=='OPEN'||now.queued||now.sha!==head||now.baseSha!==base||!prState(now).repair)throw Error('The PR changed or entered the merge queue. Nothing was pushed.')}
+ if(p)await verifyRepairTarget({repo,number:p.number,head,base,baseRef,headRef:p.head});
  else{const now=await api(`repos/${repo}/issues/${issue}`);if(now.state!=='open')throw Error('The issue closed while the agent was working. Nothing was pushed.');const {board}=await import('./github.mjs');if((await board(repo)).issues.find(i=>i.number===issue)?.prs.some(q=>q.state==='OPEN'))throw Error('Another PR was attached to the issue. Nothing was pushed.');}
  signal.throwIfAborted();
  await git('push','--force-with-lease=refs/heads/'+target+':'+(p?head:''),'https://github.com/'+repo+'.git',commit+':refs/heads/'+target);
