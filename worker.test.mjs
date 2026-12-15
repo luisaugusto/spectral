@@ -1,6 +1,10 @@
 import {test} from 'node:test';
+import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {cmd} from './github.mjs';
 import assert from 'node:assert/strict';
-import {checkAccount,sessionOptions,codexOptions,codexFailure,verifyRepairTarget,allocate,makeAdmissionLane,prompt} from './worker.mjs';
+import {checkAccount,sessionOptions,codexOptions,codexFailure,verifyRepairTarget,allocate,makeAdmissionLane,prompt,followRepairBase,BaseAdvanced,requireForwardBase,materializeCandidate} from './worker.mjs';
 
 const fixture=secrets=>async path=>{
  assert.equal(path,'/secrets','Preflight must not check Apple signing or allocate a session');
@@ -133,4 +137,52 @@ test('repair brief scopes validation to the selected action and leaves the full 
  assert.match(both,/Resolve conflicts first, then reassess/);
  assert.match(both,/-only-testing/);
  for(const kind of ['design','implement'])assert.doesNotMatch(brief(kind),/Do not run the full iOS\/Simulator suite/);
+});
+
+test('a moving base continues from the saved repair, but changed PR sources never retry',async()=>{
+ const next='1'.repeat(40), final='2'.repeat(40);
+ const turns=[];
+ assert.equal(await followRepairBase(round=>{
+  turns.push('repair:'+round);
+  if(round<2)throw new BaseAdvanced(round===0?next:final);
+  return 'published once';
+ },async sha=>{turns.push('merge:'+sha)}),'published once');
+ assert.deepEqual(turns,['repair:0','merge:'+next,'repair:1','merge:'+final,'repair:2']);
+ await assert.rejects(followRepairBase(()=>{throw Error('The PR source branch changed.');},()=>assert.fail('unexpected retry')),/source branch changed/);
+ let advances=0;
+ await assert.rejects(followRepairBase(()=>{throw new BaseAdvanced(next);},()=>advances++,{max:1}),/latest repair is saved locally/);
+ assert.equal(advances,1);
+});
+
+test('a real Git conflict on newer main preserves the earlier repair and both final parents',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'spectral-base-test-'));
+ t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const git=(...args)=>cmd('git',['-C',dir,'-c','user.email=test@example.com','-c','user.name=Test',...args]);
+ const save=async(file,body)=>{
+  writeFileSync(join(dir,file),body);
+  await git('add',file);await git('commit','-m',file);
+  return (await git('rev-parse','HEAD')).trim();
+ };
+ await git('init','-b','main');
+ const base=await save('app.txt','original\n');
+ await git('switch','-c','pr');
+ const head=await save('app.txt','source work\n');
+ const candidate=await save('test.txt','existing repair\n');
+ await git('switch','main');
+ const next=await save('app.txt','upstream edit\n');
+ await requireForwardBase(git,base,next);
+ await assert.rejects(requireForwardBase(git,base,head.replace(/^./,c=>c==='f'?'a':'f')));
+ await assert.rejects(requireForwardBase(git,next,head),/rewritten/);
+ const done=await followRepairBase(async round=>{
+  if(round===0)throw new BaseAdvanced(next);
+  await git('switch','--detach',candidate);
+  await assert.rejects(git('merge','--no-commit','--no-ff',next),/Command failed/);
+  writeFileSync(join(dir,'app.txt'),'source work\nupstream edit\n');
+  await git('add','app.txt');
+  const patch=await git('diff','--cached','--binary','HEAD');
+  return (await materializeCandidate(git,{start:candidate,head,base:next,repairMerge:true,patch,run:dir,message:'repair'})).commit;
+ },async sha=>requireForwardBase(git,base,sha));
+ assert.equal(await git('show',done+':test.txt'),'existing repair\n');
+ assert.equal(await git('show',done+':app.txt'),'source work\nupstream edit\n');
+ assert.deepEqual((await git('show','-s','--format=%P',done)).trim().split(' '),[head,next]);
 });
