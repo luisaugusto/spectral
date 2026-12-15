@@ -185,7 +185,7 @@ export async function execute(job,ctx,dir,signal,event,track){
  const schemaFile=path.join(empty,'result.schema.json'),out=path.join(empty,'result.json');writeFileSync(schemaFile,JSON.stringify(schema));
  try{await codexRun(['exec','--ephemeral','--sandbox','read-only','--skip-git-repo-check','--output-schema',schemaFile,'--output-last-message',out,...opts,'-'],{cwd:empty,env:codexEnv,input:prompt(job,issueData,comments,owner,head,base,p,ci)},signal)}finally{shim.close()}
  const result=JSON.parse(readFileSync(out,'utf8'));const summary=String(result.summary||'').slice(0,2500), evidence=String(result.evidence||'').slice(0,2000);
- if(result.outcome!=='done'||!summary)throw Error(summary+' '+evidence);
+ if(result.outcome!=='done'||!summary)throw Error([result.summary,result.evidence].filter(Boolean).join('\n\n')||'The worker did not return a completed repair.');
  const shots=[];
  for(const a of Array.isArray(result.screenshots)?result.screenshots.slice(0,6):[]){
  if(!safeOutputPath(a)||!a.endsWith('.png'))continue;

@@ -6,6 +6,7 @@ import {randomUUID} from 'node:crypto';
 import {api,pages,gh,board,pr,status,comment,label,deps,disableAutoMerge} from './github.mjs';
 import {JOBS,validRepo,issueActions,statusName,prState,staleJobLabels,canQueue,workflowCount} from './core.mjs';
 import {sample} from './demo.mjs';
+import {redactGitHubText} from './github-read.mjs';
 import {execute,cleanup,nomacKey,readReview,approveReview} from './worker.mjs';
 import {NOMAC_LIMITS} from './nomac.mjs';
 const root=path.dirname(fileURLToPath(import.meta.url)), dir=path.resolve(process.env.SPECTRAL_DATA||path.join(root,'.spectral'));
@@ -25,7 +26,32 @@ function defaultRepo(){
 const isLive=r=>live.has(r.toLowerCase());
 const sameRepo=(a,b)=>a.toLowerCase()===b.toLowerCase();
 const busy=(r,n,p)=>db.jobs.some(j=>sameRepo(j.repo,r)&&(j.state==='running'||j.session||active.has(j.id))&&(j.issue===n||(p&&j.pr===p)));
-const fail=e=>String(e?.message||e).replace(/(?:https:\/\/[^\s]+\?[^\s]+|(?:nmk_|gh[pousr]_)[A-Za-z0-9_]+)/g,'[redacted]').slice(0,420);
+const safeFailure=e=>redactGitHubText(String(e?.message||e)).replace(/(?:https:\/\/[^\s]+\?[^\s]+|(?:nmk_|gh[pousr]_)[A-Za-z0-9_]+)/g,'[redacted]').trim();
+const brief=text=>text.length>420?text.slice(0,419).trimEnd()+'…':text;
+const fail=e=>brief(safeFailure(e));
+function rememberFailure(j,e){
+ j.errorDetail=safeFailure(e);
+ j.note=brief(j.errorDetail);
+ save();
+}
+function jobDetail(j){
+ const note=j.note||j.state;
+ let detail=j.errorDetail;
+ if(!detail&&j.state==='failed'){
+  // Older runs kept only a summary in board state; restore structured errors
+  // only when they match that summary. Never expose the raw terminal log.
+  try{
+   const r=JSON.parse(readFileSync(path.join(dir,'runs',j.id,'codex','result.json'),'utf8'));
+   const legacy=[r.summary,r.evidence].map(x=>String(x??'')).join(' ');
+   const raw=legacy.replace(/(?:https:\/\/[^\s]+\?[^\s]+|(?:nmk_|gh[pousr]_)[A-Za-z0-9_]+)/g,'[redacted]');
+   if(r.outcome==='blocked'&&note.startsWith(raw.slice(0,420)))detail=safeFailure([r.summary,r.evidence].filter(Boolean).join('\n\n'));
+  }catch{}
+ }
+ if(!detail)return note;
+ const summary=j.errorDetail?brief(j.errorDetail):note.slice(0,420);
+ const suffix=note.startsWith(summary)?note.slice(summary.length).trim():'';
+ return suffix?detail+'\n\n'+suffix:detail;
+}
 async function getBoard(repo,closed,force=false){
  if(isDemo(repo))return db.demo;
  const k=repo+':'+closed;
@@ -66,7 +92,7 @@ async function finish(j,ctx,controller){
  }
  j.shots=result?.shots||[];j.state=result?.review?'needs-review':'complete';if(result?.review)j.review=result.review;j.note=result?.note||'Complete. GitHub checks may still be running.';
  }catch(e){
- j.state=controller.signal.aborted?'canceled':'failed';j.note=fail(e);
+ j.state=controller.signal.aborted?'canceled':'failed';rememberFailure(j,e);
  if(demo){if(j.state==='failed'){const i=db.demo.issues.find(i=>i.number===j.issue);if(!i.labels.some(l=>l.name==='Automation Error'))i.labels.push({name:'Automation Error',color:'D85D68'})}}
  else if(j.state==='failed'){
  const body='### Spectral: '+j.kind+' did not complete\n\n'+j.note+'\n\nOpen the issue in Spectral to review the run and retry. Run ID: `'+j.id+'`.';
@@ -159,9 +185,9 @@ async function reviewAction({id,choice,digest}){
  j.state='publishing';j.note='Publishing the approved diff…';save();
  try{
   const result=await approveReview(j,dir,digest,controller.signal);
-  j.state='complete';j.note=result.note;delete j.review;
+  j.state='complete';j.note=result.note;delete j.review;delete j.errorDetail;
   return {ok:true,note:j.note};
- }catch(e){j.state=e.branchPublished?'failed':'needs-review';if(e.branchPublished)delete j.review;j.note=fail(e);throw e}
+ }catch(e){j.state=e.branchPublished?'failed':'needs-review';if(e.branchPublished)delete j.review;rememberFailure(j,e);throw e}
  finally{for(const k of keys)gates.delete(k);active.delete(id);flush(j.repo);save()}
 }
 const host='127.0.0.1',port=Number(process.env.PORT||4317);
@@ -186,6 +212,12 @@ const listener=http.createServer(async(req,res)=>{
  const [, ,id,f]=u.pathname.split('/');const j=db.jobs.find(j=>j.id===id);
  if(!j?.shots?.includes(f))return out(404,{error:'No screenshot.'});
  res.writeHead(200,{...headers,'Content-Type':f.endsWith('.png')?'image/png':'image/jpeg'});res.end(readFileSync(path.join(dir,'runs',id,f)));return;
+ }
+ if(req.method==='POST'&&u.pathname==='/api/job-details'){
+ const {id}=await body(req);
+ const j=typeof id==='string'&&/^[0-9a-f-]{36}$/.test(id)&&db.jobs.find(j=>j.id===id&&(isDemo(j.repo)||isLive(j.repo)));
+ if(!j)return out(404,{error:'No job details.'});
+ return out(200,{detail:jobDetail(j)});
  }
  if(req.method==='POST'&&u.pathname==='/api/review')return out(200,await reviewAction(await body(req)));
  if(req.method==='POST'&&u.pathname==='/api/action')return out(200,await action(await body(req)));

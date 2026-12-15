@@ -61,7 +61,14 @@ test('HTTP: sample dependency gate, combined repair, queue lock, CSRF, design an
   {...model,number:200,queueEnabled:true,rollup:'FAILURE',mergeState:'BLOCKED'},
   {...model,number:201,queueEnabled:true,auto:true},
  ]});
- writeFileSync(dir+'/state.json',JSON.stringify({demo,jobs:[]}));
+ const legacyID='33333333-3333-4333-8333-333333333333';
+ const detail=dir+'/runs/'+legacyID+'/codex';
+ mkdirSync(detail,{recursive:true});
+ const report={outcome:'blocked',summary:'Source transfer failed.',evidence:'Verification detail. '.repeat(35)+'Final cause: Mac stopped. TOKEN=fixture-secret'};
+ writeFileSync(detail+'/result.json',JSON.stringify(report));
+ writeFileSync(dir+'/state.json',JSON.stringify({demo,jobs:[{
+  id:legacyID,repo:'demo/spectral',issue:32,kind:'fix-both',state:'failed',note:[report.summary,report.evidence].join(' ').slice(0,420),
+ }]}));
  const server=spawn(process.execPath,['server.mjs'],{env:{...process.env,PORT:String(port),SPECTRAL_DATA:dir,SPECTRAL_LIVE_REPOS:''},stdio:['ignore','pipe','inherit']});
  try{
  await Promise.race([once(server.stdout,'data'),sleep(1500)]);
@@ -74,6 +81,13 @@ test('HTTP: sample dependency gate, combined repair, queue lock, CSRF, design an
  assert.equal((await (await fetch(origin+'/api/config')).json()).default,'sample/projects');
  const post=async (data,site=origin)=>fetch(origin+'/api/action',{method:'POST',headers:{'content-type':'application/json',origin:site,'x-spectral-token':token},body:JSON.stringify({repo:'demo/spectral',...data})});
  const load=async()=> (await (await fetch(origin+'/api/board')).json());
+ const jobDetails=async(site)=>fetch(origin+'/api/job-details',{method:'POST',headers:{'content-type':'application/json',origin:site,'x-spectral-token':token},body:JSON.stringify({id:legacyID})});
+ assert.equal((await jobDetails('https://example.invalid')).status,403);
+ const details=await (await jobDetails(origin)).json();
+ assert.match(details.detail,/Final cause: Mac stopped/);
+ assert.match(details.detail,/TOKEN=\[redacted\]/);
+ assert.doesNotMatch(details.detail,/fixture-secret/);
+ assert.ok((await load()).jobs.find(j=>j.id===legacyID).note.length<=420);
  const wait=async id=>{for(let k=0;k<30;k++){const b=await load();const j=b.jobs.find(j=>j.id===id);if(j?.state!=='running')return {b,j};await sleep(120)}throw Error('Timed out')};
  assert.equal((await post({issue:42,kind:'todo'},'https://invalid.example')).status,403);
  assert.equal((await post({issue:99,pr:200,kind:'queue'})).status,400);

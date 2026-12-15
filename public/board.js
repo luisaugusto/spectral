@@ -83,7 +83,19 @@ async function reviewNote(j){
   m.append(publish,discard);d.append(m,message);
  }catch(e){if(dialog.open&&$('dialog-title').textContent==='Review changes')d.replaceChildren(el('p','error',e.message));}
 }
-function workNote(j){if(j.state==='needs-review'){void reviewNote(j);return}const d=show('Workflow · '+(jobsLabels[j.kind]||j.kind));d.append(el('p','dialog-note',j.note||j.state));if(j.state==='running')d.append(btn('Cancel job',async()=>{try{await req('/api/cancel',{id:j.id});dialog.close();await load(true)}catch(e){notice(e.message,true)}}));for(const s of j.shots||[]){const img=el('img','shot');img.alt='Simulator screenshot';img.src='/artifact/'+j.id+'/'+s;d.append(img)}}
+function workNote(j){
+ if(j.state==='needs-review'){void reviewNote(j);return}
+ const d=show('Workflow · '+(jobsLabels[j.kind]||j.kind));
+ const message=el('p','dialog-note',j.note||j.state);d.append(message);
+ if(['failed','canceled'].includes(j.state)){
+  const loading=el('p','hint','Loading full error details…');d.append(loading);
+  void req('/api/job-details',{id:j.id}).then(r=>{if(message.isConnected){message.textContent=r.detail;loading.remove()}})
+   .catch(()=>{if(loading.isConnected)loading.textContent='Could not load the full details. Reopen this job to try again.'});
+ }
+ if(j.state==='running')d.append(btn('Cancel job',async()=>{try{await req('/api/cancel',{id:j.id});dialog.close();await load(true)}catch(e){notice(e.message,true)}}));
+ for(const s of j.shots||[]){const img=el('img','shot');img.alt='Simulator screenshot';img.src='/artifact/'+j.id+'/'+s;d.append(img)}
+}
+
 function badge(p,i,j){
  const st=pstatus(p), d=el('button','badge');d.type='button';const v=el('span','symbols');
  const indicators=[];
