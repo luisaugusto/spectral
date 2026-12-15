@@ -164,7 +164,7 @@ async function act(kind,i,p,duplicate,anchor,confirmed=false){
  const paid=isJob&&repo!=='demo/spectral';
  if(!confirmed&&(paid||['merge','ready','queue','not-planned'].includes(kind))){
  if(paid&&!nomacLimits){notice('Could not verify the NoMac spending limit. Refresh before starting a job.',true);return;}
- const msg=paid?'No job is running yet. Start a paid NoMac session? The limits are '+nomacLimits.max_duration_seconds/60+' minutes and '+new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(Number(nomacLimits.spend_cap_microunits)/1e6)+'.':names[kind]+' for '+(p?'PR #'+p.number:'issue #'+i.number)+'?';
+ const msg=paid?'Start a new paid NoMac session? Its limits are '+nomacLimits.max_duration_seconds/60+' minutes and '+new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(Number(nomacLimits.spend_cap_microunits)/1e6)+'.':names[kind]+' for '+(p?'PR #'+p.number:'issue #'+i.number)+'?';
  confirmInline(anchor,names[kind],msg,()=>act(kind,i,p,duplicate,null,true),paid);return;
  }
  const runningRepo=repo;
@@ -216,7 +216,9 @@ function draw(keepOpen=false){
  closeMenu();
  const q=$('search').value.trim().toLowerCase(), scroll=board.scrollLeft;
  board.replaceChildren();$('mode').textContent=repo==='demo/spectral'?'Demo · no changes online':data.writable?(data.workerReady?'Live enabled':'Writes enabled · NoMac not connected'):'GitHub · read only';
- $('subtitle').textContent=repo==='demo/spectral'?'Try the issue and PR workflows with sample data. No GitHub changes or NoMac charges.':data.issues.length+' GitHub issues · '+data.repo;
+ const slots=data.workflowCapacity;
+ $('subtitle').textContent=repo==='demo/spectral'?'Try the issue and PR workflows with sample data. No GitHub changes or NoMac charges.':data.issues.length+' GitHub issues · '+data.repo+
+  (data.writable&&slots?' · '+slots.running+'/'+slots.limit+' workflow slots in use':'');
  for(const [n,s] of col.entries()){
  const sect=el('section','column'), head=el('div','col-top');
  const matches=data.issues.filter(i=>(i.state==='closed'?'Done':col.includes(i.status?.name)?i.status.name:'Backlog')===s).filter(i=>!q||[i.title,i.number,i.type,...i.labels.map(l=>l.name),...i.prs.map(p=>'PR #'+p.number)].join(' ').toLowerCase().includes(q));
@@ -235,6 +237,6 @@ async function load(force=false){
  const c=++seq,current=repo;loading=true;
  try{const x=await req('/api/board?repo='+encodeURIComponent(current)+'&closed='+($('closed').checked?1:0)+(force?'&fresh=1':''));if(c===seq){const next=JSON.stringify(x);data=x;if(force||next!==lastPayload){lastPayload=next;draw(true)}}}catch(e){if(c===seq){notice(e.message,true);if(data?.repo!==current){data=null;board.replaceChildren()}}}finally{if(c===seq){loading=false;if(refreshPending){refreshPending=false;void load()}}}
 }
-$('repos').addEventListener('submit',e=>{e.preventDefault();repo=$('repo').value.trim();dialog.close();notice('Loading repository…');load(true).then(()=>{if(data?.repo.toLowerCase()===repo.toLowerCase())notice('')})});
+$('repos').addEventListener('submit',e=>{e.preventDefault();repo=$('repo').value.trim().toLowerCase();dialog.close();notice('Loading repository…');load(true).then(()=>{if(data?.repo.toLowerCase()===repo.toLowerCase())notice('')})});
 $('search').addEventListener('input',()=>draw());$('closed').addEventListener('change',()=>load(true));$('refresh').addEventListener('click',()=>{notice('');load(true)});
 (async()=>{try{const c=await req('/api/config');token=c.token;nomacLimits=c.nomacLimits;repo=c.default;$('repo').value=repo;const dl=$('repo-list');const add=s=>{const o=el('option');o.value=s;dl.append(o)};add('demo/spectral');await load();req('/api/repos').then(x=>x.forEach(add)).catch(()=>{});setInterval(()=>{if(!dialog.open&&(!menuOpen()||trackedPR)&&!document.hidden)load()},6500)}catch(e){notice(e.message,true)}})();

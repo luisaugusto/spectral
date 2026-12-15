@@ -4,7 +4,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {api,pages,gh,board,pr,status,comment,label,deps,disableAutoMerge} from './github.mjs';
-import {JOBS,validRepo,issueActions,statusName,prState,staleJobLabels,canQueue} from './core.mjs';
+import {JOBS,validRepo,issueActions,statusName,prState,staleJobLabels,canQueue,workflowCapacity} from './core.mjs';
 import {sample} from './demo.mjs';
 import {execute,cleanup,nomacKey,readReview,approveReview} from './worker.mjs';
 import {NOMAC_LIMITS} from './nomac.mjs';
@@ -12,6 +12,8 @@ const root=path.dirname(fileURLToPath(import.meta.url)), dir=path.resolve(proces
 mkdirSync(dir,{recursive:true,mode:0o700});
 const file=path.join(dir,'state.json'), live=new Set((process.env.SPECTRAL_LIVE_REPOS||'').toLowerCase().split(',').map(x=>x.trim()).filter(validRepo));
 let db=existsSync(file)?JSON.parse(readFileSync(file,'utf8')):{demo:sample(),jobs:[]};
+const requestedSlots=Number(process.env.SPECTRAL_WORKFLOW_SLOTS||2);
+const workflowSlots=Number.isSafeInteger(requestedSlots)&&requestedSlots>=1&&requestedSlots<=8?requestedSlots:2;
 const token=randomUUID(); const cached=new Map(), active=new Map(), gates=new Set();
 function save(){writeFileSync(file+'.tmp',JSON.stringify(db),{mode:0o600});renameSync(file+'.tmp',file)}
 const demoID='demo/spectral', isDemo=r=>r===demoID;
@@ -23,7 +25,9 @@ function defaultRepo(){
  return live.values().next().value||demoID;
 }
 const isLive=r=>live.has(r.toLowerCase());
-const busy=(r,n,p)=>db.jobs.some(j=>j.repo===r&&(j.state==='running'||active.has(j.id))&&(j.issue===n||(p&&j.pr===p)));
+const sameRepo=(a,b)=>a.toLowerCase()===b.toLowerCase();
+const capacity=repo=>workflowCapacity(db.jobs,repo,workflowSlots);
+const busy=(r,n,p)=>db.jobs.some(j=>sameRepo(j.repo,r)&&(j.state==='running'||j.session||active.has(j.id))&&(j.issue===n||(p&&j.pr===p)));
 const fail=e=>String(e?.message||e).replace(/(?:https:\/\/[^\s]+\?[^\s]+|(?:nmk_|gh[pousr]_)[A-Za-z0-9_]+)/g,'[redacted]').slice(0,420);
 async function getBoard(repo,closed,force=false){
  if(isDemo(repo))return db.demo;
@@ -37,8 +41,8 @@ async function getBoard(repo,closed,force=false){
 const flush=repo=>{for(const k of cached.keys())if(k.startsWith(repo+':'))cached.delete(k)};
 const describeJob=({issue,pr,kind,state,id,note,shots,started})=>({issue,pr,kind,state,id,note,shots,started});
 function decorate(b){
- const jobs=db.jobs.filter(j=>j.repo===b.repo);
- return {...b,supportsDisableAutoMerge:true,writable:isDemo(b.repo)||isLive(b.repo),workerReady:isDemo(b.repo)||!!nomacKey(),
+ const jobs=db.jobs.filter(j=>sameRepo(j.repo,b.repo));
+ return {...b,workflowCapacity:capacity(b.repo),supportsDisableAutoMerge:true,writable:isDemo(b.repo)||isLive(b.repo),workerReady:isDemo(b.repo)||!!nomacKey(),
   jobs:jobs.filter((j,n)=>n>=jobs.length-40||j.state==='needs-review'||active.has(j.id)).map(describeJob)};
 }
 async function finish(j,ctx,controller){
@@ -83,6 +87,7 @@ async function finish(j,ctx,controller){
 async function action(x){
  let {repo,issue:n,kind,pr:pnum,sha,duplicate}=x;
  if(!validRepo(repo)||!Number.isSafeInteger(n)||n<1)throw Error('Choose an issue.');
+ repo=repo.toLowerCase();
  if(!isDemo(repo)&&!isLive(repo))throw Error('This repository is read-only. Enable it explicitly before making changes.');
  const gate=repo+':'+n,pg=repo+':pr:'+pnum;
  if(gates.has(gate)||(pnum&&gates.has(pg)))throw Error('Another action is already being checked.');
@@ -127,11 +132,12 @@ async function action(x){
  await gh('pr','merge',String(pnum),'-R',repo,'--match-head-commit',actual.sha,...flags);
  }
  }else if(Object.hasOwn(JOBS,kind)){
- if(db.jobs.some(j=>j.repo===repo&&j.state==='needs-review'&&(j.issue===n||(pnum&&j.pr===pnum))))throw Error('Review or discard the saved changes before starting another job.');
+ if(db.jobs.some(j=>sameRepo(j.repo,repo)&&j.state==='needs-review'&&(j.issue===n||(pnum&&j.pr===pnum))))throw Error('Review or discard the saved changes before starting another job.');
  if(kind.startsWith('fix-')&&(!actual||actual.draft||prState(actual).repair!==kind||(!demo&&actual.headRepo?.toLowerCase()!==repo.toLowerCase())))throw Error('That repair is not available for this PR.');
  if(!kind.startsWith('fix-')&&!issueActions(i,false).includes(kind))throw Error('That issue action is no longer available.');
  if(!demo&&!nomacKey())throw Error('Connect NoMac before starting a real job. See setup in the README.');
- if(db.jobs.some(j=>!isDemo(j.repo)&&(j.state==='running'||active.has(j.id)))&&!demo)throw Error('One live NoMac job can run at a time in this preview.');
+ const {running,limit}=capacity(repo);
+ if(running>=limit)throw Error('All '+limit+' workflow slots are in use. Wait for a job to finish before starting another.');
  const j={repo,issue:n,pr:pnum,kind,id:randomUUID(),state:'running',started:new Date().toISOString(),note:'Starting…'};
  const controller=new AbortController();db.jobs.push(j);save();active.set(j.id,controller);
  if(demo&&!pnum)i.status.name='In progress';
@@ -147,7 +153,8 @@ async function reviewAction({id,choice,digest}){
   throw Error('No saved review is available, or the NoMac session has not stopped.');
  if(choice==='show')return readReview(j,dir);
  if(!['approve','discard'].includes(choice))throw Error('Choose a review action.');
- const keys=[j.repo+':'+j.issue,...(j.pr?[j.repo+':pr:'+j.pr]:[])];
+ const workRepo=j.repo.toLowerCase();
+ const keys=[workRepo+':'+j.issue,...(j.pr?[workRepo+':pr:'+j.pr]:[])];
  if(keys.some(k=>gates.has(k))||busy(j.repo,j.issue,j.pr))throw Error('Another action is active for this issue or PR.');
  if(choice==='discard'){j.state='discarded';j.note='Saved changes discarded. Nothing was pushed.';delete j.review;save();return {ok:true,note:j.note}}
  if(typeof digest!=='string'||digest!==j.review.digest)throw Error('Open the saved diff before approving.');
@@ -179,7 +186,7 @@ const listener=http.createServer(async(req,res)=>{
  const names=await pages('user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member');return out(200,names.map(r=>r.full_name).filter(validRepo))}
  if(req.method==='GET'&&u.pathname==='/api/board'){
  const repo=u.searchParams.get('repo')||demoID;if(!validRepo(repo))throw Error('Enter owner/repository.');
- return out(200,decorate(await getBoard(repo,u.searchParams.get('closed')==='1',u.searchParams.get('fresh')==='1')))}
+ return out(200,decorate(await getBoard(repo.toLowerCase(),u.searchParams.get('closed')==='1',u.searchParams.get('fresh')==='1')))}
  if(req.method==='GET'&&/^\/artifact\/[0-9a-f-]{36}\/[a-zA-Z0-9_-]+\.(png|jpg)$/.test(u.pathname)){
  const [, ,id,f]=u.pathname.split('/');const j=db.jobs.find(j=>j.id===id);
  if(!j?.shots?.includes(f))return out(404,{error:'No screenshot.'});

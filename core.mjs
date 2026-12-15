@@ -34,3 +34,9 @@ export function validateEdits(entries,{baselineChanges=entries,allowEmpty=false,
 
 export const canQueue=p=>!!p?.queueEnabled&&!p.queued&&!p.queue&&!p.auto&&!p.draft&&
  mergeAllowed(p);
+
+export function workflowCapacity(jobs,repo,limit){
+ const demo=repo.toLowerCase()==='demo/spectral';
+ const running=jobs.filter(j=>(j.repo.toLowerCase()==='demo/spectral')===demo&&(j.state==='running'||j.session)).length;
+ return {running,limit};
+}

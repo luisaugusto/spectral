@@ -4,7 +4,7 @@ import {spawn,execFileSync} from 'node:child_process';
 import {mkdtempSync,rmSync,writeFileSync,mkdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {once} from 'node:events';
-import {issueActions,prState,validateEdits,safeOutputPath,staleJobLabels,canQueue} from './core.mjs';
+import {issueActions,prState,validateEdits,safeOutputPath,staleJobLabels,canQueue,workflowCapacity} from './core.mjs';
 import {diffDigest} from './worker.mjs';
 import {sample} from './demo.mjs';
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -16,6 +16,12 @@ test('checks and conflicts are independent and resolve in a single job',()=>{
  const [one,both]=sample().issues.find(x=>x.number===28).prs;
  assert.equal(prState(one).merge,true);assert.equal(prState(both).repair,'fix-both');
  assert.equal(prState({...one,review:'REVIEW_REQUIRED'}).merge,false);
+});
+test('live slots are global, include pending cleanup and exclude saved reviews and demo jobs',()=>{
+ const jobs=[{repo:'org/one',state:'running'},{repo:'org/two',state:'failed',session:'stop-unconfirmed'},
+  {repo:'org/two',state:'needs-review'},{repo:'org/three',state:'publishing'},{repo:'demo/spectral',state:'running'}];
+ assert.deepEqual(workflowCapacity(jobs,'org/one',2),{running:2,limit:2});
+ assert.deepEqual(workflowCapacity(jobs,'demo/spectral',2),{running:1,limit:2});
 });
 test('manual queue follows GitHub merge eligibility, not optional check results',()=>{
  const p={queueEnabled:true,mergeable:'MERGEABLE',mergeState:'CLEAN',rollup:'SUCCESS'};
@@ -56,7 +62,7 @@ test('HTTP: sample dependency gate, combined repair, queue lock, CSRF, design an
   {...model,number:201,queueEnabled:true,auto:true},
  ]});
  writeFileSync(dir+'/state.json',JSON.stringify({demo,jobs:[]}));
- const server=spawn(process.execPath,['server.mjs'],{env:{...process.env,PORT:String(port),SPECTRAL_DATA:dir,SPECTRAL_LIVE_REPOS:''},stdio:['ignore','pipe','inherit']});
+ const server=spawn(process.execPath,['server.mjs'],{env:{...process.env,PORT:String(port),SPECTRAL_DATA:dir,SPECTRAL_LIVE_REPOS:'',SPECTRAL_WORKFLOW_SLOTS:'2'},stdio:['ignore','pipe','inherit']});
  try{
  await Promise.race([once(server.stdout,'data'),sleep(1500)]);
  const {token,default:initial,nomacLimits}=await (await fetch(origin+'/api/config')).json();
@@ -77,10 +83,18 @@ test('HTTP: sample dependency gate, combined repair, queue lock, CSRF, design an
  assert.equal((await post({issue:30,pr:85,kind:'fix-checks'})).status,400);
  assert.equal((await post({issue:42,kind:'todo'})).status,200);
  const retry=await (await post({issue:41,kind:'design'})).json();
+ const parallel=await post({repo:'DEMO/SPECTRAL',issue:36,kind:'design'});assert.equal(parallel.status,200);
+ const other=await parallel.json();
+ const filled=await post({issue:38,kind:'design'});assert.equal(filled.status,400);
+ assert.match((await filled.json()).error,/all 2 workflow slots/i);
+ const same=await post({repo:'DEMO/SPECTRAL',issue:41,kind:'implement'});assert.equal(same.status,400);
+ assert.match((await same.json()).error,/already running/i);
  const during=await load();
+ assert.deepEqual(during.workflowCapacity,{running:2,limit:2});
+ assert.equal(during.jobs.find(j=>j.id===other.job).state,'running');
  assert.equal(during.jobs.find(j=>j.id===retry.job).state,'running');
  assert.equal(during.issues.find(i=>i.number===41).labels.some(l=>l.name==='Automation Error'),false);
- await wait(retry.job);
+ await wait(retry.job);await wait(other.job);
  const started=await (await post({issue:28,pr:82,kind:'fix-both'})).json();
  assert.ok(started.job);
  assert.deepEqual({id:started.run.id,state:started.run.state,kind:started.run.kind,pr:started.run.pr},{id:started.job,state:'running',kind:'fix-both',pr:82});
