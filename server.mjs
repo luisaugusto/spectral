@@ -4,7 +4,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {api,pages,gh,board,pr,status,comment,label,deps,disableAutoMerge} from './github.mjs';
-import {JOBS,validRepo,issueActions,statusName,prState,staleJobLabels,canQueue,canEnableAutoMerge,workflowCount,includesFeedback,repairAction} from './core.mjs';
+import {JOBS,validRepo,issueActions,statusName,prState,staleJobLabels,canQueue,canEnableAutoMerge,workflowCount,includesFeedback,repairAction,jobIssues,jobTouches,batchKinds,batchIssueNumbers,commonBatchActions} from './core.mjs';
 import {loadFeedback,feedbackDigest} from './review-feedback.mjs';
 import {sample} from './demo.mjs';
 import {redactGitHubText} from './github-read.mjs';
@@ -28,7 +28,7 @@ function defaultRepo(){
 }
 const isLive=r=>live.has(r.toLowerCase());
 const sameRepo=(a,b)=>a.toLowerCase()===b.toLowerCase();
-const busy=(r,n,p)=>db.jobs.some(j=>sameRepo(j.repo,r)&&(j.state==='running'||j.session||active.has(j.id))&&(j.issue===n||(p&&j.pr===p)));
+const busy=(r,n,p)=>db.jobs.some(j=>sameRepo(j.repo,r)&&(['running','publishing','queued'].includes(j.state)||j.session||active.has(j.id))&&(jobTouches(j,n)||(p&&j.pr===p)));
 const safeFailure=e=>redactGitHubText(String(e?.message||e)).replace(/(?:https:\/\/[^\s]+\?[^\s]+|(?:nmk_|gh[pousr]_)[A-Za-z0-9_]+|\bses_[A-Za-z0-9_-]{6,}\b)/g,'[redacted]').trim();
 const brief=text=>text.length>420?text.slice(0,419).trimEnd()+'…':text;
 const fail=e=>brief(safeFailure(e));
@@ -99,48 +99,79 @@ async function refreshIssueNotifications(repo){
  return entry.promise;
 }
 const flush=repo=>{for(const k of cached.keys())if(k.startsWith(repo+':'))cached.delete(k)};
-const describeJob=({issue,pr,kind,state,id,note,shots,started,phase})=>({issue,pr,kind,state,id,note:fail(note),shots,started,phase});
+const describeJob=({issue,issues,pr,kind,state,id,note,shots,started,phase})=>({issue,issues,pr,kind,state,id,note:fail(note),shots,started,phase});
 function decorate(b){
  const jobs=db.jobs.filter(j=>sameRepo(j.repo,b.repo));
  return {...b,runningWorkflows:workflowCount(db.jobs,b.repo),supportsDisableAutoMerge:true,writable:isDemo(b.repo)||isLive(b.repo),workerReady:isDemo(b.repo)||!!nomacKey(),
   jobs:jobs.filter((j,n)=>n>=jobs.length-40||j.state==='needs-review'||active.has(j.id)).map(describeJob)};
 }
+async function markBatchInReview(j){
+ if(j.kind!=='implement'||jobIssues(j).length<2)return '';
+ const results=await Promise.allSettled(jobIssues(j).map(async n=>{
+  const previous=await api(`repos/${j.repo}/issues/${n}`);
+  if(previous.state==='open'&&previous.status?.name==='In progress'&&(await status(j.repo,n,'In review')).status?.name!=='In review')
+   throw Error('GitHub did not confirm the status.');
+ }));
+ return results.some(x=>x.status==='rejected')?' Some issue statuses could not be moved to In review.':'';
+}
 async function finish(j,ctx,controller){
  const demo=isDemo(j.repo); const event=(s,phase)=>{if(j.note!==s||j.phase!==phase){j.note=s;j.phase=phase;j.stepSince=new Date().toISOString();save()}};
  let result;
  try{
- const item=ctx.board.issues.find(i=>i.number===j.issue);
- const stale=staleJobLabels(item.labels,j.kind);
+ const numbers=jobIssues(j),items=numbers.map(n=>ctx.board.issues.find(i=>i.number===n));
+ const stale=i=>staleJobLabels(i.labels,j.kind);
  if(demo){
- item.labels=item.labels.filter(l=>!stale.includes(l.name));
+ for(const item of items){const labels=stale(item);item.labels=item.labels.filter(l=>!labels.includes(l.name));}
  save();
  await new Promise((ok,bad)=>{const t=setTimeout(ok,2200);controller.signal.addEventListener('abort',()=>{clearTimeout(t);bad(Error('Canceled'))},{once:true})});
  const i=db.demo.issues.find(i=>i.number===j.issue),p=i.prs.find(p=>p.number===j.pr);
- if(j.kind==='design'){i.labels=i.labels.filter(l=>l.name!=='design ready');i.labels.push({name:'design ready',color:'2D9E87'});result={note:'Design ready. Suggested approach: show the most recent activity first; group older entries by day.'}}
- else if(j.kind==='implement'){i.status.name='In review';i.prs.push({number:100+j.issue,title:'Implement '+i.title,state:'OPEN',mergeable:'MERGEABLE',mergeState:'BLOCKED',rollup:'PENDING'})}
- else if(p){p.mergeable='MERGEABLE';p.mergeState='BLOCKED';p.rollup='PENDING';if(includesFeedback(j.kind))p.feedbackCount=0}
+ if(j.kind==='design'){
+  for(const item of items){item.labels=item.labels.filter(l=>l.name!=='design ready');item.labels.push({name:'design ready',color:'2D9E87'});}
+  result={note:numbers.length>1?'Design proposals ready for '+numbers.map(n=>'#'+n).join(', ')+'.':'Design ready. Suggested approach: show the most recent activity first; group older entries by day.'};
+ }else if(j.kind==='implement'){
+  const next=numbers.length===1?100+j.issue:Math.max(100,...db.demo.issues.flatMap(x=>x.prs.map(v=>v.number)))+1;
+  const shared={number:next,title:numbers.length===1?'Implement '+i.title:'Implement '+numbers.map(n=>'#'+n).join(', '),state:'OPEN',mergeable:'MERGEABLE',mergeState:'BLOCKED',rollup:'PENDING'};
+  for(const item of items){item.status.name='In review';item.prs.push(shared);}
+ }else if(p){p.mergeable='MERGEABLE';p.mergeState='BLOCKED';p.rollup='PENDING';if(includesFeedback(j.kind))p.feedbackCount=0}
  }else{
- await Promise.all(stale.map(name=>label(j.repo,j.issue,name,false)));
- await label(j.repo,j.issue,JOBS[j.kind],true);
+ for(const item of items){
+  controller.signal.throwIfAborted();
+  await Promise.all(stale(item).map(name=>label(j.repo,item.number,name,false)));
+  await label(j.repo,item.number,JOBS[j.kind],true);
+  if(!j.pr)await status(j.repo,item.number,'In progress');
+ }
  flush(j.repo);
- if(!j.pr)await status(j.repo,j.issue,'In progress');
  result=await execute(j,ctx,dir,controller.signal,event,s=>{j.session=s;save()},detail=>{
   const p=j.progress??={};if(updateJobProgress(p,detail))save();
  });
- if(j.kind==='design'){await comment(j.repo,j.issue,result.comment);await label(j.repo,j.issue,'design ready',true)}
+ if(result.opened&&numbers.length>1)result.note+=await markBatchInReview(j);
+ if(j.kind==='design'){
+  controller.signal.throwIfAborted();
+  const reports=result.designs||[{issue:j.issue,body:result.comment}];
+  const sent=[], missed=[];
+  for(const proposal of reports){
+   try{
+    controller.signal.throwIfAborted();
+    await comment(j.repo,proposal.issue,proposal.body);sent.push(proposal.issue);
+    await label(j.repo,proposal.issue,'design ready',true);
+   }catch{missed.push(proposal.issue)}
+  }
+  if(missed.length)throw Error('Design delivery incomplete. Comments posted on '+(sent.map(n=>'#'+n).join(', ')||'no issues')+'; could not finish '+missed.map(n=>'#'+n).join(', ')+'.');
+ }
  }
  j.shots=result?.shots||[];j.state=result?.review?'needs-review':'complete';if(result?.review)j.review=result.review;j.note=result?.note||'Complete. GitHub checks may still be running.';
  }catch(e){
  j.state=controller.signal.aborted?'canceled':'failed';rememberFailure(j,e);
- if(demo){if(j.state==='failed'){const i=db.demo.issues.find(i=>i.number===j.issue);if(!i.labels.some(l=>l.name==='Automation Error'))i.labels.push({name:'Automation Error',color:'D85D68'})}}
+ if(demo){if(j.state==='failed')for(const n of jobIssues(j)){const i=db.demo.issues.find(i=>i.number===n);if(!i.labels.some(l=>l.name==='Automation Error'))i.labels.push({name:'Automation Error',color:'D85D68'});}}
  else if(j.state==='failed'){
  const body='### Spectral: '+j.kind+' did not complete\n\n'+j.note+'\n\nOpen the issue in Spectral to review the run and retry. Run ID: `'+j.id+'`.';
- const outcomes=await Promise.allSettled([label(j.repo,j.issue,'Automation Error',true),comment(j.repo,j.issue,body)]);
+ const outcomes=await Promise.allSettled(jobIssues(j).flatMap(n=>[label(j.repo,n,'Automation Error',true),comment(j.repo,n,body)]));
  if(outcomes.some(x=>x.status==='rejected'))j.note+=' GitHub error reporting also failed.';
  }
  }finally{
  if(!demo){
- try{await label(j.repo,j.issue,JOBS[j.kind],false)}catch{j.note+=' Could not clear the running label.'}
+ const drops=await Promise.allSettled(jobIssues(j).map(n=>label(j.repo,n,JOBS[j.kind],false)));
+ if(drops.some(d=>d.status==='rejected'))j.note+=' Could not clear every running label.';
  if(j.session){try{await cleanup(j.session);j.session=null}catch{j.note+=' NoMac stop could not be confirmed. Check your NoMac dashboard; the session has a time and spend cap.'}}
  }
  if(demo)observeIssueStatuses(notificationFeed(j.repo),db.demo.issues);
@@ -188,7 +219,7 @@ async function action(x){
  if(kind==='merge'&&(!s.merge||actual.queueEnabled))throw Error('GitHub is not ready to merge this PR directly.');
  if(kind==='ready'&&!canEnableAutoMerge(actual,b.auto))throw Error('Auto-merge is not available right now.');
  if(kind==='queue'&&!canQueue(actual))throw Error('The PR is not eligible for manual queueing. Required checks or other branch rules may still be blocking it, or auto-merge may be enabled.');
- if(demo){if(kind==='merge'){actual.state='MERGED';if(!i.prs.some(p=>p.state==='OPEN')){i.state='closed';i.updatedAt=new Date().toISOString()}}else if(kind==='queue'){actual.queued=true;actual.queue={state:'QUEUED'}}else actual.auto=true}
+ if(demo){if(kind==='merge'){for(const item of b.issues.filter(row=>row.prs.some(p=>p.number===pnum))){item.prs.find(p=>p.number===pnum).state='MERGED';if(!item.prs.some(p=>p.state==='OPEN')){item.state='closed';item.updatedAt=new Date().toISOString()}}}else if(kind==='queue'){actual.queued=true;actual.queue={state:'QUEUED'}}else actual.auto=true}
  else{
  const meta=actual.queueEnabled?null:await api(`repos/${repo}`);
  const flags=actual.queueEnabled?[]:[meta.allow_squash_merge?'--squash':meta.allow_merge_commit?'--merge':'--rebase'];
@@ -196,7 +227,7 @@ async function action(x){
  await gh('pr','merge',String(pnum),'-R',repo,'--match-head-commit',actual.sha,...flags);
  }
  }else if(Object.hasOwn(JOBS,kind)){
- if(db.jobs.some(j=>sameRepo(j.repo,repo)&&j.state==='needs-review'&&(j.issue===n||(pnum&&j.pr===pnum))))throw Error('Review or discard the saved changes before starting another job.');
+ if(db.jobs.some(j=>sameRepo(j.repo,repo)&&j.state==='needs-review'&&(jobTouches(j,n)||(pnum&&j.pr===pnum))))throw Error('Review or discard the saved changes before starting another job.');
  let feedback=[];
  if(kind.startsWith('fix-')){
   if(!actual||actual.draft||(!demo&&(actual.queued!==false||actual.headRepo?.toLowerCase()!==repo.toLowerCase())))throw Error('That repair is not available for this PR.');
@@ -219,6 +250,45 @@ async function action(x){
  save();flush(repo);return {ok:true};
  }finally{gates.delete(gate);if(pnum)gates.delete(pg)}
 }
+async function batchAction({repo,issues,kind}){
+ if(!validRepo(repo)||!batchKinds.includes(kind))throw Error('Choose a repository and a shared issue action.');
+ repo=repo.toLowerCase();
+ const demo=isDemo(repo);
+ if(!demo&&!isLive(repo))throw Error('This repository is read-only.');
+ const numbers=batchIssueNumbers(issues),keys=numbers.map(n=>repo+':'+n);
+ if(keys.some(k=>gates.has(k)))throw Error('Another action is already being checked for one of these issues.');
+ keys.forEach(k=>gates.add(k));
+ try{
+ const b=await getBoard(repo,false,!demo);
+ const items=numbers.map(n=>b.issues.find(i=>i.number===n));
+ if(items.some(i=>!i||i.state!=='open'))throw Error('One of the selected issues is no longer open. No changes were made.');
+ const blocked=i=>busy(repo,i.number,null)||db.jobs.some(j=>sameRepo(j.repo,repo)&&j.state==='needs-review'&&jobTouches(j,i.number));
+ if(!commonBatchActions(items,blocked).includes(kind))throw Error('The selected issues no longer share this action. Nothing was started.');
+ if(!demo){
+  const current=await Promise.all(items.map(i=>deps(repo,i.number)));
+  if(current.some(ds=>ds.length))throw Error('A selected issue is blocked. Nothing was started.');
+ }
+ if(kind==='todo'){
+  const moved=[],failed=[];
+  if(demo)await refreshIssueNotifications(repo);
+  for(const n of numbers){
+   try{
+    if(demo)items.find(i=>i.number===n).status.name='Todo';
+    else if((await status(repo,n,'Todo')).status?.name!=='Todo')throw Error('GitHub did not confirm Todo.');
+    moved.push(n);
+   }catch(e){failed.push({issue:n,error:fail(e)});}
+  }
+  if(demo)await refreshIssueNotifications(repo);
+  save();flush(repo);return {moved,failed};
+ }
+ if(!demo&&!nomacKey())throw Error('Connect NoMac before starting a real job.');
+ const j={repo,issue:numbers[0],issues:numbers,kind,id:randomUUID(),state:'running',started:new Date().toISOString(),note:'Starting one workflow for '+numbers.length+' issues…'};
+ const controller=new AbortController();db.jobs.push(j);save();active.set(j.id,controller);
+ if(demo){for(const item of items)item.status.name='In progress';observeIssueStatuses(notificationFeed(repo),db.demo.issues);save();}
+ void finish(j,{board:b,pr:null,feedback:[]},controller);
+ return {job:j.id,run:describeJob(j)};
+ }finally{keys.forEach(k=>gates.delete(k));}
+}
 async function reviewAction({id,choice,digest}){
  const j=db.jobs.find(x=>x.id===id);
  if(!j||!isLive(j.repo)||j.state!=='needs-review'||!j.review||j.session||active.has(id))
@@ -226,8 +296,8 @@ async function reviewAction({id,choice,digest}){
  if(choice==='show')return readReview(j,dir);
  if(!['approve','discard'].includes(choice))throw Error('Choose a review action.');
  const workRepo=j.repo.toLowerCase();
- const keys=[workRepo+':'+j.issue,...(j.pr?[workRepo+':pr:'+j.pr]:[])];
- if(keys.some(k=>gates.has(k))||busy(j.repo,j.issue,j.pr))throw Error('Another action is active for this issue or PR.');
+ const keys=[...jobIssues(j).map(n=>workRepo+':'+n),...(j.pr?[workRepo+':pr:'+j.pr]:[])];
+ if(keys.some(k=>gates.has(k))||jobIssues(j).some(n=>busy(j.repo,n,j.pr)))throw Error('Another action is active for this issue or PR.');
  if(choice==='discard'){j.state='discarded';j.note='Saved changes discarded. Nothing was pushed.';delete j.review;save();return {ok:true,note:j.note}}
  if(typeof digest!=='string'||digest!==j.review.digest)throw Error('Open the saved diff before approving.');
  for(const k of keys)gates.add(k);
@@ -236,7 +306,7 @@ async function reviewAction({id,choice,digest}){
  j.state='publishing';j.note='Publishing the approved diff…';save();
  try{
   const result=await approveReview(j,dir,digest,controller.signal);
-  j.state='complete';j.note=result.note;delete j.review;delete j.errorDetail;
+  j.state='complete';j.note=result.note+(result.opened?await markBatchInReview(j):'');delete j.review;delete j.errorDetail;
   return {ok:true,note:j.note};
  }catch(e){j.state=e.branchPublished?'failed':'needs-review';if(e.branchPublished)delete j.review;rememberFailure(j,e);throw e}
  finally{if(j.state!=='needs-review')recordJobNotification(notificationFeed(j.repo),j,'publishing');for(const k of keys)gates.delete(k);active.delete(id);flush(j.repo);save()}
@@ -253,7 +323,7 @@ const listener=http.createServer(async(req,res)=>{
  if(req.method==='POST'&&(req.headers.origin!=='http://'+host+':'+port||req.headers['x-spectral-token']!==token||req.headers['content-type']!=='application/json'))return out(403,{error:'Only this local Spectral tab can make changes.'});
  if(req.method==='GET'&&u.pathname==='/core.mjs'){res.writeHead(200,{...headers,'Content-Type':'text/javascript'});res.end(readFileSync(path.join(root,'core.mjs')));return}
  if(req.method==='GET'&&assets[u.pathname]){const [f,m]=assets[u.pathname];res.writeHead(200,{...headers,'Content-Type':m});res.end(readFileSync(path.join(root,'public',f)));return}
- if(req.method==='GET'&&u.pathname==='/api/config')return out(200,{token,default:defaultRepo(),nomacLimits:NOMAC_LIMITS,nomacQueueSeconds:NOMAC_QUEUE_SECONDS,jobProgress:true,reviewFeedback:true,commentReceipts:true});
+ if(req.method==='GET'&&u.pathname==='/api/config')return out(200,{token,default:defaultRepo(),nomacLimits:NOMAC_LIMITS,nomacQueueSeconds:NOMAC_QUEUE_SECONDS,jobProgress:true,reviewFeedback:true,commentReceipts:true,batchWorkflows:true});
  if(req.method==='GET'&&u.pathname==='/api/repos'){
  const names=await pages('user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member');return out(200,names.map(r=>r.full_name).filter(validRepo))}
  if(req.method==='POST'&&u.pathname==='/api/pr-feedback'){
@@ -291,6 +361,7 @@ const listener=http.createServer(async(req,res)=>{
  return out(200,{detail:jobDetail(j),progress:publicProgress(j)});
  }
  if(req.method==='POST'&&u.pathname==='/api/review')return out(200,await reviewAction(await body(req)));
+ if(req.method==='POST'&&u.pathname==='/api/batch')return out(200,await batchAction(await body(req)));
  if(req.method==='POST'&&u.pathname==='/api/action')return out(200,await action(await body(req)));
  if(req.method==='POST'&&u.pathname==='/api/cancel'){
  const {id}=await body(req),c=active.get(id);if(!c)throw Error('No active job.');c.abort();return out(200,{ok:true});
@@ -306,7 +377,7 @@ async function recover(){
  if(j.state==='running'){j.state='failed';j.note='Spectral restarted during this job. Recheck GitHub before retrying.'}
  if(!isDemo(j.repo)&&isLive(j.repo)){
  if(j.session){try{await cleanup(j.session);j.session=null}catch{j.note+=' NoMac stop unconfirmed.'}}
- try{await label(j.repo,j.issue,JOBS[j.kind],false)}catch{}
+ await Promise.allSettled(jobIssues(j).map(n=>label(j.repo,n,JOBS[j.kind],false)));
  }
  recordJobNotification(notificationFeed(j.repo),j,previous);
  save();

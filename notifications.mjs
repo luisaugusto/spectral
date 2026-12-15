@@ -6,7 +6,7 @@ export function addNotification(feed,event,at=new Date().toISOString()){
 }
 export function recordJobNotification(feed,job,previous,at){
  if(job.state===previous||!Object.hasOwn(outcomes,job.state))return false;
- addNotification(feed,{kind:'job',title:outcomes[job.state],issue:job.issue,pr:job.pr??null,job:job.id,workflow:job.kind},at);
+ addNotification(feed,{kind:'job',title:outcomes[job.state],issue:job.issue,...(job.issues?.length>1?{issues:job.issues}:{}),pr:job.pr??null,job:job.id,workflow:job.kind},at);
  return true;
 }
 function issueStatus(i){

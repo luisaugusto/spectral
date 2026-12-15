@@ -103,7 +103,8 @@ export function issueFeedback(repo,n,comments,owner){
 }
 export async function issueFeedbackBullets({repo,issue,issueRows,owner},{read=pages}={}){
  if(!issueRows?.length)return [];
- const live=new Map(issueFeedback(repo,issue,await read(`repos/${repo}/issues/${issue}/comments?per_page=100`),owner).map(i=>[i.key,i]));
+ const groups=[...new Set(issueRows.map(row=>row.issue||issue))];
+ const live=new Map((await Promise.all(groups.map(async n=>issueFeedback(repo,n,await read(`repos/${repo}/issues/${n}/comments?per_page=100`),owner)))).flat().map(i=>[i.key,i]));
  return issueRows.filter(row=>row.status==='fixed'&&live.has(row.key))
   .map(row=>'- [Issue comment]('+live.get(row.key).url+'): **Implemented.** '+safeMarkdown(row.note));
 }

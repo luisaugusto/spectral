@@ -33,6 +33,18 @@ export function issueActions(i,busy){
  if(['Todo','In progress'].includes(statusName(i))&&!i.prs.some(p=>p.state==='OPEN')&&!i.labels.some(l=>Object.values(JOBS).includes(l.name)))return ['design','implement'];
  return [];
 }
+export const jobIssues=j=>j.issues?.length?j.issues:[j.issue];
+export const jobTouches=(j,n)=>jobIssues(j).includes(n);
+export const batchKinds=['todo','design','implement'];
+export function commonBatchActions(items,isBusy=()=>false){
+ if(items.length<2)return [];
+ return batchKinds.filter(kind=>items.every(i=>!i.blockers.length&&i.blockKnown&&issueActions(i,isBusy(i)).includes(kind)));
+}
+export function batchIssueNumbers(values){
+ if(!Array.isArray(values)||values.length<2||values.some(n=>!Number.isSafeInteger(n)||n<1)||new Set(values).size!==values.length)
+  throw Error('Select at least two different issues in the same repository.');
+ return [...values].sort((a,b)=>a-b);
+}
 export const validRepo=v=>typeof v==='string'&&/^[\w][\w.-]*\/[\w][\w.-]*$/.test(v);
 export const safeOutputPath=p=>typeof p==='string'&&/^\.spectral\/[a-zA-Z0-9_-]+\.(png|jpg|txt|patch)$/.test(p);
 export function validateEdits(entries,{baselineChanges=entries,allowEmpty=false,holdForReview=false}={}){

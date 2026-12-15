@@ -242,3 +242,22 @@ test('implementation survives a real target-branch conflict and prepares an exac
  const review=await materializeCandidate(git,{start:candidate,head:first,base:latest,repairMerge:true,implementation:true,patch:withEdit,run:dir,message:'implementation'});
  assert.deepEqual(review.reviewPaths,['.gitattributes']);
 });
+
+test('batch evidence must cover exactly every selected issue and PR can close only those issues',async()=>{
+ const {validateBatchOutcomes,implementationPRBody,verifyImplementationTarget}=await import('./worker.mjs');
+ const rows=[{issue:159,outcome:'done',summary:'Reduce repeated checks.',evidence:'Swift regression checks passed.'},
+  {issue:160,outcome:'done',summary:'Shorten the editor path.',evidence:'Targeted smoke passed.'}];
+ for(const results of [[rows[0]],[rows[0],rows[0]],[rows[0],{...rows[1],issue:999}],[rows[0],{...rows[1],outcome:'blocked'}],[rows[0],{...rows[1],evidence:''}]])
+  assert.throws(()=>validateBatchOutcomes([159,160],results,'implement'),/Nothing was published/);
+ const outcome=validateBatchOutcomes([159,160],rows,'implement');
+ const body=implementationPRBody({issue:159,issues:[159,160],summary:'Fixes #999',evidence:'Pass.',issueOutcomes:outcome});
+ assert.deepEqual(body.match(/^Closes #\d+$/gm),['Closes #159','Closes #160']);
+ assert.doesNotMatch(body,/Fixes #999/);assert.match(body,/Shorten the editor path/);
+ const spec={repo:'org/work',issue:159,issues:[159,160],base:'a'.repeat(40),baseRef:'main'};
+ const read=async path=>path.includes('/issues/')?{state:'open'}:{commit:{sha:spec.base}};
+ const item=number=>({number,state:'open',blockKnown:true,blockers:[],prs:[]});
+ await verifyImplementationTarget(spec,{read,readBoard:async()=>({default:'main',issues:[item(159),item(160)]})});
+ await assert.rejects(verifyImplementationTarget(spec,{read,readBoard:async()=>({default:'main',issues:[item(159),{...item(160),prs:[{state:'OPEN'}]}]})}),/Another PR was attached to issue #160/);
+ const design=validateBatchOutcomes([159,160],rows.map(row=>({...row,evidence:''})),'design');
+ assert.deepEqual(design.map(d=>d.issue),[159,160]);
+});

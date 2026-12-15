@@ -1,4 +1,4 @@
-import {canQueue,canEnableAutoMerge,prState as pstatus,repairAction,JOBS,statusName,recentDone,closedIssuesUrl} from './core.mjs';
+import {canQueue,canEnableAutoMerge,prState as pstatus,repairAction,JOBS,statusName,recentDone,closedIssuesUrl,jobIssues,jobTouches,issueActions,commonBatchActions} from './core.mjs';
 const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e};
 const $=id=>document.getElementById(id), board=$('board'),dialog=$('dialog'),body=$('dialog-body'), dropdown=$('card-actions');
 const col=['Backlog','Todo','In progress','In review','Done'], colors=['','todo','progress','review','done'];
@@ -6,9 +6,11 @@ const names={todo:'Move to Todo',design:'Start Design',implement:'Implement','fi
 const jobsLabels={design:'Design in progress',implement:'Implementing','fix-checks':'Fixing checks','fix-conflicts':'Fixing conflicts','fix-both':'Fixing checks and conflicts','fix-comments':'Addressing review comments','fix-checks-comments':'Fixing checks and addressing comments','fix-conflicts-comments':'Fixing conflicts and addressing comments','fix-all':'Fixing checks, conflicts and addressing comments'};
 const jobStatus=j=>j.phase==='waiting-for-mac'?'Waiting for a Mac':j.phase==='starting-mac'?'Starting Mac':j.state==='publishing'?'Publishing changes':j.state==='submitting'?'Starting job':jobsLabels[j.kind]||j.kind;
 const activeLabels=Object.values(JOBS);
-let data,repo,token,reviewFeedback,lastPayload,loading=false,seq=0,refreshPending=false;
+let data,repo,token,reviewFeedback,batchWorkflows,lastPayload,loading=false,seq=0,refreshPending=false;
 let menuAnchor=null, trackedPR=null;
 const submissions=new Map();
+const selectedIssues=new Set();
+let selectionMode=false,batchPending=false;
 const activeJobs=()=>[...submissions.values()].filter(j=>j.repo===data?.repo).concat((data?.jobs||[]).filter(j=>['running','publishing'].includes(j.state)));
 const statusLine=text=>{const e=el('p','busy job-progress',text);e.setAttribute('role','status');return e};
 const menuOpen=()=>dropdown.matches(':popover-open');
@@ -100,6 +102,7 @@ function workNote(j){
  const status=el('div','job-detail'), note=el('p','dialog-note',j.note||j.state);
  const diagnostics=el('div',''), actions=el('div','menu'), images=el('div',''), feedback=el('p','hint','Loading job details…');
  const pollIsCurrent=()=>dialog.open&&status.isConnected;
+ if(j.issues?.length>1)status.append(el('p','hint','Batch: '+j.issues.map(n=>'#'+n).join(', ')));
  status.append(diagnostics,note,actions,feedback,images);d.append(status);
  let timer,shotKey='';
  const onClose=()=>clearTimeout(timer);
@@ -236,7 +239,7 @@ function issueMenu(anchor,i){
 async function act(kind,i,p,duplicate,anchor,feedback){
  if(!data.writable)return;
  const key=repo+':'+i.number+':'+(p?.number||''), isJob=!!jobsLabels[kind];
- if(isJob&&activeJobs().some(j=>j.issue===i.number||(p&&j.pr===p.number)))return;
+ if(isJob&&activeJobs().some(j=>jobTouches(j,i.number)||(p&&j.pr===p.number)))return;
  const runningRepo=repo;
  if(isJob){
   submissions.set(key,{repo,issue:i.number,pr:p?.number,state:'submitting',kind,note:'Checking the latest GitHub status before launch.'});
@@ -257,13 +260,74 @@ async function act(kind,i,p,duplicate,anchor,feedback){
   draw(true);notice(e.message,true);
  }
 }
+function unavailable(i){
+ return activeJobs().some(j=>jobTouches(j,i.number))||(data.jobs||[]).some(j=>j.state==='needs-review'&&jobTouches(j,i.number));
+}
+function canSelect(i){
+ return data.writable&&i.blockKnown&&!i.blockers.length&&issueActions(i,unavailable(i)).some(kind=>kind==='todo'||data.workerReady);
+}
+function drawBatch(){
+ const trigger=$('select-issues'), bar=$('batch-actions');
+ trigger.hidden=!batchWorkflows||!data?.writable;
+ trigger.setAttribute('aria-pressed',String(selectionMode));
+ trigger.textContent=selectionMode?'Exit selection':'Select issues';
+ trigger.disabled=batchPending;
+ bar.hidden=trigger.hidden||!selectionMode;
+ bar.replaceChildren();
+ if(bar.hidden)return;
+ const items=[...selectedIssues].map(n=>data.issues.find(i=>i.number===n)).filter(Boolean);
+ const shared=commonBatchActions(items,unavailable).filter(kind=>kind==='todo'||data.workerReady);
+ const count=items.length;
+ const title=el('span','batch-count',count+' selected');title.setAttribute('aria-live','polite');bar.append(title);
+ if(count<2)bar.append(el('span','hint','Select two or more issues.'));
+ else if(!shared.length)bar.append(el('span','hint','These issues don’t share an available action.'));
+ if(batchPending)bar.append(el('span','hint','Checking the selected issues…'));
+ const labels={todo:'Move selected to Todo',design:'Design selected',implement:'Implement in one PR'};
+ for(const kind of shared)bar.append(btn(labels[kind],()=>runBatch(kind,items.map(i=>i.number)),kind==='implement'?'small primary':'small',batchPending));
+ if(count)bar.append(btn('Clear selection',()=>{selectedIssues.clear();draw(true)},'small quiet',batchPending));
+}
+async function runBatch(kind,numbers){
+ if(batchPending||numbers.length<2)return;
+ batchPending=true;closeMenu();drawBatch();
+ const runningRepo=repo,key=repo+':batch';
+ if(kind!=='todo'){
+  submissions.set(key,{repo,issue:numbers[0],issues:numbers,kind,state:'submitting',note:'Checking every selected issue before starting.'});
+  draw(true);
+ }
+ try{
+  const result=await req('/api/batch',{repo:runningRepo,issues:numbers,kind});
+  if(repo!==runningRepo)return;
+  if(result.run&&!data.jobs.some(j=>j.id===result.run.id))data.jobs.push(result.run);
+  for(const n of result.moved||result.run?.issues||[])selectedIssues.delete(n);
+  if(result.failed?.length){
+   const moved=result.moved.length?result.moved.map(n=>'#'+n).join(', ')+' moved to Todo. ':'';
+   notice(moved+'Not moved: '+result.failed.map(x=>'#'+x.issue).join(', ')+'. '+result.failed[0].error,true);
+  }else{
+   selectionMode=false;selectedIssues.clear();
+   if(kind==='todo')notice(numbers.length+' issues moved to Todo.');
+  }
+  await load(true);
+ }catch(e){if(repo===runningRepo)notice(e.message,true);}
+ finally{submissions.delete(key);batchPending=false;draw(true);}
+}
 function card(i){
  const card=el('article','card'), meta=el('div','meta'), statuses=el('div','card-status');
  const menu=markTrigger(btn('⋯',e=>issueMenu(e.currentTarget,i),'compact',false,'Issue actions'));
  menu.setAttribute('aria-label','Actions for issue #'+i.number);
- meta.append(link('#'+i.number,i.url),menu);
- const jobs=activeJobs(), running=jobs.find(j=>j.issue===i.number)||jobs.find(j=>i.prs.some(p=>p.number===j.pr));
- const last=[...(data.jobs||[])].reverse().find(j=>j.issue===i.number);
+ const number=link('#'+i.number,i.url);
+ if(selectionMode&&i.state==='open'&&(canSelect(i)||selectedIssues.has(i.number))){
+  const start=el('div','card-selection'),box=el('input');box.type='checkbox';box.className='select-card';box.dataset.selectIssue=String(i.number);
+  box.checked=selectedIssues.has(i.number);box.disabled=batchPending;
+  box.setAttribute('aria-label','Select issue #'+i.number+': '+i.title);
+  card.classList.toggle('selected-card',box.checked);
+  box.addEventListener('change',()=>{
+   if(box.checked)selectedIssues.add(i.number);else selectedIssues.delete(i.number);
+   card.classList.toggle('selected-card',box.checked);drawBatch();
+  });
+  start.append(box,number);meta.append(start,menu);
+ }else meta.append(number,menu);
+ const jobs=activeJobs(), running=jobs.find(j=>jobTouches(j,i.number))||jobs.find(j=>i.prs.some(p=>p.number===j.pr));
+ const last=[...(data.jobs||[])].reverse().find(j=>jobTouches(j,i.number));
  if(!running&&last?.state==='needs-review')statuses.append(el('span','pending','◷ Review changes'));
  if(!running&&i.labels.some(l=>l.name.toLowerCase()==='automation error'))statuses.append(el('span','error','● Error'));
  if(i.blockers.length)statuses.append(el('span','pending','⊘ Blocked'));
@@ -289,6 +353,7 @@ function draw(keepOpen=false){
  if(!data)return;
  const track=keepOpen?trackedPR:null;
  closeMenu();
+ const focusIssue=document.activeElement?.dataset?.selectIssue;
  const q=$('search').value.trim().toLowerCase(), scroll=board.scrollLeft;
  board.replaceChildren();$('mode').textContent=repo==='demo/spectral'?'Demo · no changes online':data.writable?(data.workerReady?'Live enabled':'Writes enabled · NoMac not connected'):'GitHub · read only';
  const running=data.runningWorkflows;
@@ -303,11 +368,12 @@ function draw(keepOpen=false){
  sect.append(stack);
  if(s==='Done'){const url=closedIssuesUrl(data.repo);if(url)sect.append(link('View all closed issues on GitHub ↗',url,'done-link'));}
  board.append(sect);
- }board.scrollLeft=scroll;
+ }board.scrollLeft=scroll;drawBatch();
+ if(focusIssue&&/^\d+$/.test(focusIssue))board.querySelector('[data-select-issue="'+focusIssue+'"]')?.focus({preventScroll:true});
  if(track){
   const i=data.issues.find(i=>i.number===track.issue), p=i?.prs.find(p=>p.number===track.pr);
   const anchor=p&&board.querySelector('[data-issue="'+i.number+'"][data-pr="'+p.number+'"]');
-  if(anchor)prMenu(anchor,p,i,activeJobs().find(j=>j.pr===p.number)||activeJobs().find(j=>j.issue===i.number));
+  if(anchor)prMenu(anchor,p,i,activeJobs().find(j=>j.pr===p.number)||activeJobs().find(j=>jobTouches(j,i.number)));
  }
 }
 async function load(force=false){
@@ -340,7 +406,7 @@ function drawNotifications(){
  list.replaceChildren();
  for(const e of [...events].reverse()){
   const li=el('li',e.id>read?'unread':'');
-  const title=e.kind==='issue'?'Issue #'+e.issue+' moved to '+e.to:e.title+' · '+(e.pr?'PR #'+e.pr:'Issue #'+e.issue);
+  const title=e.kind==='issue'?'Issue #'+e.issue+' moved to '+e.to:e.title+' · '+(e.issues?.length>1?e.issues.length+' issues':e.pr?'PR #'+e.pr:'Issue #'+e.issue);
   li.append(el('strong','',title),el('span','hint',e.kind==='issue'?e.from+' → '+e.to:(jobsLabels[e.workflow]||e.workflow||'Spectral workflow')));
   const row=el('div','notification-row');
   row.append(el('time','hint',new Date(e.at).toLocaleString()));
@@ -390,6 +456,7 @@ $('notifications-desktop').addEventListener('click',async()=>{
 });
 window.addEventListener('storage',e=>{if(e.key?.startsWith('spectral:'))drawNotifications()});
 window.addEventListener('focus',()=>{void pollNotifications()});
-$('repos').addEventListener('submit',e=>{e.preventDefault();repo=$('repo').value.trim().toLowerCase();notifyError=false;drawNotifications();void pollNotifications();dialog.close();notice('Loading repository…');load(true).then(()=>{if(data?.repo.toLowerCase()===repo.toLowerCase())notice('')})});
+$('repos').addEventListener('submit',e=>{e.preventDefault();const next=$('repo').value.trim().toLowerCase();if(next!==repo){selectedIssues.clear();selectionMode=false;}repo=next;notifyError=false;drawNotifications();void pollNotifications();dialog.close();notice('Loading repository…');load(true).then(()=>{if(data?.repo.toLowerCase()===repo.toLowerCase())notice('')})});
+$('select-issues').addEventListener('click',()=>{selectionMode=!selectionMode;if(!selectionMode)selectedIssues.clear();draw(true)});
 $('search').addEventListener('input',()=>draw());$('refresh').addEventListener('click',()=>{notice('');load(true)});
-(async()=>{try{const c=await req('/api/config');token=c.token;reviewFeedback=c.reviewFeedback;repo=c.default;$('repo').value=repo;const dl=$('repo-list');const add=s=>{const o=el('option');o.value=s;dl.append(o)};add('demo/spectral');void pollNotifications();setInterval(pollNotifications,12500);await load();req('/api/repos').then(x=>x.forEach(add)).catch(()=>{});setInterval(()=>{if(!dialog.open&&(!menuOpen()||trackedPR)&&!document.hidden)load()},6500)}catch(e){notice(e.message,true)}})();
+(async()=>{try{const c=await req('/api/config');token=c.token;reviewFeedback=c.reviewFeedback;batchWorkflows=c.batchWorkflows;repo=c.default;$('repo').value=repo;const dl=$('repo-list');const add=s=>{const o=el('option');o.value=s;dl.append(o)};add('demo/spectral');void pollNotifications();setInterval(pollNotifications,12500);await load();req('/api/repos').then(x=>x.forEach(add)).catch(()=>{});setInterval(()=>{if(!dialog.open&&(!menuOpen()||trackedPR)&&!document.hidden)load()},6500)}catch(e){notice(e.message,true)}})();

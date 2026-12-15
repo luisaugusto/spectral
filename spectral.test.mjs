@@ -229,3 +229,53 @@ test('HTTP: saved diff is exact, token protected, fail-closed on stale PR, expli
  assert.equal((await post('approve',draft.digest)).status,400);
  }finally{if(server){server.kill('SIGTERM');await once(server,'exit')}rmSync(dir,{recursive:true,force:true})}
 });
+
+test('HTTP: batches require common actions, lock each issue, and share one job and one PR',{timeout:16000},async()=>{
+ const port=4483,origin='http://127.0.0.1:'+port;
+ const dir=mkdtempSync(tmpdir()+'/spectral-batch-test-');
+ const demo=sample();
+ demo.issues.push({...demo.issues.find(i=>i.number===42),number:50,title:'Other unblocked task',status:{name:'Backlog'},prs:[]});
+ writeFileSync(dir+'/state.json',JSON.stringify({demo,jobs:[]}));
+ const server=spawn(process.execPath,['server.mjs'],{env:{...process.env,PORT:String(port),SPECTRAL_DATA:dir,SPECTRAL_LIVE_REPOS:''},stdio:['ignore','pipe','inherit']});
+ try{
+ await Promise.race([once(server.stdout,'data'),sleep(1500)]);
+ const {token,batchWorkflows}=await (await fetch(origin+'/api/config')).json();
+ assert.equal(batchWorkflows,true);
+ const post=(pathname,body,site=origin)=>fetch(origin+pathname,{method:'POST',headers:{'content-type':'application/json',origin:site,'x-spectral-token':token},body:JSON.stringify({repo:'demo/spectral',...body})});
+ const batch=(issues,kind)=>post('/api/batch',{issues,kind});
+ const board=()=>fetch(origin+'/api/board?repo=demo/spectral').then(r=>r.json());
+ const wait=async id=>{
+  for(let tries=0;tries<55;tries++){
+   const b=await board(),j=b.jobs.find(j=>j.id===id);
+   if(j?.state==='complete')return b;
+   await sleep(75);
+  }
+  assert.fail('batch did not complete');
+ };
+ assert.equal((await post('/api/batch',{issues:[42,50],kind:'todo'},'https://example.invalid')).status,403);
+ for(const selected of [[42,45],[42,36],[42,42],[42],[42,999]])assert.equal((await batch(selected,'todo')).status,400);
+ assert.equal((await board()).issues.find(i=>i.number===42).status.name,'Backlog');
+ assert.deepEqual(await (await batch([50,42],'todo')).json(),{moved:[42,50],failed:[]});
+ assert.equal((await batch([42,50],'merge')).status,400);
+ const design=await (await batch([50,42],'design')).json();assert.ok(design.job);
+ assert.deepEqual(design.run.issues,[42,50]);
+ assert.equal((await batch([42,50],'implement')).status,400);
+ assert.equal((await post('/api/action',{issue:50,kind:'implement'})).status,400);
+ const designed=await wait(design.job);
+ for(const n of [42,50]){
+  const i=designed.issues.find(i=>i.number===n);
+  assert.ok(i.labels.some(l=>l.name==='design ready'));assert.equal(i.prs.length,0);
+ }
+ const implementation=await (await batch([50,42],'implement')).json();
+ assert.ok(implementation.job);assert.deepEqual(implementation.run.issues,[42,50]);
+ assert.equal((await post('/api/action',{issue:50,kind:'design'})).status,400);
+ const end=await wait(implementation.job);
+ const selected=end.issues.filter(i=>[42,50].includes(i.number));
+ assert.ok(selected.every(i=>i.status.name==='In review'&&i.prs.length===1));
+ assert.ok(selected.every(i=>i.prs[0].number===selected[0].prs[0].number));
+ assert.equal(end.jobs.filter(j=>j.kind==='implement').length,1);
+ assert.equal((await batch([42,50],'implement')).status,400);
+ const feed=await (await post('/api/notifications',{})).json();
+ assert.deepEqual(feed.events.filter(e=>e.job===implementation.job).map(e=>e.issues),[[42,50]]);
+ }finally{server.kill('SIGTERM');await once(server,'exit');rmSync(dir,{recursive:true,force:true})}
+});

@@ -51,3 +51,22 @@ linking to the original comment. GitHub issue comments are not resolvable review
 threads. For inline PR threads, Spectral posts the receipt once GitHub confirms
 the pushed commit, even if auto-merge queued it, and only resolves verified
 threads while the PR is open and outside the queue.
+
+### Batch similar issues
+
+On a writable board, click **Select issues** and check at least two compatible
+cards in the same repo. Spectral only shows actions all selected issues are
+eligible for:
+
+- **Move selected to Todo** updates status without starting NoMac. If GitHub
+  rejects an individual update, Spectral lists which issues did and didn't move.
+- **Design selected** runs one NoMac session and posts a separate proposal on
+  each issue. It doesn't open a PR.
+- **Implement in one PR** uses one NoMac session, one patch and one PR linked to
+  every issue. Every selected issue must be accounted for and validated; the
+  worker does not publish an incomplete subset. Existing exact-diff review for
+  CI and Git configuration still applies to the combined patch.
+
+The same job appears on every selected card. **View job** opens shared logs and
+**Cancel job** cancels the entire batch. PR-specific repair and merge actions
+are still per PR.
