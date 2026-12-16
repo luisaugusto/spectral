@@ -66,3 +66,12 @@ test('auto-merge during a repair uses the standalone mutation pinned to the curr
  });
  await assert.rejects(enableAutoMergeOnly('PR_test',head,'SQUASH',async()=>({})),/did not confirm/);
 });
+
+test('all Spectral job kinds use short, comma-free GitHub labels',async()=>{
+ const {JOBS,staleJobLabels}=await import('./core.mjs');
+ assert.equal(JOBS['fix-all'],'Fixing PR and Review Comments');
+ for(const name of Object.values(JOBS)){
+  assert.match(name,/^[A-Za-z ]{1,40}$/);
+  assert.deepEqual(staleJobLabels([{name}], 'fix-all'),[name]);
+ }
+});
