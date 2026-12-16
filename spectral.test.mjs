@@ -178,7 +178,7 @@ test('HTTP: saved diff is exact, token protected, fail-closed on stale PR, expli
  try{
  mkdirSync(gitDir,{recursive:true});mkdirSync(src);mkdirSync(bin);
  const git=(...args)=>execFileSync('git',['-C',src,...args],{encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
- git('init','-b','main');git('config','user.name','Test');git('config','user.email','test@example.invalid');
+ git('init','-b','main');git('config','user.name','Test');git('config','user.email','12345+test-user@users.noreply.github.com');
  mkdirSync(src+'/.github/workflows',{recursive:true});
  const w=src+'/.github/workflows/test.yml';
  writeFileSync(w,'name: Old name\n');git('add','.');git('commit','-m','base');
@@ -207,7 +207,7 @@ test('HTTP: saved diff is exact, token protected, fail-closed on stale PR, expli
  writeFileSync(bin+'/gh',`#!/bin/sh
  case "$2" in
   graphql) printf '%s\\n' '${JSON.stringify(gh)}' ;;
-  -H) [ "$4" = 'repos/org/testing/branches/main' ] || exit 99; printf '%s\\n' '${JSON.stringify({commit:{sha:head}})}' ;;
+  -H) if [ "$4" = user ]; then printf '%s\n' '{"id":12345,"login":"test-user"}'; exit 0; fi; [ "$4" = 'repos/org/testing/branches/main' ] || exit 99; printf '%s\\n' '${JSON.stringify({commit:{sha:head}})}' ;;
   *) exit 99 ;;
  esac
  `,{mode:0o700});

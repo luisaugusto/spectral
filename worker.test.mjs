@@ -328,3 +328,9 @@ test('stale implementation review is refreshed without publishing, with fresh ap
  await assert.rejects(refreshImplementationReview(r,diff,git,dir,conflict,{verify:async()=>assert.fail()}),/overlap.*original diff is still available/);
  assert.equal(await raw('show',commit+':.gitattributes'),'*.txt -text\n');
 });
+
+test('attributes new commits to the verified GitHub account, not a global alias',async ()=>{
+ const {commitIdentity}=await import('./worker.mjs');
+ assert.deepEqual(commitIdentity({id:12345,login:'example-user'}),{name:'example-user',email:'12345+example-user@users.noreply.github.com'});
+ for(const account of [null,{id:0,login:'spectral'},{id:1,login:'broken\nemail'}])assert.throws(()=>commitIdentity(account),/verify/);
+});

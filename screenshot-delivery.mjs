@@ -1,6 +1,7 @@
 import {lstatSync,openSync,readSync,closeSync,constants} from 'node:fs';
 import path from 'node:path';
-import {gh} from './github.mjs';
+import {api,gh} from './github.mjs';
+import {publishedPRNumber} from './review-feedback.mjs';
 import {validRepo} from './core.mjs';
 
 export const MAX_SCREENSHOTS=6;
@@ -35,4 +36,38 @@ export async function publishScreenshots({repo,number,target,run,shots,commit,ca
    ...files.flatMap(file=>['--attach',file+'#'+path.basename(file,'.png').replace(/[-_]+/g,' ')]));
   return ' Posted '+files.length+' Simulator screenshot'+(files.length===1?'':'s')+' to GitHub.'+(files.length<requested.length?' Some captures could not be attached.':'');
  }catch{return fallback}
+}
+
+// A partial attachment upload can create the PR and still make gh exit nonzero.
+// Confirm the exact published head instead of attempting a second PR creation.
+export async function createImplementationPR({repo,target,baseRef,title,body,head,run,shots,visualChanged,refreshed},
+  {cli=gh,request=api}={}){
+ const captures=[...new Set(shots||[])].slice(0,MAX_SCREENSHOTS);
+ const files=refreshed?[]:captures.filter(name=>typeof name==='string'&&filename.test(name))
+  .map(name=>path.resolve(run,name)).filter(isLocalPng);
+ const wantsVisual=visualChanged||captures.length>0;
+ const missing=refreshed&&captures.length?'Screenshots were captured before the target branch update and remain in the job details.':
+  'No verified Simulator screenshots are available for this revision. See the Spectral job details.';
+ const section=files.length?'Simulator screenshots from this revision, using synthetic data.'+
+  (files.length<captures.length?' Some captures could not be included; see the job details.':''):missing;
+ const description=wantsVisual?body+'\n\n### Visual review\n\n'+section:body;
+ const args=['pr','create','-R',repo,'--head',target,'--base',baseRef,'--title',title,'--body',description,
+  ...files.flatMap(file=>['--attach',file+'#'+path.basename(file,'.png').replace(/[-_]+/g,' ')])];
+ try{
+  const url=(await cli(...args)).trim();
+  publishedPRNumber(repo,url);
+  return {url,visual:files.length?' Added Simulator screenshots to the PR description.':wantsVisual?' '+missing:''};
+ }catch(e){
+  const filter=new URLSearchParams({head:repo.split('/')[0]+':'+target,base:baseRef,state:'all'});
+  let matches;
+  try{
+   const rows=await request('repos/'+repo+'/pulls?'+filter);
+   matches=rows.filter(row=>row.head?.sha===head&&row.head?.ref===target&&row.base?.ref===baseRef&&
+    row.head?.repo?.full_name?.toLowerCase()===repo.toLowerCase()&&row.base?.repo?.full_name?.toLowerCase()===repo.toLowerCase());
+  }catch{}
+  if(matches?.length!==1)throw e;
+  const row=matches[0];
+  publishedPRNumber(repo,row.html_url);
+  return {url:row.html_url,visual:wantsVisual?' GitHub opened the PR, but some or all screenshots may not have uploaded. See the PR description and job details.':''};
+ }
 }
