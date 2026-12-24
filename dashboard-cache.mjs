@@ -17,7 +17,9 @@ export function createDashboardCache({now=Date.now,ttl=90000,maxEntries=1000,coo
    try{
     const wait=cooldown();if(wait){const e=Error('GitHub rate limit reached; refresh delayed.');e.retryAt=now()+wait;throw e}
     const value=await fetch();row.value=value;row.asOf=now();row.revision=revision;row.error=null;row.retryAt=null;
-   }catch(e){row.error=String(e?.message||e);row.retryAt=Math.max(now()+60000,Number(e.retryAt)||0,now()+cooldown())}
+   }catch(e){const rateLimited=cooldown()>0||Number.isSafeInteger(e?.retryAt)&&e.retryAt>now();
+    row.error=rateLimited?'GitHub rate limit reached; refresh delayed.':'GitHub could not refresh this data. Check access or connectivity and try again.';
+    row.retryAt=Math.max(now()+60000,Number.isSafeInteger(e?.retryAt)?e.retryAt:0,now()+cooldown())}
    finally{delete row.pending}
    return snapshot();
   });

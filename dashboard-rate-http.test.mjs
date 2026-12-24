@@ -11,11 +11,13 @@ test('board and on-demand feedback share cached reads; GraphQL exhaustion retain
  const sha='a'.repeat(40);
  writeFileSync(bin+'/gh',`#!/usr/bin/env node
 const fs=require('fs'),args=process.argv.slice(2),out=x=>console.log(JSON.stringify(x)),path=${JSON.stringify(calls)},flag=${JSON.stringify(dir+'/limited')};
+const broken=${JSON.stringify(dir+'/broken')};
 const endpoint=args.find(x=>x.startsWith('repos/')),repo='org/project';
 const pageInfo={hasNextPage:false,endCursor:null},p={id:'id',number:17,title:'PR',url:'https://github.com/org/project/pull/17',state:'OPEN',updatedAt:'2026-01-01T00:00:00Z',repository:{nameWithOwner:repo},isDraft:false,isInMergeQueue:false,headRepository:{nameWithOwner:repo},headRefOid:${JSON.stringify(sha)},closingIssuesReferences:{pageInfo,nodes:[]}};
 if(args[1]==='graphql'){
  const query=args.find(x=>x.startsWith('query='))||'';
  const mode=query.includes('reviewThreads')?'feedback':'board';fs.appendFileSync(path,mode+'\\n');
+ if(fs.existsSync(broken)){console.error('ENOENT: /Users/private/workspace/secret.json at openSync (node:fs:123)');process.exit(1);}
  if(fs.existsSync(flag)){console.log('HTTP/2.0 200 OK\\nX-Ratelimit-Remaining: 0\\nX-Ratelimit-Reset: '+Math.ceil(Date.now()/1000+600)+'\\n');out({errors:[{message:'API rate limit already exceeded'}]});}
  else if(mode==='feedback')out({data:{repository:{pullRequest:{reviewThreads:{pageInfo,nodes:[]}}}}});
  else if(query.includes('pullRequests(first:'))out({data:{repository:{pullRequests:{pageInfo,nodes:query.includes('states:[OPEN]')?[p]:[]}}}});
@@ -41,6 +43,12 @@ else{fs.appendFileSync(path,'unexpected\\n');process.exit(1)}
  const rows=await Promise.all([feedback(),feedback(),feedback()]);assert.ok(rows.every(r=>r.count===0&&!r.stale&&r.digest));
  assert.equal(entries().filter(x=>x==='board').length,4,'no redundant board query for review feedback');
  assert.equal(entries().filter(x=>x==='feedback').length,1,'coalesced per-PR review request');
+ writeFileSync(dir+'/broken','1');
+ const rawFailure=await post('/api/action',{pr:17,sha,kind:'queue'});
+ assert.equal(rawFailure.status,400);
+ const rawError=(await rawFailure.json()).error;
+ assert.match(rawError,/operation could not be completed/);assert.doesNotMatch(rawError,/private|secret|openSync|ENOENT/);
+ rmSync(dir+'/broken');
  writeFileSync(dir+'/limited','1');
  const stale=await board(true);assert.equal(stale.refresh.stale,true);assert.equal(stale.pullRequests[0].number,17);assert.ok(stale.refresh.retryAt>Date.now());
  const count=entries().length;await Promise.all([board(true),board(),board()]);

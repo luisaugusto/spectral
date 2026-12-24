@@ -6,6 +6,7 @@ import {randomUUID} from 'node:crypto';
 import {api,pages,gh,board,pr,status,comment,label,deps,disableAutoMerge,enableAutoMergeOnly,publishDraftPR,closeCompletedIssue,githubCooldown} from './github.mjs';
 import {JOBS,validRepo,issueActions,canImplementIssue,statusName,prState,staleJobLabels,canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,canPublishDraft,workflowCount,includesFeedback,repairAction,jobIssues,jobTouches,batchKinds,batchIssueNumbers,commonBatchActions} from './core.mjs';
 import {createDashboardCache} from './dashboard-cache.mjs';
+import {publicHttpError} from './http-errors.mjs';
 import {loadFeedback,feedbackDigest} from './review-feedback.mjs';
 import {sample} from './demo.mjs';
 import {publishScreenshots} from './screenshot-delivery.mjs';
@@ -104,8 +105,8 @@ async function getBoard(repo,closed,force=false){
 async function boardSnapshot(repo,closed,force){
  if(isDemo(repo))return decorate(await getBoard(repo,closed));
  const result=await cached.read(repo+':'+closed,()=>board(repo,closed),{force:force&&githubCooldown()===0});
- if(!result.value)throw Error((result.error||'GitHub board is unavailable.')+(result.retryAt?' Retry after '+new Date(result.retryAt).toISOString()+'.':''));
- return {...decorate(result.value),refresh:{stale:result.stale,asOf:result.asOf,retryAt:result.retryAt,error:result.error?fail(result.error):null}};
+ if(!result.value){const error=Error('GitHub board is unavailable.');error.retryAt=result.retryAt;throw error}
+ return {...decorate(result.value),refresh:{stale:result.stale,asOf:result.asOf,retryAt:result.retryAt,error:result.error}};
 }
 const notificationFetches=new Map();
 const notificationFeed=repo=>((db.notifications??={})[repo]??={seq:0,events:[]});
@@ -325,7 +326,7 @@ async function batchAction({repo,issues,kind}){
     if(demo)items.find(i=>i.number===n).status.name='Todo';
     else if((await status(repo,n,'Todo')).status?.name!=='Todo')throw Error('GitHub did not confirm Todo.');
     moved.push(n);
-   }catch(e){failed.push({issue:n,error:fail(e)});}
+   }catch(e){failed.push({issue:n,error:publicHttpError(e)});}
   }
   if(demo)await refreshIssueNotifications(repo);
   save();flush(repo);return {moved,failed};
@@ -442,7 +443,7 @@ const listener=http.createServer(async(req,res)=>{
   const items=await loadFeedback(repo,p.number);
   return {count:items.length,digest:feedbackDigest(items)};
  },{revision:p.sha+':'+p.updatedAt});
- return out(200,{...result.value,stale:result.stale,asOf:result.asOf,retryAt:result.retryAt,error:result.error?fail(result.error):null});
+ return out(200,{...result.value,stale:result.stale,asOf:result.asOf,retryAt:result.retryAt,error:result.error});
  }
  if(req.method==='POST'&&u.pathname==='/api/notifications'){
  const input=await body(req),repo=typeof input.repo==='string'?input.repo.toLowerCase():'';
@@ -473,7 +474,7 @@ const listener=http.createServer(async(req,res)=>{
  const {id}=await body(req),c=active.get(id);if(!c)throw Error('No active job.');c.abort();return out(200,{ok:true});
  }
  return out(404,{error:'Not found.'});
- }catch(e){if(!res.headersSent)out(400,{error:fail(e)});else res.destroy();}
+ }catch(e){if(!res.headersSent)out(400,{error:publicHttpError(e)});else res.destroy();}
 });
 listener.listen(port,host,()=>console.log('Spectral: http://'+host+':'+port));
 async function recover(){
