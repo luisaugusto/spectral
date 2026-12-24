@@ -90,6 +90,8 @@ jobs:
 
   comment:
     needs: review
+    outputs:
+      receipt: ${{ steps.post.outputs.receipt }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
@@ -97,6 +99,7 @@ jobs:
       pull-requests: read
     steps:
       - name: Comment only on the reviewed revision
+        id: post
         env:
           GH_TOKEN: ${{ github.token }}
           FEEDBACK: ${{ needs.review.outputs.feedback }}
@@ -104,5 +107,18 @@ jobs:
           test -n "$FEEDBACK"
           gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" | jq -e --arg sha "$HEAD_SHA" \
             '.head.sha == $sha and .state == "open" and .draft == false' >/dev/null
-          jq -n '{body: ("### Claude review · " + env.HEAD_SHA + "\n\n" + (env.FEEDBACK | fromjson))}' |
-            gh api --method POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --input - --silent
+          response=$(jq -n '{body: ("### Claude review · " + env.HEAD_SHA + "\n\n<!-- claude-run:" + env.GITHUB_RUN_ID + " -->\n" + (env.FEEDBACK | fromjson))}' |
+            gh api --method POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --input -)
+          id=$(jq -er '.id | numbers' <<< "$response")
+          digest=$(jq -j '.body' <<< "$response" | sha256sum | cut -d' ' -f1)
+          echo "receipt=$PR/$id/$digest" >> "$GITHUB_OUTPUT"
+
+  # Bind the posted comment to this workflow in GitHub's read-only job metadata.
+  receipt:
+    needs: comment
+    name: Claude receipt ${{ needs.comment.outputs.receipt }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    permissions: {}
+    steps:
+      - run: echo "Recorded review receipt"

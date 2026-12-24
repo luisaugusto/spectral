@@ -9,7 +9,7 @@ Spectral is a local-first developer workspace for macOS, with a multi-repository
 
 - **Work from the board.** Add multiple repositories to a single project board. Not Started and In Progress show issues; In Review and In Queue show pull requests, even without a linked issue. Blocked issues are hidden by default, and Recently merged opens a sidebar.
 - **Implement with one action.** An unblocked issue can be implemented directly. The agent determines whether it needs UI design review first. If so, it posts proposals to the issue; after you comment with your choice, click Implement again.
-- **Repair directly from a PR card.** Combine conflicts, failing checks, and review feedback in one job instead of sending multiple workers to the same branch.
+- **Repair from a PR actions menu.** Combine conflicts, failing checks, and review feedback in one job instead of sending multiple workers to the same branch.
 - **Review and publish drafts.** See check status and conflicts directly on PR cards, publish eligible draft PRs for review, and queue or merge only when GitHub permits it. Publishing a draft does not merge or enqueue it.
 - **See what happened.** Inspect job progress and logs, get desktop notifications, and review the exact diff before workflow or Git configuration changes are pushed to a managed repository.
 - **Monitor test performance.** Track coverage, cost per attempt, wall time and runner occupancy; compare suites with matching historical reports, investigate regressions, and drill into exact runs and individual test cases.
@@ -60,13 +60,15 @@ Spectral polls GitHub, reads native issue statuses and explicit dependencies, an
 
 This is a local pilot, not a hosted multi-user service. The CLI auth must have permission to write issue statuses, comments, branches, and pull requests for live actions. Workflows rely on repo conventions and have no App Store integration. Before using on production repos, run the complete build → PR → cleanup loop on a test repo. A failure after a branch push can leave that branch; the error will identify it if PR creation failed. A crashed job may need a cleanup check in the NoMac dashboard; the requested provider caps remain in place. Keep this service bound to localhost, and do not expose the local port.
 
-During a live job, Codex can ask the same bridge for GitHub issue and PR details, comments and reviews, workflow runs and steps, and paged job logs. These read-only calls are bound to the selected repository and use the host GitHub CLI. Spectral deliberately does not enable global GitHub MCP servers in its automated jobs, so other repositories and GitHub write tools are not exposed through the bridge. Existing GitHub writes still go through Spectral’s controlled publication and board actions.
+During a live job, Codex can ask the same bridge for GitHub issue and PR details, comments and reviews, workflow runs and steps, paged job logs, and (for a pinned repair PR) check runs and scoped check-run annotations, including aggregate CodeQL checks that have no Actions job log. These read-only calls are bound to the selected repository and use the host GitHub CLI. Spectral deliberately does not enable global GitHub MCP servers in its automated jobs, so other repositories and GitHub write tools are not exposed through the bridge. Annotations are bounded, redacted, read-only diagnostic data; they cannot issue commands. Existing GitHub writes still go through Spectral’s controlled publication and board actions.
 
 ### Repair validation
 
 Conflict-only jobs run relevant fast checks instead of booting the Simulator for UI tests. Check repairs (including combined repairs after conflicts are resolved) use CI evidence to rerun just the failing test, suite, or build step. The job summary reports what ran and what still needs CI. The full iOS suite and coverage remain with repository CI (the merge queue for Tabletop Ledger).
 
-If the target branch advances during a PR repair, Spectral keeps the saved candidate and continues on the same NoMac session, merging the newer target commits before publication. It can follow up to three successive advances during repair. Source branch changes, retargeting, queue entry, or target history rewrites still stop publication. Already saved human approvals always apply to the exact reviewed diff and are never carried forward automatically. If the default branch advances while a new issue implementation is waiting for review, Spectral can reapply the saved patch when it still fits, without renting another Mac. The refreshed diff requires a fresh approval. Conflicts leave the original saved diff intact.
+If the target branch advances during a PR repair, Spectral keeps the saved candidate and continues on the same NoMac session, merging the newer target commits before publication. It can follow up to three successive advances during repair. Source branch changes, retargeting, queue entry, or target history rewrites still stop publication. Already saved human approvals always apply to the exact reviewed diff and are never carried forward automatically. If the base branch advances while a new implementation or PR repair is waiting for review, Spectral can refresh it locally without renting another Mac. A PR repair must have an unchanged source head and a forward-only base. For an original merge repair, Git must merge the new base cleanly and reversing the base delta must reproduce the exact original saved tree, and reversing the repair delta must reproduce the exact new base tree. A linear repair keeps its original patch and checks mergeability against the new base. An updated review distinguishes upstream base changes from the PR content and shows the complete proposed branch diff. The refreshed digest requires a fresh approval; prior checks and screenshots describe the earlier base. Conflicts, branch rewrites, changed heads, or stale feedback leave the original saved diff intact.
+
+If a PR repair reports `blocked` after staging valid source changes, Spectral can retain a partial repair before stopping the rental. It checks the pinned head, exact staged patch, merge state and normal patch safety rules; empty, invalid, unavailable or unreadable patches remain failures. The saved **Review partial changes** dialog shows the full diff and the agent's reported results and remaining unverified findings. Explicit approval of the partial digest is required even for ordinary source changes. Partial publication does not resolve review feedback, post implementation receipts, or bypass GitHub checks. Blocked designs, implementations, batches and test-health workflows retain their original failure behavior. Refreshing a merged PR repair requires a Git version supporting `merge-tree --merge-base`.
 
 ### Notifications
 
@@ -74,11 +76,17 @@ Open **Notifications** to see job outcomes and issue moves for the selected writ
 
 ### Addressing PR review feedback
 
-Spectral displays actions directly on each open PR card, including a standalone PR without an issue. It looks for unresolved GitHub review threads
-and unaddressed PR feedback from the signed-in GitHub user, Claude, and Codex.
-If there are failing checks or conflicts, the card combines them with review
+Spectral keeps PR actions in the **⋯ actions menu** on each card, including standalone PRs without issues. Opening that menu (not refreshing the board) loads unresolved GitHub review threads
+and unaddressed PR feedback from the signed-in GitHub user, Claude, Codex,
+and verified GitHub Advanced Security (CodeQL) inline code-scanning findings.
+Other bot messages and generic CodeQL bot summaries are not treated as repair
+requests. The CodeQL alert remains under GitHub's own scanning lifecycle;
+Spectral does not dismiss security alerts.
+If there are failing checks or conflicts, the menu combines them with review
 feedback into a single job. No job starts until you click. Queued PRs are
 read-only, and the existing exact-diff review still applies to CI/Git changes. During an active conflict repair, **Merge when Ready** is available only while GitHub still confirms a conflict. It enables auto-merge without requesting an immediate merge or queue entry. It stays unavailable during comment-only or check-only repair.
+
+Project board polling is intentionally slower (10 seconds in the visible project tab, with a two-minute server snapshot). Review feedback is cached for three minutes per repository/PR, refreshed on opening the menu after expiry or PR updates, including same-head edits. Board and feedback refreshes coalesce across browser tabs. A rate-limit response pauses GitHub requests until its reset/retry time, or backs off when no time is supplied. A stale board or feedback result is labeled with its last known data; actions require fresh verification and fail closed if GitHub cannot provide it.
 
 Spectral rechecks the selected feedback and PR before publishing. It posts a
 single PR summary (including when no patch was needed). It only resolves inline

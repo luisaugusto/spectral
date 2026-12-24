@@ -3,8 +3,10 @@ import {readFileSync,mkdirSync,writeFileSync,renameSync,existsSync,statSync} fro
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
-import {api,pages,gh,board,pr,status,comment,label,deps,disableAutoMerge,enableAutoMergeOnly,publishDraftPR,closeCompletedIssue} from './github.mjs';
+import {api,pages,gh,board,pr,status,comment,label,deps,disableAutoMerge,enableAutoMergeOnly,publishDraftPR,closeCompletedIssue,githubCooldown} from './github.mjs';
 import {JOBS,validRepo,issueActions,canImplementIssue,statusName,prState,staleJobLabels,canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,canPublishDraft,workflowCount,includesFeedback,repairAction,jobIssues,jobTouches,batchKinds,batchIssueNumbers,commonBatchActions} from './core.mjs';
+import {createDashboardCache} from './dashboard-cache.mjs';
+import {publicHttpError} from './http-errors.mjs';
 import {loadFeedback,feedbackDigest} from './review-feedback.mjs';
 import {sample} from './demo.mjs';
 import {publishScreenshots} from './screenshot-delivery.mjs';
@@ -22,7 +24,7 @@ const root=path.dirname(fileURLToPath(import.meta.url)), dir=path.resolve(proces
 mkdirSync(dir,{recursive:true,mode:0o700});
 const file=path.join(dir,'state.json'), liveSetting=process.env.SPECTRAL_LIVE_REPOS, allWritable=liveSetting===undefined||liveSetting.trim()==='*',live=new Set((liveSetting||'').toLowerCase().split(',').map(x=>x.trim()).filter(validRepo));
 let db=existsSync(file)?JSON.parse(readFileSync(file,'utf8')):{demo:sample(),jobs:[]};
-const token=randomUUID(); const cached=new Map(), active=new Map(), gates=new Set();
+const token=randomUUID(); const cached=createDashboardCache({ttl:120000,cooldown:githubCooldown}), feedbackCached=createDashboardCache({ttl:180000,cooldown:githubCooldown}), active=new Map(), gates=new Set();
 function save(){writeFileSync(file+'.tmp',JSON.stringify(db),{mode:0o600});renameSync(file+'.tmp',file)}
 const demoID='demo/spectral', isDemo=r=>r===demoID;
 function preferences(){try{return JSON.parse(readFileSync(path.join(dir,'preferences.json'),'utf8'))}catch(e){if(e.code!=='ENOENT'&&!(e instanceof SyntaxError))throw e;return {}}}
@@ -82,7 +84,7 @@ function publicProgress(j){
  }
  return {
   state:j.state,phase:j.phase??null,kind:j.kind,stage:j.stage??null,runner:j.runner??'nomac',
-  step:fail(j.state==='running'||j.state==='publishing'?j.note:j.state==='needs-review'?'Ready for review':j.state==='complete'?'Completed':j.state==='failed'?'Failed':j.state==='canceled'?'Canceled':j.state),
+  step:fail(j.state==='running'||j.state==='publishing'?j.note:j.state==='needs-review'?(j.review?.partial?'Partial repair ready for review':'Ready for review'):j.state==='complete'?(j.partialPublished?'Partial repair published':'Completed'):j.state==='failed'?'Failed':j.state==='canceled'?'Canceled':j.state),
   stepSince:j.stepSince||j.started||null,
   command:command?{label:command.label,state:command.state,startedAt:command.startedAt,finishedAt:command.finishedAt??null}:null,
   lastOutputAt:p.lastOutputAt??null,patchSavedAt,shots:j.shots||[],
@@ -97,12 +99,14 @@ async function getBoard(repo,closed,force=false){
  for(const {p,linkedIssues} of prs.values()){p.repo=repo;p.linkedIssues=linkedIssues}
  return {...b,pullRequests:[...prs.values()].map(v=>v.p).filter(p=>p.state==='OPEN'),mergedPullRequests:[...prs.values()].map(v=>v.p).filter(p=>p.state==='MERGED').sort((a,b)=>(Date.parse(b.mergedAt)||0)-(Date.parse(a.mergedAt)||0)).slice(0,10)};
  }
- const k=repo+':'+closed;
- if(force||!cached.has(k)||Date.now()-cached.get(k).time>22000){
- const v={time:Date.now(),promise:board(repo,closed)};cached.set(k,v);
- try{return await v.promise}catch(e){if(cached.get(k)===v)cached.delete(k);throw e}
- }
- return cached.get(k).promise;
+ // Action and approval checks always fetch from GitHub directly.
+ return board(repo,closed);
+}
+async function boardSnapshot(repo,closed,force){
+ if(isDemo(repo))return decorate(await getBoard(repo,closed));
+ const result=await cached.read(repo+':'+closed,()=>board(repo,closed),{force:force&&githubCooldown()===0});
+ if(!result.value){const error=Error('GitHub board is unavailable.');error.retryAt=result.retryAt;throw error}
+ return {...decorate(result.value),refresh:{stale:result.stale,asOf:result.asOf,retryAt:result.retryAt,error:result.error}};
 }
 const notificationFetches=new Map();
 const notificationFeed=repo=>((db.notifications??={})[repo]??={seq:0,events:[]});
@@ -113,7 +117,7 @@ async function refreshIssueNotifications(repo){
   return;
  }
  const existing=notificationFetches.get(repo);
- if(existing&&(existing.pending||Date.now()-existing.time<30000))return existing.promise;
+ if(existing&&(existing.pending||Date.now()-existing.time<120000))return existing.promise;
  const entry={time:Date.now(),pending:true};
  entry.promise=pages(`repos/${repo}/issues?state=all&per_page=100`)
   .then(issues=>{if(observeIssueStatuses(feed,issues))save();return true;})
@@ -121,8 +125,8 @@ async function refreshIssueNotifications(repo){
  notificationFetches.set(repo,entry);
  return entry.promise;
 }
-const flush=repo=>{for(const k of cached.keys())if(k.startsWith(repo+':'))cached.delete(k)};
-const describeJob=({issue,issues,pr,kind,state,id,note,shots,started,phase,runner,stage,health,openedIssue,openedPR})=>({issue,issues,pr,kind,state,id,note:fail(note),shots,started,phase,runner,stage,health:health?{testId:health.selectedTest?.id,suiteId:health.selectedSuite?.id,runId:health.run?.runId,attempt:health.run?.attempt}:undefined,openedIssue,openedPR,runId:health?.run?.runId,attempt:health?.run?.attempt,testId:health?.selectedTest?.id,suiteId:health?.selectedSuite?.id});
+const flush=repo=>{cached.invalidate(repo+':');feedbackCached.invalidate(repo+':')};
+const describeJob=({issue,issues,pr,kind,state,id,note,shots,started,phase,runner,stage,health,openedIssue,openedPR,review,partialPublished})=>({issue,issues,pr,kind,state,id,note:fail(note),shots,started,phase,runner,stage,partial:!!review?.partial||!!partialPublished,health:health?{testId:health.selectedTest?.id,suiteId:health.selectedSuite?.id,runId:health.run?.runId,attempt:health.run?.attempt}:undefined,openedIssue,openedPR,runId:health?.run?.runId,attempt:health?.run?.attempt,testId:health?.selectedTest?.id,suiteId:health?.selectedSuite?.id});
 function decorate(b){
  const jobs=db.jobs.filter(j=>sameRepo(j.repo,b.repo));
  return {...b,runningWorkflows:workflowCount(db.jobs,b.repo),supportsDisableAutoMerge:true,writable:isDemo(b.repo)||(isLive(b.repo)&&b.canWrite===true),workerReady:isDemo(b.repo)||!!nomacKey(),
@@ -188,6 +192,9 @@ async function finish(j,ctx,controller){
  }
  }
  j.shots=result?.shots||[];j.state=result?.review?'needs-review':'complete';if(result?.review)j.review=result.review;j.note=result?.note||'Complete. GitHub checks may still be running.';
+ // Save review metadata before removing the remote session, including a
+ // partial repair. On restart recovery can finish cleanup, not lose the diff.
+ if(result?.review)save();
  }catch(e){
  j.state=controller.signal.aborted?'canceled':'failed';rememberFailure(j,e);
  if(demo){if(j.state==='failed')for(const n of jobIssues(j)){const i=db.demo.issues.find(i=>i.number===n);if(!i.labels.some(l=>l.name==='Automation Error'))i.labels.push({name:'Automation Error',color:'D85D68'});}}
@@ -274,11 +281,11 @@ async function action(x){
  let feedback=[];
  if(kind.startsWith('fix-')){
   if(!actual||actual.draft||(!demo&&(actual.queued!==false||actual.headRepo?.toLowerCase()!==repo.toLowerCase())))throw Error('That repair is not available for this PR.');
-  if(includesFeedback(kind)&&!demo){
+  if(!demo){
    feedback=await loadFeedback(repo,pnum);
-   if(!feedback.length||feedbackDigest(feedback)!==x.feedback)throw Error('PR feedback changed. Reopen the PR menu and try again.');
+   if((includesFeedback(kind)||x.feedback!==undefined)&&feedbackDigest(feedback)!==x.feedback)throw Error('PR feedback changed. Reopen the PR menu and try again.');
   }
-  const count=includesFeedback(kind)?(demo?actual.feedbackCount:feedback.length):0;
+  const count=demo?(includesFeedback(kind)?actual.feedbackCount:0):feedback.length;
   if(repairAction(actual,count)!==kind)throw Error('The PR status changed. Reopen the PR menu and try again.');
  }
  if(!kind.startsWith('fix-')&&!(kind==='implement'?canImplementIssue(i,false):issueActions(i,false).includes(kind)))throw Error('That issue action is no longer available.');
@@ -322,7 +329,7 @@ async function batchAction({repo,issues,kind}){
     if(demo)items.find(i=>i.number===n).status.name='Todo';
     else if((await status(repo,n,'Todo')).status?.name!=='Todo')throw Error('GitHub did not confirm Todo.');
     moved.push(n);
-   }catch(e){failed.push({issue:n,error:fail(e)});}
+   }catch(e){failed.push({issue:n,error:publicHttpError(e)});}
   }
   if(demo)await refreshIssueNotifications(repo);
   save();flush(repo);return {moved,failed};
@@ -356,7 +363,7 @@ async function startHealthAction(input){
   const controller=new AbortController();db.jobs.push(j);save();active.set(j.id,controller);void finishHealth(j,controller);return {job:j.id,run:describeJob(j)};
  }finally{gates.delete(key)}
 }
-async function reviewAction({id,choice,digest}){
+async function reviewAction({id,choice,digest,acknowledgePartial}){
  const j=db.jobs.find(x=>x.id===id);
  if(!j||!await hasWrite(j.repo)||j.state!=='needs-review'||!j.review||j.session||active.has(id))
   throw Error('No saved review is available, or the NoMac session has not stopped.');
@@ -367,17 +374,18 @@ async function reviewAction({id,choice,digest}){
  if(keys.some(k=>gates.has(k))||(healthKinds.has(j.kind)&&healthBusy(j.repo,j.id))||busy(j.repo,null,j.pr)||jobIssues(j).some(n=>busy(j.repo,n,j.pr)))throw Error('Another action is active for this issue or PR.');
  if(choice==='discard'){j.state='discarded';j.note='Saved changes discarded. Nothing was pushed.';delete j.review;save();return {ok:true,note:j.note}}
  if(typeof digest!=='string'||digest!==j.review.digest)throw Error('Open the saved diff before approving.');
+ if(j.review.partial&&acknowledgePartial!==true)throw Error('Confirm that the partial repair has unverified checks or findings before publishing.');
  for(const k of keys)gates.add(k);
  const controller=new AbortController();active.set(id,controller);
  // Persist the attempt first. If interrupted, never silently replay a push.
  j.state='publishing';j.note='Publishing the approved diff…';save();
  try{
-  const result=await approveReview(j,dir,digest,controller.signal);
+  const result=await approveReview(j,dir,digest,controller.signal,{acknowledgePartial});
   if(result.review){
    j.state='needs-review';j.review=result.review;j.note=result.note;delete j.errorDetail;
    return {ok:true,needsReview:true,note:j.note};
   }
-  j.state='complete';if(result.openedPR)j.openedPR=result.openedPR;j.note=result.note+(result.opened?await markBatchInReview(j):'');delete j.review;delete j.errorDetail;
+  j.state='complete';if(result.partialPublished)j.partialPublished=true;if(result.openedPR)j.openedPR=result.openedPR;j.note=result.note+(result.opened?await markBatchInReview(j):'');delete j.review;delete j.errorDetail;
   return {ok:true,note:j.note};
  }catch(e){j.state=e.branchPublished?'failed':'needs-review';if(e.branchPublished)delete j.review;rememberFailure(j,e);throw e}
  finally{if(j.state!=='needs-review')recordJobNotification(notificationFeed(j.repo),j,'publishing');for(const k of keys)gates.delete(k);active.delete(id);flush(j.repo);save()}
@@ -425,14 +433,21 @@ const listener=http.createServer(async(req,res)=>{
  if(req.method==='POST'&&u.pathname==='/api/pr-feedback'){
  const input=await body(req),repo=typeof input.repo==='string'?input.repo.toLowerCase():'';
  if(!validRepo(repo)||!Number.isSafeInteger(input.pr)||input.pr<1||(input.issue!=null&&(!Number.isSafeInteger(input.issue)||input.issue<1)))throw Error('Choose a pull request.');
- if(!isDemo(repo)&&!await hasWrite(repo))return out(200,{count:0});
- const b=await getBoard(repo,false);
+ // A card is display-only: reuse the existing board instead of repeating
+ // its expensive GraphQL queries. No cached value authorizes a mutation.
+ const b=isDemo(repo)?await getBoard(repo,false):cached.peek(repo+':true')??cached.peek(repo+':false');
+ if(!b)throw Error('Refresh the project board before loading review feedback.');
+ if(!isDemo(repo)&&(!isLive(repo)||b.canWrite!==true))return out(200,{count:0});
  const p=b.pullRequests.find(p=>p.number===input.pr&&p.state==='OPEN'&&(input.issue==null||p.linkedIssues.some(row=>sameRepo(row.repo,repo)&&row.number===input.issue)));
  if(!p||p.draft||p.queued||p.queue)return out(200,{count:0});
  if(isDemo(repo))return out(200,{count:p.feedbackCount||0});
  if(p.headRepo?.toLowerCase()!==repo||new URL(p.url).pathname.toLowerCase().split('/pull/')[0]!=='/'+repo)return out(200,{count:0});
- const items=await loadFeedback(repo,p.number);
- return out(200,{count:items.length,digest:feedbackDigest(items)});
+ const result=await feedbackCached.read(repo+':'+p.number,async()=>{
+  if(!await hasWrite(repo))throw Error('GitHub did not confirm write access for review feedback.');
+  const items=await loadFeedback(repo,p.number);
+  return {count:items.length,digest:feedbackDigest(items)};
+ },{revision:p.sha+':'+p.updatedAt});
+ return out(200,{...result.value,stale:result.stale,asOf:result.asOf,retryAt:result.retryAt,error:result.error});
  }
  if(req.method==='POST'&&u.pathname==='/api/notifications'){
  const input=await body(req),repo=typeof input.repo==='string'?input.repo.toLowerCase():'';
@@ -444,7 +459,7 @@ const listener=http.createServer(async(req,res)=>{
  }
  if(req.method==='GET'&&u.pathname==='/api/board'){
  const repo=u.searchParams.get('repo')||demoID;if(!validRepo(repo))throw Error('Enter owner/repository.');
- return out(200,decorate(await getBoard(repo.toLowerCase(),u.searchParams.get('closed')!=='0',u.searchParams.get('fresh')==='1')))}
+ return out(200,await boardSnapshot(repo.toLowerCase(),u.searchParams.get('closed')!=='0',u.searchParams.get('fresh')==='1'))}
  if(req.method==='GET'&&/^\/artifact\/[0-9a-f-]{36}\/[a-zA-Z0-9_-]+\.(png|jpg)$/.test(u.pathname)){
  const [, ,id,f]=u.pathname.split('/');const j=db.jobs.find(j=>j.id===id);
  if(!j?.shots?.includes(f)||(!isDemo(j.repo)&&!await hasWrite(j.repo)))return out(404,{error:'No screenshot.'});
@@ -463,7 +478,7 @@ const listener=http.createServer(async(req,res)=>{
  const {id}=await body(req),c=active.get(id);if(!c)throw Error('No active job.');c.abort();return out(200,{ok:true});
  }
  return out(404,{error:'Not found.'});
- }catch(e){if(!res.headersSent)out(400,{error:fail(e)});else res.destroy();}
+ }catch(e){if(!res.headersSent)out(400,{error:publicHttpError(e)});else res.destroy();}
 });
 listener.listen(port,host,()=>console.log('Spectral: http://'+host+':'+port));
 async function recover(){

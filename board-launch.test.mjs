@@ -147,13 +147,114 @@ test('draft PR status shows checks without redundant visual Draft text and retai
   append(...children){this.children.push(...children)}
  }
  const stub=new Node('div'),document={getElementById:()=>stub,createElement:tag=>new Node(tag)};
- const card=runInNewContext(source+`
+ const {card,menu}=runInNewContext(source+`
  const repo='org/project';boards.set(repo,{repo,writable:true,workerReady:true,jobs:[],issues:[]});
- prCard(repo,{number:97,title:'Example draft',state:'OPEN',draft:true,queued:false,auto:false,mergeable:'MERGEABLE',mergeState:'CLEAN',rollup:'SUCCESS',linkedIssues:[]});
+ const p={number:97,title:'Example draft',state:'OPEN',draft:true,queued:false,auto:false,mergeable:'MERGEABLE',mergeState:'CLEAN',rollup:'SUCCESS',linkedIssues:[]};
+ const card=prCard(repo,p),menu=document.createElement('div');
+ showMenu=(anchor,title,render)=>render(menu);document.getElementById().matches=()=>false;
+ prMenu({},repo,p);({card,menu});
  `,{document,window:{addEventListener(){}},fetch:()=>new Promise(()=>{})});
  const walk=n=>[n,...n.children.flatMap(walk)];
  assert.equal(card.attrs['aria-label'],'Draft pull request #97');
  assert.equal(walk(card).find(n=>n.className==='card-status').textContent,'✓ Checks passed');
- assert.ok(walk(card).some(n=>n.tag==='button'&&n.textContent==='Publish draft PR'&&!n.disabled));
- assert.ok(!walk(card).some(n=>n.tag==='button'&&['Merge','Merge when Ready','Add to Merge Queue'].includes(n.textContent)));
+ assert.ok(!walk(card).some(n=>n.tag==='button'&&n.textContent==='Publish draft PR'));
+ assert.ok(walk(menu).some(n=>n.tag==='button'&&n.textContent==='Publish draft PR'&&!n.disabled));
+ assert.ok(!walk(menu).some(n=>n.tag==='button'&&['Merge','Merge when Ready','Add to Merge Queue'].includes(n.textContent)));
+});
+
+test('PR cards do not fetch feedback until the requested menu opens; loading and stale review data cannot start a repair',async()=>{
+ class Node{
+  constructor(tag){this.tag=tag;this.children=[];this.attrs={};this._text='';}
+  set textContent(value){this._text=String(value)}
+  get textContent(){return this._text+this.children.map(n=>n.textContent).join('')}
+  get childElementCount(){return this.children.length}
+  addEventListener(){}
+  setAttribute(key,value){this.attrs[key]=value}
+  append(...children){this.children.push(...children)}
+  replaceChildren(...children){this.children=children}
+  matches(){return this.open===true}
+  querySelector(){return this}
+  focus(){}
+ }
+ const stub=new Node('div'),document={getElementById:()=>stub,createElement:tag=>new Node(tag)},calls=[];
+ const app=runInNewContext(source+`
+ const repo='org/project';boards.set(repo,{repo,writable:true,workerReady:true,jobs:[],issues:[]});
+ const p=n=>({number:n,title:'PR',url:'https://github.com/org/project/pull/'+n,state:'OPEN',draft:false,queued:false,auto:false,headRepo:repo,sha:'head',mergeable:'MERGEABLE',mergeState:'BLOCKED',rollup:'FAILURE',linkedIssues:[]});
+ reviewFeedback=true;draw=()=>{};placeMenu=()=>{};
+ showMenu=(anchor,title,render)=>{menuAnchor=anchor;dropdown.open=true;render(menuHeading(title))};
+ let answer;
+ req=async (path,body)=>{calls.push({path,body});return new Promise(r=>answer=r)};
+ ({render:()=>{prCard(repo,p(1));prCard(repo,p(2));},open:n=>prMenu({},repo,p(n)),answer:x=>answer(x),menu:dropdown});
+ `,{document,window:{addEventListener(){}},fetch:()=>new Promise(()=>{}),calls});
+ app.render();app.render();assert.equal(calls.length,0);
+ app.open(2);assert.equal(calls.length,1);assert.equal(calls[0].body.pr,2);
+ assert.match(app.menu.textContent,/Loading review feedback/);
+ app.answer({count:3,digest:'old',stale:true,retryAt:Date.now()+60000,error:'Rate limited'});
+ await new Promise(r=>setImmediate(r));
+ const walk=n=>[n,...n.children.flatMap(walk)];
+ assert.match(app.menu.textContent,/3 unaddressed review items · last known/);
+ assert.ok(walk(app.menu).some(n=>n.tag==='button'&&n.textContent==='Fix Checks & Address Comments'&&n.disabled));
+ app.render();assert.equal(calls.length,1);
+});
+
+test('refreshed repair review labels base updates separately and renders complete proposal with an explicit approval',async()=>{
+ class Node{
+  constructor(tag){this.tag=tag;this.children=[];this.attrs={};this._text='';this.events={};}
+  get textContent(){return this._text+this.children.map(n=>n.textContent).join('')}
+  set textContent(v){this._text=String(v)}
+  addEventListener(name,fn){this.events[name]=fn}
+  setAttribute(k,v){this.attrs[k]=v}
+  append(...children){this.children.push(...children)}
+  replaceChildren(...children){this.children=children}
+  matches(){return false}
+ }
+ const nodes=new Map(),document={getElementById:id=>{if(!nodes.has(id))nodes.set(id,new Node('div'));return nodes.get(id)},createElement:tag=>new Node(tag)},calls=[];
+ const app=runInNewContext(source+`
+ const panel=document.createElement('div');
+ show=title=>{dialog.open=true;$('dialog-title').textContent=title;return panel};
+ req=async(path,payload)=>{
+  calls.push(payload);
+  return {refreshed:true,repair:true,includesBase:true,baseDiff:'PR scope only',diff:'FULL: includes base update',digest:'new-digest',paths:['.github/workflows/review.yml'],target:'pr',repo:'org/project'};
+ };
+ ({open:()=>reviewNote({id:'saved'}),panel});
+ `,{document,window:{addEventListener(){}},fetch:()=>new Promise(()=>{}),calls});
+ await app.open();
+ const walk=n=>[n,...n.children.flatMap(walk)];
+ assert.deepEqual(calls.map(x=>x.choice),['show']);
+ assert.match(app.panel.textContent,/Upstream files are not new repair edits/);
+ assert.match(app.panel.textContent,/Prior checks ran on the earlier base/);
+ const full=walk(app.panel).find(n=>n.attrs['aria-label']==='Proposed Git diff');
+ const scoped=walk(app.panel).find(n=>n.attrs['aria-label']==='PR content relative to latest base');
+ assert.equal(full.textContent,'FULL: includes base update');assert.equal(scoped.textContent,'PR scope only');
+ assert.ok(walk(app.panel).some(n=>n.tag==='button'&&n.textContent==='Approve and publish'&&!n.disabled));
+});
+
+test('partial review shows reported evidence, does not claim verified findings and sends explicit partial acknowledgement only upon click',async()=>{
+ class Node{
+  constructor(tag){this.tag=tag;this.children=[];this.attrs={};this._text='';this.events={};}
+  get textContent(){return this._text+this.children.map(n=>n.textContent).join('')}
+  set textContent(v){this._text=String(v)}
+  addEventListener(name,fn){this.events[name]=fn}
+  setAttribute(k,v){this.attrs[k]=v}
+  append(...children){this.children.push(...children)}
+  replaceChildren(...children){this.children=children}
+  matches(){return false}
+ }
+ const nodes=new Map(),document={getElementById:id=>{if(!nodes.has(id))nodes.set(id,new Node('div'));return nodes.get(id)},createElement:tag=>new Node(tag)},calls=[];
+ const app=runInNewContext(source+`
+ const panel=document.createElement('div');
+ show=title=>{dialog.open=true;$('dialog-title').textContent=title;return panel};
+ req=async(path,payload)=>{
+  calls.push(payload);
+  if(payload.choice!=='show')throw Error('Mock publication failure');
+  return {repair:true,partial:{summary:'Some changes staged',evidence:'CodeQL still unverified',findings:[{path:'source.txt',reported:'fixed',note:'Agent claimed a fix'}]},diff:'full exact patch',digest:'partial-digest',paths:[],target:'pr',repo:'org/project'};
+ };
+ ({open:()=>reviewNote({id:'saved'}),panel});
+ `,{document,window:{addEventListener(){}},fetch:()=>new Promise(()=>{}),calls});
+ await app.open();const walk=n=>[n,...n.children.flatMap(walk)];
+ assert.deepEqual(calls.map(x=>x.choice),['show']);assert.match(app.panel.textContent,/Partial repair — not fully verified/);
+ assert.match(app.panel.textContent,/CodeQL still unverified/);assert.match(app.panel.textContent,/Reported fixed \(not verified\)/);
+ assert.match(app.panel.textContent,/full exact patch/);
+ const button=walk(app.panel).find(n=>n.tag==='button'&&n.textContent==='Approve and publish partial repair');
+ assert.ok(button);await button.events.click();assert.equal(calls[1].acknowledgePartial,true);assert.equal(calls[1].digest,'partial-digest');
 });
