@@ -44,7 +44,35 @@ function codexHasFindings(s){
  }catch{return true}
 }
 export const feedbackDigest=items=>hash(items.map(x=>x.key).sort());
-export function selectFeedback({repo,n,owner,threads,discussion,reviews}){
+// The Actions identity is shared across workflows. Only accept the exact
+// comment recorded by the trusted pull_request_target workflow in this repo.
+async function claudeComments(repo,n,discussion,read){
+ const verified=new Set();
+ const runs=new Map();
+ for(const c of discussion){
+  if(c.user?.login!=='github-actions[bot]'||c.user.type!=='Bot'||!Number.isSafeInteger(c.id))continue;
+  const match=c.body?.match(/^### Claude review · [a-f0-9]{40}\r?\n\r?\n<!-- claude-run:([1-9]\d{0,15}) -->\r?\n/);
+  if(!match)continue;
+  const body=signalBody(c.body.slice(match[0].length));
+  if(noise(body)||/^No actionable findings[.!]?$/i.test(body))continue;
+  const id=match[1],path='repos/'+repo+'/actions/runs/'+id;
+  if(!runs.has(id)){
+   if(runs.size>=10)continue;
+   runs.set(id,[]);
+   try{
+    const run=await read(path);
+    if(run.event!=='pull_request_target'||run.path!=='.github/workflows/claude-code-review.yml'||
+       run.conclusion!=='success'||run.repository?.full_name?.toLowerCase()!==repo.toLowerCase())continue;
+    const {jobs}=await read(path+'/jobs');
+    runs.set(id,jobs.filter(j=>j.conclusion==='success').map(j=>j.name));
+   }catch{continue} // Missing Actions access must not hide other reviewers.
+  }
+  const digest=createHash('sha256').update(c.body).digest('hex');
+  if(runs.get(id).includes('Claude receipt '+n+'/'+c.id+'/'+digest))verified.add(c);
+ }
+ return verified;
+}
+export function selectFeedback({repo,n,owner,threads,discussion,reviews,claude=new Set()}){
  owner=owner.toLowerCase();
  const author=c=>fold(c.author?.login||c.user?.login).toLowerCase();
  const trusted=c=>author(c)===owner||!!botAlias(author(c));
@@ -70,6 +98,10 @@ export function selectFeedback({repo,n,owner,threads,discussion,reviews}){
   add('thread',t.id,t.comments.nodes,{path:t.path,line:t.line??t.originalLine,outdated:t.isOutdated,canResolve:t.viewerCanResolve&& !t.comments.pageInfo?.hasNextPage},c=>trusted(c)||(codeql&&codeQLFinding(c,repo,n)));
  }
  for(const c of discussion){
+  if(claude.has(c)){
+   add('comment',String(c.id),[c],{},item=>claude.has(item));
+   continue;
+  }
   if(!trusted(c)||noise(c.body))continue;
   if(codexSummary(c.body)&&(!codexHasFindings(c.body)||botThreads.has(botAlias(author(c)))))continue;
   add('comment',String(c.id),[c]);
@@ -94,7 +126,8 @@ export async function loadFeedback(repo,n,{request=graph,rest=pages,user=api}={}
   cursor=connection.pageInfo.hasNextPage?connection.pageInfo.endCursor:null;
   if(connection.pageInfo.hasNextPage&&!cursor)throw Error('GitHub did not return the next review page.');
  }while(cursor);
- return selectFeedback({repo,n,owner:account.login,threads,discussion,reviews});
+ const claude=await claudeComments(repo,n,[...discussion].reverse(),user);
+ return selectFeedback({repo,n,owner:account.login,threads,discussion,reviews,claude});
 }
 export function reviewResults(items,rows,{hasChanges,paths=[],evidence=""}){
  const byKey=new Map();

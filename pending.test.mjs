@@ -16,7 +16,7 @@ function browser(){
 test('equivalent controls lock synchronously and survive stale results and navigation',async()=>{
  const {env,button}=browser(),calls=[];
  const {promise,resolve}=Promise.withResolvers();
- const request=async(path,body)=>{calls.push(body);return promise};
+ const request=async(path,body)=>{if(path==='/api/job-details')return {progress:{state:'running'}};calls.push(body);return promise};
  const tracker=pendingActions('board',request,assert.fail,()=>{},env);
  const key='org/project:issue-1:implement';
  const a=tracker.bind(button(),key),b=tracker.bind(button(),key),other=tracker.bind(button(),'other');
@@ -40,6 +40,7 @@ test('lost response checks receipts and exact job without resubmission',async()=
  let state='pending',job='prior';
  const tracker=pendingActions('health',async path=>{
   calls.push(path);
+  if(path==='/api/job-details')return {progress:{state:'running'}};
   if(path==='/api/action-status')return {state,job:'new'};
   throw Error('Timeout');
  },()=>{},()=>tracker.reconcile('org/project',item=>item.job===job),env);
@@ -47,7 +48,7 @@ test('lost response checks receipts and exact job without resubmission',async()=
  await tracker.poll();assert.ok(tracker.has('key'));
  state='accepted';await tracker.poll();assert.ok(tracker.has('key'));
  job='new';await tracker.poll();assert.ok(!tracker.has('key'));
- assert.deepEqual(calls,['/api/test-health/action','/api/action-status','/api/action-status']);
+ assert.deepEqual(calls,['/api/test-health/action','/api/action-status','/api/action-status','/api/job-details']);
 });
 test('definitive failure restores eligibility, announces retry and uses a fresh ID',async()=>{
  const {env}=browser(),ids=[],messages=[];
@@ -81,4 +82,32 @@ test('server distinguishes a timeout from an explicit rejection without repeatin
   assert.equal(receipts.status(input.operationId).state,expected);
   await assert.rejects(receipts.run(input,assert.fail),/Already submitted/);
  }
+});
+
+import {githubError} from './github.mjs';
+test('GitHub process termination retains uncertainty even without timeout text',async()=>{
+ for(const fields of [{killed:true},{signal:'SIGTERM'},{code:'ETIMEDOUT'},{code:1}]){
+  const receipts=actionReceipts(),input={operationId:crypto.randomUUID()};
+  const error=githubError({message:'Command failed',...fields});
+  await assert.rejects(receipts.run(input,async()=>{throw error}),/Command failed/);
+  assert.equal(receipts.status(input.operationId).state,fields.code===1?'failed':'uncertain');
+  assert.equal(!!error.uncertain,fields.code!==1);
+ }
+});
+for(const scope of ['board','health'])test(scope+' restores an accepted job outside recent history',async()=>{
+ const {env,button}=browser(),calls=[];
+ const original=pendingActions(scope,async()=>({run:{id:'archived'}}),assert.fail,()=>{},env);
+ await original.send('key',{repo:'demo/project'},'/api/action',{});
+ let state;
+ const restored=pendingActions(scope,async(path,body)=>{
+  calls.push([path,body]);
+  if(!state)throw Error('Unavailable');
+  return {progress:{state}};
+ },assert.fail,()=>restored.reconcile('demo/project',()=>false),env);
+ const control=restored.bind(button(),'key');
+ await restored.poll();assert.ok(control.disabled);
+ state='running';await restored.poll();assert.ok(control.disabled);
+ state=scope==='board'?'complete':'failed';await restored.poll();
+ assert.equal(control.disabled,false);
+ assert.deepEqual(calls,Array(3).fill(['/api/job-details',{id:'archived'}]));
 });

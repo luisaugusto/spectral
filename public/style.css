@@ -16,7 +16,7 @@ dialog{width:min(410px,calc(100vw - 30px));max-height:85vh;overflow:auto;backgro
 .dropdown-note{color:var(--muted);font-size:12px}
 .job-progress{font-size:12px;line-height:1.45;overflow-wrap:anywhere}
 
-dialog.review-dialog{width:min(920px,calc(100vw - 30px))}.review-diff{max-height:50vh;overflow:auto;padding:12px;background:var(--bg);border:1px solid var(--line);border-radius:8px;font-size:12px;line-height:1.45;white-space:pre;tab-size:4}
+ .partial-review-warning{border:1px solid #9b6557;border-radius:8px;padding:12px;background:#2c232b;margin:8px 0}.partial-review-warning p{white-space:pre-wrap;overflow-wrap:anywhere}dialog.review-dialog{width:min(920px,calc(100vw - 30px))}.review-diff{max-height:50vh;overflow:auto;padding:12px;background:var(--bg);border:1px solid var(--line);border-radius:8px;font-size:12px;line-height:1.45;white-space:pre;tab-size:4}
 
 .job-diagnostics{display:grid;grid-template-columns:minmax(100px,2fr) minmax(0,3fr);gap:7px 12px;border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:12px;line-height:1.4}.job-diagnostics dt{color:var(--muted)}.job-diagnostics dd{margin:0;overflow-wrap:anywhere}.job-detail .menu:empty,.job-detail .hint:empty{display:none}
 #notification-panel{position:fixed;inset:58px 28px auto auto;margin:0;width:min(380px,calc(100vw - 24px));max-height:75vh;overflow:auto;padding:12px;color:var(--ink);background:#261e33;border:1px solid #5a466e;border-radius:10px;box-shadow:0 12px 30px #100a1db3}

@@ -58,12 +58,24 @@ export function pendingActions(scope,request,notify,refresh,env=globalThis){
    notify('Outcome uncertain. Checking current state before allowing another attempt.',true);
   }
  }
+ // Finished jobs can fall outside both dashboard history windows.
+ const lookingUp=new WeakSet();
+ async function checkArchivedJob(key,item){
+  if(lookingUp.has(item))return;
+  lookingUp.add(item);
+  try{
+   const {progress}=await request('/api/job-details',{id:item.job});
+   if(entries.get(key)===item&&['complete','failed','canceled','discarded'].includes(progress?.state))finish(key);
+  }catch{/* Keep the guard until a later refresh confirms the job. */}
+  finally{lookingUp.delete(item)}
+ }
  // Unknown outcomes need a receipt check before an entity snapshot can release the guard.
  function reconcile(repo,reflected){
   let changed=false;
   for(const [key,item] of entries){
    if(item.repo!==repo||!item.confirming||(!item.accepted&&!item.absent))continue;
    if(reflected(item)){finish(key);changed=true}
+   else if(item.accepted&&item.job)void checkArchivedJob(key,item);
    else if(item.absent&&Date.now()-item.at>30000)failed(key,'No matching action was found.');
   }
   return changed;

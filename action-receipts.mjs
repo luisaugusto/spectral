@@ -16,7 +16,8 @@ export function actionReceipts(){
    records.set(id,{state:result.needsReview?'review':'accepted',job:result.run?.id,until});
    return result;
   }catch(error){
-   const uncertain=/timed? ?out|timeout|network|connection|socket|ECONN|fetch failed|unknown outcome|could not confirm|\b5\d\d\b/i.test(error.message);
+   const uncertain=error.uncertain||error.killed||error.signal||error.code==='ETIMEDOUT'||
+    /timed? ?out|timeout|network|connection|socket|ECONN|fetch failed|unknown outcome|could not confirm|\b5\d\d\b/i.test(error.message);
    records.set(id,{state:uncertain?'uncertain':'failed',until});
    if(uncertain)error.uncertain=true;
    throw error;
