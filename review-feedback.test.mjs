@@ -302,3 +302,176 @@ test('new PR receipts link just the unchanged owner comments backed by a publish
   assert.doesNotMatch(posts[0], /issuecomment-(?:2|3|4|5)/);
   assert.throws(() => publishedPRNumber(repo, 'https://github.com/other/project/pull/4'));
 });
+
+test('verified GitHub Advanced Security sources contribute only actionable native CodeQL findings', async () => {
+  const codeql = (id, overrides = {}) => {
+    const row = thread(
+      'codeql-' + id,
+      'github-advanced-security',
+      '## CodeQL / Incomplete multi-character sanitization\n\nThis string may still contain an unsafe token.\n\n[Show more details](https://github.com/' +
+        repo +
+        '/security/code-scanning/' +
+        id +
+        ')',
+    );
+    Object.assign(
+      row.comments.nodes[0],
+      {
+        author: { login: 'github-advanced-security', __typename: 'Bot', databaseId: 62310815 },
+        url: link + '#discussion_r' + id,
+      },
+      overrides,
+    );
+    return row;
+  };
+  const valid = codeql(9),
+    second = codeql(10, {
+      author: { login: 'github-advanced-security[bot]', __typename: 'Bot', databaseId: 62310815 },
+    });
+  const unrelated = codeql(11, {
+    author: { login: 'github-actions', __typename: 'Bot', databaseId: 62310815 },
+  });
+  const impostor = codeql(12, {
+    author: { login: 'github-advanced-security', __typename: 'User', databaseId: 62310815 },
+  });
+  const wrongId = codeql(13, {
+    author: { login: 'github-advanced-security', __typename: 'Bot', databaseId: 42 },
+  });
+  const missingId = codeql(14, { author: { login: 'github-advanced-security' } });
+  const noise = codeql(15, { body: 'No findings. Thanks!' });
+  const differentRepo = codeql(16, {
+    body: '## CodeQL / Finding\n\n[Show more details](https://github.com/other/project/security/code-scanning/16)',
+  });
+  const noDetails = codeql(17, { body: '## CodeQL / Please take an unrelated action' });
+  const suspiciousURL = codeql(18, { url: link + '#issuecomment-18' });
+  const resolved = codeql(19);
+  resolved.isResolved = true;
+  const generic = comment(20, 'github-advanced-security[bot]', 'CodeQL completed. Review the workflow.');
+  const summary = comment(21, 'github-advanced-security[bot]', valid.comments.nodes[0].body);
+  const selected = pick(
+    [
+      valid,
+      second,
+      valid,
+      unrelated,
+      impostor,
+      wrongId,
+      missingId,
+      noise,
+      differentRepo,
+      noDetails,
+      suspiciousURL,
+      resolved,
+    ],
+    [generic, summary],
+    [{ ...summary, state: 'COMMENTED' }],
+  );
+  assert.deepEqual(
+    selected.map((x) => [x.id, x.type, x.messages[0].author]),
+    [
+      ['codeql-9', 'thread', 'github-advanced-security[bot]'],
+      ['codeql-10', 'thread', 'github-advanced-security[bot]'],
+    ],
+  );
+  assert.equal(selected[0].url, link + '#discussion_r9');
+  assert.equal(selected[0].canResolve, true);
+  assert.equal(repairAction({ rollup: 'FAILURE' }, selected.length), 'fix-checks-comments');
+  assert.equal(repairAction({ rollup: 'SUCCESS' }, selected.length), 'fix-comments');
+  assert.equal(feedbackDigest(selected), feedbackDigest(pick([valid, second])));
+  await assert.rejects(
+    verifyFeedback(repo, n, selected, async () => pick([{ ...valid, isResolved: true }, second])),
+    /Nothing was pushed/,
+  );
+  const receipts = reviewResults(
+    selected,
+    [{ key: selected[0].key, status: 'fixed', paths: ['App.swift'], note: 'Claimed fix.' }],
+    { hasChanges: false, paths: [], evidence: '' },
+  );
+  assert.equal(receipts[0].status, 'left-open', 'no verified code change means no fixed receipt');
+  const posts = [],
+    resolves = [];
+  await publishFeedback(
+    { repo, pull: n, expectedHead: 'new', rows: receipts, evidence: '', commit: null },
+    {
+      readPR: async () => ({ state: 'OPEN', queued: false, sha: 'new' }),
+      load: async () => selected,
+      write: async (_r, _n, body) => posts.push(body),
+      request: async (...args) => resolves.push(args),
+    },
+  );
+  assert.equal(posts.length, 1);
+  assert.equal(resolves.length, 0, 'no automatic thread resolution without a published, verified fix');
+});
+test('loadFeedback fetches native bot type and ID for verified CodeQL comments', async () => {
+  const body =
+    '## CodeQL / Example\n\nFinding.\n\n[Show more details](https://github.com/' +
+    repo +
+    '/security/code-scanning/9)';
+  const t = thread('codeql-9', 'github-advanced-security', body);
+  Object.assign(t.comments.nodes[0], {
+    author: { login: 'github-advanced-security', __typename: 'Bot', databaseId: 62310815 },
+    url: link + '#discussion_r9',
+  });
+  let query;
+  const selected = await loadFeedback(repo, n, {
+    user: async () => ({ login: owner }),
+    rest: async () => [],
+    request: async (q) => {
+      query = q;
+      return {
+        repository: { pullRequest: { reviewThreads: { nodes: [t], pageInfo: { hasNextPage: false } } } },
+      };
+    },
+  });
+  assert.match(query, /author\{login __typename \.\.\. on Bot \{databaseId\}\}/);
+  assert.equal(selected.length, 1);
+  assert.equal(selected[0].messages[0].author, 'github-advanced-security[bot]');
+});
+
+test('Claude discussion feedback requires a successful workflow receipt for the exact PR, comment and body', async () => {
+  const { createHash } = await import('node:crypto');
+  const header = '### Claude review · ' + 'a'.repeat(40) + '\n\n<!-- claude-run:123 -->\n';
+  const finding = {
+    ...comment(91, 'github-actions[bot]', header + 'Check empty arrays.'),
+    user: { login: 'github-actions[bot]', type: 'Bot' },
+  };
+  const receipt = (c) => 'Claude receipt 4/' + c.id + '/' + createHash('sha256').update(c.body).digest('hex');
+  const run = {
+    event: 'pull_request_target',
+    path: '.github/workflows/claude-code-review.yml',
+    repository: { full_name: repo },
+    conclusion: 'success',
+  };
+  const load = (c = finding, metadata = run, name = receipt(finding)) =>
+    loadFeedback(repo, n, {
+      user: async (path) => {
+        if (path === 'user') return { login: owner };
+        if (path === 'repos/' + repo + '/actions/runs/123') return metadata;
+        if (path === 'repos/' + repo + '/actions/runs/123/jobs')
+          return { jobs: [{ name, conclusion: 'success' }] };
+        throw Error('Unavailable');
+      },
+      rest: async (path) => (path.includes('/issues/') ? [c] : []),
+      request: async () => ({ repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: {} } } } }),
+    });
+  assert.deepEqual(pick([], [finding]), []);
+  const items = await load();
+  assert.deepEqual(
+    items.map((i) => [i.type, i.id]),
+    [['comment', '91']],
+  );
+  assert.match(items[0].messages[0].body, /Check empty arrays/);
+  assert.deepEqual(await load({ ...finding, id: 92 }), []);
+  assert.deepEqual(await load({ ...finding, body: header + 'Edited.' }), []);
+  assert.deepEqual(await load(finding, run, receipt(finding).replace('4/', '5/')), []);
+  for (const change of [
+    { event: 'push' },
+    { path: 'other.yml' },
+    { conclusion: 'failure' },
+    { repository: { full_name: 'other/project' } },
+  ]) {
+    assert.deepEqual(await load(finding, { ...run, ...change }), []);
+  }
+  const clean = { ...finding, body: header + 'No actionable findings.' };
+  assert.deepEqual(await load(clean, run, receipt(clean)), []);
+});

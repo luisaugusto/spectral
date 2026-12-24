@@ -10,6 +10,7 @@ const github = process.env.SPECTRAL_JOB_REPO
       repo: process.env.SPECTRAL_JOB_REPO,
       issue: Number(process.env.SPECTRAL_JOB_ISSUE) || null,
       pull: Number(process.env.SPECTRAL_JOB_PR) || null,
+      head: process.env.SPECTRAL_JOB_HEAD,
     })
   : null;
 const checkout = /^\/tmp\/spectral-checkout(?:-[1-3])?$/.test(process.env.SPECTRAL_JOB_CHECKOUT || '')

@@ -4,6 +4,34 @@ import { api, comment, graph, pages, pr } from './github.mjs';
 import { redactGitHubText } from './github-read.mjs';
 
 const bots = new Set(['claude[bot]', 'chatgpt-codex-connector[bot]']);
+// GitHub GraphQL reports the CodeQL author's login without the REST [bot]
+// suffix. Match the verified GitHub Advanced Security Bot identity and accept
+// only its native inline CodeQL findings, not unrelated messages or summaries.
+const codeqlBot = 'github-advanced-security[bot]';
+const verifiedCodeQLBot = (c) =>
+  c.author?.__typename === 'Bot' &&
+  c.author.databaseId === 62310815 &&
+  ['github-advanced-security', codeqlBot].includes(fold(c.author.login).toLowerCase());
+function codeQLFinding(c, repo, n) {
+  if (!verifiedCodeQLBot(c) || !/^## CodeQL\s*\/\s+\S/.test(fold(c.body))) return false;
+  const anchor = safeLink(c.url, repo, n);
+  if (!anchor.startsWith('https://github.com/' + repo + '/pull/' + n + '#discussion_r')) return false;
+  const detail = fold(c.body).match(/\[Show more details\]\((https:\/\/[^\s)]+)\)/i)?.[1];
+  if (!detail) return false;
+  try {
+    const url = new URL(detail),
+      prefix = '/' + repo + '/security/code-scanning/';
+    return (
+      url.origin === 'https://github.com' &&
+      url.pathname.startsWith(prefix) &&
+      /^[1-9]\d*$/.test(url.pathname.slice(prefix.length)) &&
+      !url.search &&
+      !url.hash
+    );
+  } catch {
+    return false;
+  }
+}
 const botAlias = (a) => (bots.has(a) ? a : bots.has(a + '[bot]') ? a + '[bot]' : null);
 const marker = /^<!-- spectral-handled:([a-f0-9]{64}) -->$/gm;
 const heading = '### Spectral review feedback';
@@ -48,7 +76,49 @@ function codexHasFindings(s) {
   }
 }
 export const feedbackDigest = (items) => hash(items.map((x) => x.key).sort());
-export function selectFeedback({ repo, n, owner, threads, discussion, reviews }) {
+// The Actions identity is shared across workflows. Only accept the exact
+// comment recorded by the trusted pull_request_target workflow in this repo.
+async function claudeComments(repo, n, discussion, read) {
+  const verified = new Set();
+  const runs = new Map();
+  for (const c of discussion) {
+    if (c.user?.login !== 'github-actions[bot]' || c.user.type !== 'Bot' || !Number.isSafeInteger(c.id))
+      continue;
+    const match = c.body?.match(
+      /^### Claude review · [a-f0-9]{40}\r?\n\r?\n<!-- claude-run:([1-9]\d{0,15}) -->\r?\n/,
+    );
+    if (!match) continue;
+    const body = signalBody(c.body.slice(match[0].length));
+    if (noise(body) || /^No actionable findings[.!]?$/i.test(body)) continue;
+    const id = match[1],
+      path = 'repos/' + repo + '/actions/runs/' + id;
+    if (!runs.has(id)) {
+      if (runs.size >= 10) continue;
+      runs.set(id, []);
+      try {
+        const run = await read(path);
+        if (
+          run.event !== 'pull_request_target' ||
+          run.path !== '.github/workflows/claude-code-review.yml' ||
+          run.conclusion !== 'success' ||
+          run.repository?.full_name?.toLowerCase() !== repo.toLowerCase()
+        )
+          continue;
+        const { jobs } = await read(path + '/jobs');
+        runs.set(
+          id,
+          jobs.filter((j) => j.conclusion === 'success').map((j) => j.name),
+        );
+      } catch {
+        continue;
+      } // Missing Actions access must not hide other reviewers.
+    }
+    const digest = createHash('sha256').update(c.body).digest('hex');
+    if (runs.get(id).includes('Claude receipt ' + n + '/' + c.id + '/' + digest)) verified.add(c);
+  }
+  return verified;
+}
+export function selectFeedback({ repo, n, owner, threads, discussion, reviews, claude = new Set() }) {
   owner = owner.toLowerCase();
   const author = (c) => fold(c.author?.login || c.user?.login).toLowerCase();
   const trusted = (c) => author(c) === owner || !!botAlias(author(c));
@@ -57,9 +127,10 @@ export function selectFeedback({ repo, n, owner, threads, discussion, reviews })
       .filter((c) => author(c) === owner && fold(c.body).startsWith(heading + '\n'))
       .flatMap((c) => [...c.body.matchAll(marker)].map((m) => m[1])),
   );
-  const items = [];
-  const add = (type, id, comments, extra = {}) => {
-    const eligible = comments.filter(trusted);
+  const items = [],
+    seenKeys = new Set();
+  const add = (type, id, comments, extra = {}, eligibleComment = trusted) => {
+    const eligible = comments.filter(eligibleComment);
     if (!eligible.length || eligible.every((c) => noise(c.body))) return;
     const first = eligible.find((c) => !noise(c.body));
     const key = hash([
@@ -67,7 +138,8 @@ export function selectFeedback({ repo, n, owner, threads, discussion, reviews })
       id,
       comments.map((c) => [c.id, author(c), c.updatedAt ?? c.updated_at ?? null, c.body]),
     ]);
-    if (done.has(key)) return;
+    if (done.has(key) || seenKeys.has(key)) return;
+    seenKeys.add(key);
     items.push({
       key,
       type,
@@ -75,7 +147,7 @@ export function selectFeedback({ repo, n, owner, threads, discussion, reviews })
       url: safeLink(first.url || first.html_url, repo, n),
       ...extra,
       messages: eligible.map((c) => ({
-        author: author(c),
+        author: verifiedCodeQLBot(c) ? codeqlBot : author(c),
         body: redactGitHubText(signalBody(c.body)).slice(0, 4000),
       })),
     });
@@ -84,16 +156,27 @@ export function selectFeedback({ repo, n, owner, threads, discussion, reviews })
   for (const t of threads) {
     if (t.isResolved || !t.comments?.nodes?.length) continue;
     const root = t.comments.nodes[0];
-    if (!trusted(root)) continue;
+    const codeql = codeQLFinding(root, repo, n);
+    if (!trusted(root) && !codeql) continue;
     if (botAlias(author(root))) botThreads.add(botAlias(author(root)));
-    add('thread', t.id, t.comments.nodes, {
-      path: t.path,
-      line: t.line ?? t.originalLine,
-      outdated: t.isOutdated,
-      canResolve: t.viewerCanResolve && !t.comments.pageInfo?.hasNextPage,
-    });
+    add(
+      'thread',
+      t.id,
+      t.comments.nodes,
+      {
+        path: t.path,
+        line: t.line ?? t.originalLine,
+        outdated: t.isOutdated,
+        canResolve: t.viewerCanResolve && !t.comments.pageInfo?.hasNextPage,
+      },
+      (c) => trusted(c) || (codeql && codeQLFinding(c, repo, n)),
+    );
   }
   for (const c of discussion) {
+    if (claude.has(c)) {
+      add('comment', String(c.id), [c], {}, (item) => claude.has(item));
+      continue;
+    }
     if (!trusted(c) || noise(c.body)) continue;
     if (codexSummary(c.body) && (!codexHasFindings(c.body) || botThreads.has(botAlias(author(c))))) continue;
     add('comment', String(c.id), [c]);
@@ -123,7 +206,7 @@ export async function loadFeedback(repo, n, { request = graph, rest = pages, use
   let cursor;
   do {
     const result = await request(
-      `query($o:String!,$r:String!,$n:Int!,$cursor:String){repository(owner:$o,name:$r){pullRequest(number:$n){reviewThreads(first:35,after:$cursor){pageInfo{endCursor hasNextPage} nodes{id path line originalLine isResolved isOutdated viewerCanResolve comments(first:35){pageInfo{hasNextPage} nodes{id author{login} body url updatedAt}}}}}}}`,
+      `query($o:String!,$r:String!,$n:Int!,$cursor:String){repository(owner:$o,name:$r){pullRequest(number:$n){reviewThreads(first:35,after:$cursor){pageInfo{endCursor hasNextPage} nodes{id path line originalLine isResolved isOutdated viewerCanResolve comments(first:35){pageInfo{hasNextPage} nodes{id author{login __typename ... on Bot {databaseId}} body url updatedAt}}}}}}}`,
       { o, r, n, ...(cursor ? { cursor } : {}) },
     );
     const connection = result?.repository?.pullRequest?.reviewThreads;
@@ -133,7 +216,8 @@ export async function loadFeedback(repo, n, { request = graph, rest = pages, use
     if (connection.pageInfo.hasNextPage && !cursor)
       throw Error('GitHub did not return the next review page.');
   } while (cursor);
-  return selectFeedback({ repo, n, owner: account.login, threads, discussion, reviews });
+  const claude = await claudeComments(repo, n, [...discussion].reverse(), user);
+  return selectFeedback({ repo, n, owner: account.login, threads, discussion, reviews, claude });
 }
 export function reviewResults(items, rows, { hasChanges, paths = [], evidence = '' }) {
   const byKey = new Map();

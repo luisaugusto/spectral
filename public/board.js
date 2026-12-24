@@ -12,6 +12,7 @@ import {
   normalizeRepositorySelection,
   canPublishDraft,
   createWorkspaceRouter,
+  prActionVersion,
 } from './core.mjs';
 import { initTestHealth } from './health-dashboard.js';
 const el = (tag, cls, text) => {
@@ -219,7 +220,7 @@ async function reviewNote(j) {
   try {
     const review = await req('/api/review', { id: j.id, choice: 'show' });
     if (!dialog.open || $('dialog-title').textContent !== 'Review changes') return;
-    const { diff, digest, paths, target, repo, refreshed } = review;
+    const { diff, digest, paths, target, repo, refreshed, repair, includesBase, baseDiff, partial } = review;
     d.replaceChildren(
       el(
         'p',
@@ -227,15 +228,81 @@ async function reviewNote(j) {
         'Nothing has been pushed. Review the exact changes for ' + repo + ' → ' + target + '.',
       ),
     );
+    if (partial) {
+      const warning = el('div', 'partial-review-warning');
+      warning.append(
+        el('strong', 'error', 'Partial repair — not fully verified'),
+        el(
+          'p',
+          'dialog-note',
+          'The agent reported a blocked outcome. Review the saved changes, including the remaining unverified checks and findings. Publishing is optional and will not resolve review feedback or bypass GitHub checks.',
+        ),
+      );
+      if (partial.summary) warning.append(el('p', '', 'Agent report: ' + partial.summary));
+      if (partial.evidence)
+        warning.append(el('p', '', 'Validation / remaining blockers: ' + partial.evidence));
+      for (const finding of partial.findings || [])
+        warning.append(
+          el(
+            'p',
+            'hint',
+            (finding.path ? finding.path + ' · ' : '') +
+              'Reported ' +
+              String(finding.reported || 'unverified').replaceAll('-', ' ') +
+              ' (not verified): ' +
+              finding.note,
+          ),
+        );
+      d.append(warning);
+    }
     if (refreshed)
       d.append(
         el(
           'p',
           'dialog-note',
-          'Updated to the latest target branch. Review this diff and approve again. Prior checks ran on the earlier base.',
+          'Updated against the latest target branch. Review this diff and approve again. Prior checks ran on the earlier base.',
         ),
       );
-    d.append(el('p', 'hint', 'Needs review: ' + paths.join(', ')));
+    if (refreshed && repair && includesBase) {
+      d.append(
+        el(
+          'p',
+          'dialog-note',
+          'The exact branch update below includes upstream base changes as well as your saved repair. Upstream files are not new repair edits.',
+        ),
+      );
+      if (baseDiff !== null && baseDiff !== undefined) {
+        const details = el('details', '');
+        details.append(el('summary', '', 'PR content relative to the updated base (original PR + repair)'));
+        const scoped = el(
+          'pre',
+          'review-diff',
+          baseDiff || 'No remaining differences from the updated base.',
+        );
+        scoped.tabIndex = 0;
+        scoped.setAttribute('aria-label', 'PR content relative to latest base');
+        details.append(scoped);
+        d.append(details);
+      } else
+        d.append(
+          el(
+            'p',
+            'hint',
+            'The PR-content-only comparison is unavailable here. The full exact proposed branch update is shown below.',
+          ),
+        );
+    } else if (refreshed && repair)
+      d.append(
+        el(
+          'p',
+          'dialog-note',
+          'Original repair patch retained exactly. Its merge with the new base was checked without adding unrelated base changes.',
+        ),
+      );
+
+    if (paths.length) d.append(el('p', 'hint', 'Needs review: ' + paths.join(', ')));
+    if (refreshed && repair)
+      d.append(el('p', 'hint', 'Exact proposed update relative to the current PR head'));
     const patch = el('pre', 'review-diff', diff);
     patch.tabIndex = 0;
     patch.setAttribute('aria-label', 'Proposed Git diff');
@@ -254,6 +321,7 @@ async function reviewNote(j) {
           id: j.id,
           choice,
           digest: choice === 'approve' ? digest : undefined,
+          acknowledgePartial: choice === 'approve' && !!partial,
         });
         if (x.needsReview) {
           await reviewNote(j);
@@ -267,7 +335,11 @@ async function reviewNote(j) {
         publish.disabled = discard.disabled = false;
       }
     };
-    const publish = btn('Approve and publish', () => run('approve'), 'primary');
+    const publish = btn(
+      partial ? 'Approve and publish partial repair' : 'Approve and publish',
+      () => run('approve'),
+      'primary',
+    );
     const discard = btn('Discard saved changes', () => run('discard'), 'quiet');
     m.append(publish, discard);
     d.append(m, message);
@@ -559,8 +631,7 @@ function issueCard(r, i) {
 }
 // Cards are always keyed by repository + PR number; issue badges are optional.
 function prCard(r, p, { merged = false } = {}) {
-  const b = repoData(r),
-    card = el('article', 'card pr-card'),
+  const card = el('article', 'card pr-card'),
     st = pstatus(p);
   const linked = (p.linkedIssues || []).filter((i) => normalize(i.repo || r) === normalize(r));
   const running =
@@ -570,7 +641,13 @@ function prCard(r, p, { merged = false } = {}) {
     const top = el('div', 'card-top');
     top.append(el('span', 'repo-label', r), link('PR #' + p.number, p.url, 'number-link'));
     card.append(top);
-  } else card.append(cardTop(r, 'PR #' + p.number, p.url));
+  } else {
+    const menu = markTrigger(
+      btn('⋯', (e) => prMenu(e.currentTarget, r, p), 'compact', false, 'Pull request actions'),
+    );
+    menu.setAttribute('aria-label', 'Actions for ' + r + ' PR #' + p.number);
+    card.append(cardTop(r, 'PR #' + p.number, p.url, menu));
+  }
   const status = el('div', 'card-status');
   if (merged)
     status.append(
@@ -616,84 +693,23 @@ function prCard(r, p, { merged = false } = {}) {
     card.append(el('p', 'hint', 'Queue state not verified'));
     return card;
   }
-  const localIssue = related.find(
-    (i) =>
-      normalize(i.repo || r) === normalize(r) &&
-      b.issues.some((row) => row.number === i.number && row.state === 'open'),
-  );
-  const i = localIssue ? b.issues.find((row) => row.number === localIssue.number) : null;
-  const actions = el('div', 'actions pr-actions');
-  const add = (kind, disabled = false, digest) =>
-    actions.append(
+  if (running?.id) card.append(btn('View job', () => workNote(running), 'small'));
+  else if (last?.state === 'needs-review') {
+    if (last.partial) card.append(el('p', 'error', 'Partial repair · unverified'));
+    card.append(
       btn(
-        names[kind],
-        () => act(r, kind, i, p, undefined, digest),
-        'small',
-        !b.writable || errors.has(r) || disabled,
+        last.partial ? 'Review partial changes' : 'Review changes',
+        () => reviewNote(last),
+        'small primary',
       ),
     );
-  if (p.auto && b.supportsDisableAutoMerge) add('disable-auto');
-  if (p.draft) {
-    const held = [...(repoData(r)?.jobs || [])]
-      .reverse()
-      .find(
-        (j) =>
-          j.state === 'needs-review' && (j.pr === p.number || linked.some((i) => jobTouches(j, i.number))),
-      );
-    if (running?.id) actions.append(btn('View job', () => workNote(running), 'small'));
-    else if (held) actions.append(btn('Review changes', () => reviewNote(held), 'small primary'));
-    else
-      actions.append(
-        btn(
-          names['publish-draft'],
-          () => act(r, 'publish-draft', null, p),
-          'small primary',
-          !b.writable || errors.has(r) || !!running || !canPublishDraft(p),
-          'Mark ready for review. GitHub may run PR checks; Spectral will not merge or queue it.',
-        ),
-      );
-  } else {
-    if (running) {
-      if (running.id) actions.append(btn('View job', () => workNote(running), 'small'));
-      if (canEnableAutoMergeDuringRepair(p, b.auto, running)) add('ready');
-    } else if (last?.state === 'needs-review')
-      actions.append(btn('Review changes', () => reviewNote(last), 'small primary'));
-    else {
-      if (canQueue(p)) add('queue');
-      else if (!p.queueEnabled && st.merge) add('merge');
-      else if (canEnableAutoMerge(p, b.auto)) add('ready');
-      if (last?.state === 'failed')
-        card.append(el('p', 'error job-progress', 'Last repair failed: ' + last.note));
-      const disabled = !runnerReady(r) || (p.headRepo && normalize(p.headRepo) !== normalize(r));
-      const cacheKey = refKey(r, p.number) + ':' + p.sha;
-      const cached = feedbackCache.get(cacheKey);
-      if (reviewFeedback && b.writable && !disabled) {
-        const shouldFetch = !cached || (!cached.pending && Date.now() - cached.at > 30000);
-        if (cached?.result && !shouldFetch && !cached.pending) {
-          const { count = 0, digest } = cached.result;
-          const kind = repairAction(p, count);
-          if (kind) add(kind, false, digest);
-          if (count)
-            card.append(el('p', 'hint', count + ' unaddressed review item' + (count === 1 ? '' : 's')));
-        } else if (st.repair) add(st.repair, !!cached?.pending || shouldFetch);
-        if (cached?.error && !shouldFetch) card.append(el('p', 'hint', 'Could not load review feedback.'));
-        if (shouldFetch) {
-          feedbackCache.set(cacheKey, { pending: true, at: Date.now() });
-          req('/api/pr-feedback', { repo: r, issue: i?.number ?? null, pr: p.number }).then(
-            (result) => {
-              feedbackCache.set(cacheKey, { result, at: Date.now() });
-              if (!dialog.open && !menuOpen()) draw();
-            },
-            () => {
-              feedbackCache.set(cacheKey, { at: Date.now(), error: true });
-              if (!dialog.open && !menuOpen()) draw();
-            },
-          );
-        }
-      } else if (st.repair) add(st.repair, disabled);
-    }
-  }
-  if (actions.childElementCount) card.append(actions);
+  } else if (last?.partial && last.state === 'complete')
+    card.append(el('p', 'hint', 'Partial repair published · check remaining findings'));
+  const known = feedbackCache.get(refKey(r, p.number) + ':' + p.sha + ':' + p.updatedAt)?.result;
+  if (known?.count)
+    card.append(
+      el('p', 'hint', known.count + ' last known unaddressed review item' + (known.count === 1 ? '' : 's')),
+    );
   for (const check of (p.checks || [])
     .filter((x) =>
       ['FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED'].includes(x.conclusion || x.state),
@@ -707,6 +723,205 @@ function prCard(r, p, { merged = false } = {}) {
     card.append(row);
   }
   return card;
+}
+// Opening a PR menu is the only trigger for feedback reads. Redrawing cards,
+// refreshing boards, or switching tabs does not query review threads.
+function prMenu(anchor, r, p) {
+  const b = repoData(r),
+    st = pstatus(p),
+    related = p.linkedIssues || [],
+    linked = related.filter((i) => normalize(i.repo || r) === normalize(r));
+  const running =
+      jobFor(r, null, p) || activeJobs(r).find((j) => linked.some((i) => jobTouches(j, i.number))),
+    last = lastJob(r, null, p);
+  const cacheKey = refKey(r, p.number) + ':' + p.sha + ':' + p.updatedAt;
+  const local = related.find(
+    (i) =>
+      normalize(i.repo || r) === normalize(r) &&
+      b.issues.some((row) => row.number === i.number && row.state === 'open'),
+  );
+  const current = local ? b.issues.find((row) => row.number === local.number) : null;
+  const eligible = () =>
+    p.state === 'OPEN' &&
+    !p.draft &&
+    p.queued === false &&
+    !p.queue &&
+    !running &&
+    last?.state !== 'needs-review' &&
+    reviewFeedback &&
+    b.writable &&
+    !errors.has(r) &&
+    runnerReady(r) &&
+    (!p.headRepo || normalize(p.headRepo) === normalize(r));
+  const stillOpen = () => menuOpen() && menuAnchor === anchor;
+  const refresh = async () => {
+    if (!eligible()) return;
+    const old = feedbackCache.get(cacheKey);
+    if (old?.pending) return;
+    feedbackCache.set(cacheKey, { ...old, pending: true, next: Date.now() + 180000 });
+    if (stillOpen()) {
+      render(menuHeading(r + ' · PR #' + p.number));
+      placeMenu();
+    }
+    try {
+      const result = await req('/api/pr-feedback', {
+        repo: r,
+        issue: current?.number ?? null,
+        pr: p.number,
+        prVersion: prActionVersion(p),
+      });
+      feedbackCache.set(cacheKey, {
+        result: { ...old?.result, refreshBoard: false, boardStale: false, ...result },
+        next: result.stale ? result.retryAt || Date.now() : Date.now() + 180000,
+      });
+    } catch (e) {
+      const refreshBoard = e.message === 'Refresh the project board before loading review feedback.';
+      feedbackCache.set(cacheKey, {
+        result: { ...old?.result, stale: true, refreshBoard, error: e.message, retryAt: null },
+        error: e.message,
+        next: Date.now() + (refreshBoard ? 0 : 60000),
+      });
+    }
+    if (stillOpen()) {
+      render(menuHeading(r + ' · PR #' + p.number));
+      placeMenu();
+      (dropdown.querySelector('button:not(:disabled),a[href]') || dropdown).focus({ preventScroll: true });
+    } else if (!dialog.open && !menuOpen()) draw();
+  };
+  const render = (d) => {
+    d.append(link('Open PR on GitHub ↗', p.url));
+    if (p.state !== 'OPEN' || p.queued !== false || p.queue) {
+      d.append(el('p', 'hint', 'No actions while queue state is unverified or PR is queued.'));
+      return;
+    }
+    const localIssue = related.find(
+      (i) =>
+        normalize(i.repo || r) === normalize(r) &&
+        b.issues.some((row) => row.number === i.number && row.state === 'open'),
+    );
+    const i = localIssue ? b.issues.find((row) => row.number === localIssue.number) : null;
+    const menuResult = feedbackCache.get(cacheKey)?.result;
+    const requiresBoardRefresh = !!(menuResult?.refreshBoard || menuResult?.boardStale);
+    const actions = el('div', 'menu');
+    const add = (kind, disabled = false, digest) =>
+      actions.append(
+        btn(
+          names[kind],
+          () => act(r, kind, i, p, undefined, digest),
+          '',
+          !b.writable || errors.has(r) || requiresBoardRefresh || disabled,
+        ),
+      );
+    if (p.auto && b.supportsDisableAutoMerge) add('disable-auto');
+    if (p.draft) {
+      const held = [...(repoData(r)?.jobs || [])]
+        .reverse()
+        .find(
+          (j) =>
+            j.state === 'needs-review' && (j.pr === p.number || linked.some((i) => jobTouches(j, i.number))),
+        );
+      if (running?.id) actions.append(btn('View job', () => workNote(running), 'small'));
+      else if (held)
+        actions.append(
+          btn(
+            held.partial ? 'Review partial changes' : 'Review changes',
+            () => reviewNote(held),
+            'small primary',
+          ),
+        );
+      else
+        actions.append(
+          btn(
+            names['publish-draft'],
+            () => act(r, 'publish-draft', null, p),
+            'small primary',
+            !b.writable || errors.has(r) || !!running || !canPublishDraft(p),
+            'Mark ready for review. GitHub may run PR checks; Spectral will not merge or queue it.',
+          ),
+        );
+    } else {
+      if (running) {
+        if (running.id) actions.append(btn('View job', () => workNote(running), 'small'));
+        if (canEnableAutoMergeDuringRepair(p, b.auto, running)) add('ready');
+      } else if (last?.state === 'needs-review')
+        actions.append(
+          btn(
+            last.partial ? 'Review partial changes' : 'Review changes',
+            () => reviewNote(last),
+            'small primary',
+          ),
+        );
+      else {
+        if (canQueue(p)) add('queue');
+        else if (!p.queueEnabled && st.merge) add('merge');
+        else if (canEnableAutoMerge(p, b.auto)) add('ready');
+        if (last?.state === 'failed')
+          actions.append(el('p', 'error job-progress', 'Last repair failed: ' + last.note));
+        const disabled = !runnerReady(r) || (p.headRepo && normalize(p.headRepo) !== normalize(r));
+        if (reviewFeedback && b.writable && !disabled) {
+          const cached = feedbackCache.get(cacheKey),
+            result = cached?.result;
+          if (result && Number.isInteger(result.count)) {
+            const kind = repairAction(p, result.count);
+            if (kind) add(kind, !!result.stale || !!cached.pending, result.digest);
+            if (result.count)
+              actions.append(
+                el(
+                  'p',
+                  'hint',
+                  result.count +
+                    ' unaddressed review item' +
+                    (result.count === 1 ? '' : 's') +
+                    (result.stale ? ' · last known' : ''),
+                ),
+              );
+          } else if (st.repair) add(st.repair, true);
+          if (cached?.pending) actions.append(el('p', 'hint', 'Loading review feedback…'));
+          if (result?.stale || cached?.error)
+            actions.append(
+              el('p', 'hint', result?.error || cached.error || 'Review feedback stale. Refresh pending.'),
+            );
+          if (result?.retryAt)
+            actions.append(el('p', 'hint', 'Retry after ' + new Date(result.retryAt).toLocaleTimeString()));
+          if (cached && !cached.pending && (cached.error || result?.stale)) {
+            if (result?.refreshBoard)
+              actions.append(
+                btn(
+                  'Refresh project board',
+                  () => {
+                    feedbackCache.delete(cacheKey);
+                    closeMenu(true);
+                    void load();
+                  },
+                  'quiet',
+                ),
+              );
+            else
+              actions.append(
+                btn(
+                  'Retry review feedback',
+                  refresh,
+                  'quiet',
+                  !!errors.get(r) || Date.now() < (result?.retryAt || cached.next || 0),
+                ),
+              );
+          }
+        } else if (st.repair) add(st.repair, disabled);
+      }
+    }
+    if (actions.childElementCount) d.append(actions);
+  };
+  const wasOpen = stillOpen();
+  showMenu(anchor, r + ' · PR #' + p.number, render);
+  if (!wasOpen && stillOpen() && eligible()) {
+    const cached = feedbackCache.get(cacheKey);
+    if (
+      !cached?.pending &&
+      (!cached?.result?.retryAt || Date.now() >= cached.result.retryAt) &&
+      (!cached?.error || Date.now() >= cached.next)
+    )
+      void refresh();
+  }
 }
 function drawRepoPicker() {
   const chips = $('repo-chips');
@@ -784,7 +999,9 @@ function draw() {
   const q = $('search').value.trim().toLowerCase(),
     scroll = board.scrollLeft;
   const { result, blocked } = visibleRows(q);
-  const visibleKeys = new Set(result[2].map(({ r, p }) => refKey(r, p.number) + ':' + p.sha));
+  const visibleKeys = new Set(
+    result[2].map(({ r, p }) => refKey(r, p.number) + ':' + p.sha + ':' + p.updatedAt),
+  );
   for (const k of feedbackCache.keys()) if (!visibleKeys.has(k)) feedbackCache.delete(k);
   board.replaceChildren();
   drawRepoPicker();
@@ -1059,7 +1276,17 @@ async function load(force = false) {
       if (value.status === 'fulfilled') {
         if (JSON.stringify(boards.get(r)) !== JSON.stringify(value.value) || errors.has(r)) changed = true;
         boards.set(r, value.value);
-        errors.delete(r);
+        if (value.value.refresh?.stale) {
+          const info = value.value.refresh;
+          errors.set(
+            r,
+            'Showing last known data from ' +
+              new Date(info.asOf).toLocaleTimeString() +
+              '. ' +
+              (info.error || 'Refresh delayed.') +
+              (info.retryAt ? ' Retry after ' + new Date(info.retryAt).toLocaleTimeString() + '.' : ''),
+          );
+        } else errors.delete(r);
       } else {
         if (errors.get(r) !== value.reason.message) changed = true;
         errors.set(r, value.reason.message);
@@ -1293,7 +1520,7 @@ $('test-tab').addEventListener('click', () => openTab(false));
     });
     workspaceRouter.start();
     void pollNotifications();
-    setInterval(pollNotifications, 12500);
+    setInterval(pollNotifications, 60000);
     await load();
     req('/api/repos')
       .then((x) => {
@@ -1304,10 +1531,10 @@ $('test-tab').addEventListener('click', () => openTab(false));
     setInterval(() => {
       if (!dialog.open && !menuOpen() && !document.hidden) {
         void flushSelectionSave();
-        if ([...feedbackCache.values()].some((x) => !x.pending && Date.now() - x.at > 30000)) draw();
+        if ($('project-management').hidden) return;
         void load();
       }
-    }, 6500);
+    }, 10000);
   } catch (e) {
     const fallback = normalizeRepositorySelection(readJSON(selectionKey));
     if (fallback !== null) applyRepoSelection(fallback, { refresh: false });

@@ -15,7 +15,12 @@ export function recordJobNotification(feed, job, previous, at) {
     feed,
     {
       kind: 'job',
-      title: outcomes[job.state],
+      title:
+        job.state === 'needs-review' && job.review?.partial
+          ? 'Partial repair ready for review'
+          : job.state === 'complete' && job.partialPublished
+            ? 'Partial repair published'
+            : outcomes[job.state],
       issue: job.issue,
       ...(job.issues?.length > 1 ? { issues: job.issues } : {}),
       pr: job.pr ?? null,

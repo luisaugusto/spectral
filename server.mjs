@@ -17,6 +17,7 @@ import {
   enableAutoMergeOnly,
   publishDraftPR,
   closeCompletedIssue,
+  githubCooldown,
 } from './github.mjs';
 import {
   JOBS,
@@ -38,7 +39,10 @@ import {
   batchKinds,
   batchIssueNumbers,
   commonBatchActions,
+  prActionVersion,
 } from './core.mjs';
+import { createDashboardCache } from './dashboard-cache.mjs';
+import { publicHttpError } from './http-errors.mjs';
 import { loadFeedback, feedbackDigest } from './review-feedback.mjs';
 import { sample } from './demo.mjs';
 import { publishScreenshots } from './screenshot-delivery.mjs';
@@ -67,7 +71,8 @@ const file = path.join(dir, 'state.json'),
   );
 let db = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : { demo: sample(), jobs: [] };
 const token = randomUUID();
-const cached = new Map(),
+const cached = createDashboardCache({ ttl: 120000, cooldown: githubCooldown }),
+  feedbackCached = createDashboardCache({ ttl: 180000, cooldown: githubCooldown }),
   active = new Map(),
   gates = new Set();
 function save() {
@@ -206,9 +211,13 @@ function publicProgress(j) {
       j.state === 'running' || j.state === 'publishing'
         ? j.note
         : j.state === 'needs-review'
-          ? 'Ready for review'
+          ? j.review?.partial
+            ? 'Partial repair ready for review'
+            : 'Ready for review'
           : j.state === 'complete'
-            ? 'Completed'
+            ? j.partialPublished
+              ? 'Partial repair published'
+              : 'Completed'
             : j.state === 'failed'
               ? 'Failed'
               : j.state === 'canceled'
@@ -229,7 +238,7 @@ function publicProgress(j) {
     shots: j.shots || [],
   };
 }
-async function getBoard(repo, closed, force = false) {
+async function getBoard(repo, closed) {
   if (isDemo(repo)) {
     // Legacy demo files stored PRs under issue cards; derive the new board without losing them.
     const b = db.demo,
@@ -254,18 +263,23 @@ async function getBoard(repo, closed, force = false) {
         .slice(0, 10),
     };
   }
-  const k = repo + ':' + closed;
-  if (force || !cached.has(k) || Date.now() - cached.get(k).time > 22000) {
-    const v = { time: Date.now(), promise: board(repo, closed) };
-    cached.set(k, v);
-    try {
-      return await v.promise;
-    } catch (e) {
-      if (cached.get(k) === v) cached.delete(k);
-      throw e;
-    }
+  // Action and approval checks always fetch from GitHub directly.
+  return board(repo, closed);
+}
+const readBoardSnapshot = (repo, closed = true, force = false) =>
+  cached.read(repo + ':' + closed, () => board(repo, closed), { force: force && githubCooldown() === 0 });
+async function boardSnapshot(repo, closed, force) {
+  if (isDemo(repo)) return decorate(await getBoard(repo, closed));
+  const result = await readBoardSnapshot(repo, closed, force);
+  if (!result.value) {
+    const error = Error('GitHub board is unavailable.');
+    error.retryAt = result.retryAt;
+    throw error;
   }
-  return cached.get(k).promise;
+  return {
+    ...decorate(result.value),
+    refresh: { stale: result.stale, asOf: result.asOf, retryAt: result.retryAt, error: result.error },
+  };
 }
 const notificationFetches = new Map();
 const notificationFeed = (repo) => ((db.notifications ??= {})[repo] ??= { seq: 0, events: [] });
@@ -276,7 +290,7 @@ async function refreshIssueNotifications(repo) {
     return;
   }
   const existing = notificationFetches.get(repo);
-  if (existing && (existing.pending || Date.now() - existing.time < 30000)) return existing.promise;
+  if (existing && (existing.pending || Date.now() - existing.time < 120000)) return existing.promise;
   const entry = { time: Date.now(), pending: true };
   entry.promise = pages(`repos/${repo}/issues?state=all&per_page=100`)
     .then((issues) => {
@@ -291,7 +305,8 @@ async function refreshIssueNotifications(repo) {
   return entry.promise;
 }
 const flush = (repo) => {
-  for (const k of cached.keys()) if (k.startsWith(repo + ':')) cached.delete(k);
+  cached.invalidate(repo + ':');
+  feedbackCached.invalidate(repo + ':');
 };
 const describeJob = ({
   issue,
@@ -309,6 +324,8 @@ const describeJob = ({
   health,
   openedIssue,
   openedPR,
+  review,
+  partialPublished,
 }) => ({
   issue,
   issues,
@@ -322,6 +339,7 @@ const describeJob = ({
   phase,
   runner,
   stage,
+  partial: !!review?.partial || !!partialPublished,
   health: health
     ? {
         testId: health.selectedTest?.id,
@@ -511,6 +529,9 @@ async function finish(j, ctx, controller) {
     j.state = result?.review ? 'needs-review' : 'complete';
     if (result?.review) j.review = result.review;
     j.note = result?.note || 'Complete. GitHub checks may still be running.';
+    // Save review metadata before removing the remote session, including a
+    // partial repair. On restart recovery can finish cleanup, not lose the diff.
+    if (result?.review) save();
   } catch (e) {
     j.state = controller.signal.aborted ? 'canceled' : 'failed';
     rememberFailure(j, e);
@@ -585,7 +606,7 @@ async function action(x) {
   try {
     const demo = isDemo(repo);
     if (demo) await refreshIssueNotifications(repo);
-    const b = await getBoard(repo, false, !demo);
+    const b = await getBoard(repo, false);
     const i = n == null ? null : b.issues.find((i) => i.number === n && i.state === 'open');
     if (!pnum && !i) throw Error('Issue is no longer open.');
     const p = pnum ? b.pullRequests.find((p) => p.number === pnum && p.state === 'OPEN') : null;
@@ -735,12 +756,12 @@ async function action(x) {
           (!demo && (actual.queued !== false || actual.headRepo?.toLowerCase() !== repo.toLowerCase()))
         )
           throw Error('That repair is not available for this PR.');
-        if (includesFeedback(kind) && !demo) {
+        if (!demo) {
           feedback = await loadFeedback(repo, pnum);
-          if (!feedback.length || feedbackDigest(feedback) !== x.feedback)
+          if ((includesFeedback(kind) || x.feedback !== undefined) && feedbackDigest(feedback) !== x.feedback)
             throw Error('PR feedback changed. Reopen the PR menu and try again.');
         }
-        const count = includesFeedback(kind) ? (demo ? actual.feedbackCount : feedback.length) : 0;
+        const count = demo ? (includesFeedback(kind) ? actual.feedbackCount : 0) : feedback.length;
         if (repairAction(actual, count) !== kind)
           throw Error('The PR status changed. Reopen the PR menu and try again.');
       }
@@ -799,7 +820,7 @@ async function batchAction({ repo, issues, kind }) {
     throw Error('Another action is already being checked for one of these issues.');
   keys.forEach((k) => gates.add(k));
   try {
-    const b = await getBoard(repo, false, !demo);
+    const b = await getBoard(repo, false);
     const items = numbers.map((n) => b.issues.find((i) => i.number === n));
     if (items.some((i) => !i || i.state !== 'open'))
       throw Error('One of the selected issues is no longer open. No changes were made.');
@@ -823,7 +844,7 @@ async function batchAction({ repo, issues, kind }) {
             throw Error('GitHub did not confirm Todo.');
           moved.push(n);
         } catch (e) {
-          failed.push({ issue: n, error: fail(e) });
+          failed.push({ issue: n, error: publicHttpError(e) });
         }
       }
       if (demo) await refreshIssueNotifications(repo);
@@ -941,7 +962,7 @@ async function startHealthAction(input) {
     gates.delete(key);
   }
 }
-async function reviewAction({ id, choice, digest }) {
+async function reviewAction({ id, choice, digest, acknowledgePartial }) {
   const j = db.jobs.find((x) => x.id === id);
   if (
     !j ||
@@ -976,6 +997,8 @@ async function reviewAction({ id, choice, digest }) {
   }
   if (typeof digest !== 'string' || digest !== j.review.digest)
     throw Error('Open the saved diff before approving.');
+  if (j.review.partial && acknowledgePartial !== true)
+    throw Error('Confirm that the partial repair has unverified checks or findings before publishing.');
   for (const k of keys) gates.add(k);
   const controller = new AbortController();
   active.set(id, controller);
@@ -984,7 +1007,7 @@ async function reviewAction({ id, choice, digest }) {
   j.note = 'Publishing the approved diff…';
   save();
   try {
-    const result = await approveReview(j, dir, digest, controller.signal);
+    const result = await approveReview(j, dir, digest, controller.signal, { acknowledgePartial });
     if (result.review) {
       j.state = 'needs-review';
       j.review = result.review;
@@ -993,6 +1016,7 @@ async function reviewAction({ id, choice, digest }) {
       return { ok: true, needsReview: true, note: j.note };
     }
     j.state = 'complete';
+    if (result.partialPublished) j.partialPublished = true;
     if (result.openedPR) j.openedPR = result.openedPR;
     j.note = result.note + (result.opened ? await markBatchInReview(j) : '');
     delete j.review;
@@ -1169,8 +1193,37 @@ const listener = http.createServer(async (req, res) => {
         (input.issue != null && (!Number.isSafeInteger(input.issue) || input.issue < 1))
       )
         throw Error('Choose a pull request.');
-      if (!isDemo(repo) && !(await hasWrite(repo))) return out(200, { count: 0 });
-      const b = await getBoard(repo, false);
+      // Use the same presentation snapshot as the dashboard. Menu-driven
+      // recovery joins an in-flight refresh or refreshes this repository once
+      // when its snapshot was invalidated; it never queries every open PR.
+      if (
+        input.prVersion !== undefined &&
+        (typeof input.prVersion !== 'string' || input.prVersion.length > 3000)
+      )
+        throw Error('Choose a pull request.');
+      const changed = () =>
+        out(200, {
+          stale: true,
+          refreshBoard: true,
+          retryAt: null,
+          error: 'PR or local job status changed. Refresh the project board before choosing an action.',
+        });
+      let b, snapshot;
+      if (isDemo(repo)) b = await getBoard(repo, false);
+      else {
+        if (!isLive(repo)) return changed();
+        snapshot = await readBoardSnapshot(repo);
+        if (snapshot.stale || !snapshot.value)
+          return out(200, {
+            stale: true,
+            boardStale: true,
+            asOf: snapshot.asOf,
+            retryAt: snapshot.retryAt,
+            error: snapshot.error || 'GitHub board is unavailable.',
+          });
+        b = snapshot.value;
+        if (b.canWrite !== true) return changed();
+      }
       const p = b.pullRequests.find(
         (p) =>
           p.number === input.pr &&
@@ -1178,15 +1231,63 @@ const listener = http.createServer(async (req, res) => {
           (input.issue == null ||
             p.linkedIssues.some((row) => sameRepo(row.repo, repo) && row.number === input.issue)),
       );
-      if (!p || p.draft || p.queued || p.queue) return out(200, { count: 0 });
-      if (isDemo(repo)) return out(200, { count: p.feedbackCount || 0 });
+      if (isDemo(repo))
+        return out(200, { count: !p || p.draft || p.queued || p.queue ? 0 : p.feedbackCount || 0 });
+      if (
+        !p ||
+        p.draft ||
+        p.queued !== false ||
+        p.queue ||
+        (input.prVersion !== undefined && input.prVersion !== prActionVersion(p))
+      )
+        return changed();
       if (
         p.headRepo?.toLowerCase() !== repo ||
         new URL(p.url).pathname.toLowerCase().split('/pull/')[0] !== '/' + repo
       )
-        return out(200, { count: 0 });
-      const items = await loadFeedback(repo, p.number);
-      return out(200, { count: items.length, digest: feedbackDigest(items) });
+        return changed();
+      const linked = (p.linkedIssues || []).filter((i) => sameRepo(i.repo, repo));
+      const unavailable = () =>
+        busy(repo, input.issue, p.number) ||
+        linked.some((i) => busy(repo, i.number, p.number)) ||
+        db.jobs.some(
+          (j) =>
+            sameRepo(j.repo, repo) &&
+            j.state === 'needs-review' &&
+            (j.pr === p.number || jobTouches(j, input.issue) || linked.some((i) => jobTouches(j, i.number))),
+        );
+      if (unavailable()) return changed();
+      const result = await feedbackCached.read(
+        repo + ':' + p.number,
+        async () => {
+          if (!(await hasWrite(repo)))
+            throw Error('GitHub did not confirm write access for review feedback.');
+          const items = await loadFeedback(repo, p.number);
+          return { count: items.length, digest: feedbackDigest(items) };
+        },
+        { revision: p.sha + ':' + p.updatedAt },
+      );
+      if (unavailable()) return changed();
+      if (!cached.isCurrent(repo + ':true', snapshot))
+        return out(200, {
+          ...result.value,
+          stale: true,
+          boardStale: true,
+          refreshBoard: false,
+          asOf: result.asOf,
+          retryAt: result.retryAt,
+          error:
+            result.error || 'Repository changed during review feedback refresh. Retry to load current data.',
+        });
+      return out(200, {
+        ...result.value,
+        stale: result.stale,
+        boardStale: false,
+        refreshBoard: false,
+        asOf: result.asOf,
+        retryAt: result.retryAt,
+        error: result.error,
+      });
     }
     if (req.method === 'POST' && u.pathname === '/api/notifications') {
       const input = await body(req),
@@ -1203,12 +1304,10 @@ const listener = http.createServer(async (req, res) => {
       if (!validRepo(repo)) throw Error('Enter owner/repository.');
       return out(
         200,
-        decorate(
-          await getBoard(
-            repo.toLowerCase(),
-            u.searchParams.get('closed') !== '0',
-            u.searchParams.get('fresh') === '1',
-          ),
+        await boardSnapshot(
+          repo.toLowerCase(),
+          u.searchParams.get('closed') !== '0',
+          u.searchParams.get('fresh') === '1',
         ),
       );
     }
@@ -1241,8 +1340,7 @@ const listener = http.createServer(async (req, res) => {
     }
     return out(404, { error: 'Not found.' });
   } catch (e) {
-    console.error('Request handling failed:', e?.stack || e);
-    if (!res.headersSent) out(400, { error: 'Request failed.' });
+    if (!res.headersSent) out(400, { error: publicHttpError(e) });
     else res.destroy();
   }
 });

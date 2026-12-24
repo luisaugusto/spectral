@@ -329,6 +329,9 @@ test('ranked detail filters tests and submits exact run attempt, scope and case 
   assert.equal(warningAction.payload.scope, 'queue');
   button(root, 'Details →').fire('click');
   await settle();
+  assert.ok(
+    walk(root).some((n) => n.href === 'https://github.com/example/project/actions/runs/101/attempts/2'),
+  );
   assert.ok(contains(root, 'Timing breakdown'));
   assert.ok(contains(root, 'UI tests'));
   assert.ok(contains(root, 'Exit 65'));
@@ -610,10 +613,14 @@ test('recent jobs appear newest first and older actionable jobs remain accessibl
     state: id === 0 ? 'running' : id === 13 ? 'needs-review' : 'complete',
     note: 'Activity ' + id + '!',
   }));
+  jobs[12].openedIssue = { number: 42 };
+  jobs[11].openedPR = { number: 43 };
   const { c, root } = setup({ jobs });
   await c.refresh();
   await settle();
   assert.ok(button(root, 'Review changes'));
+  assert.ok(walk(root).some((n) => n.href === 'https://github.com/example/project/issues/42'));
+  assert.ok(walk(root).some((n) => n.href === 'https://github.com/example/project/pull/43'));
   assert.ok(contains(root, 'Activity 0!'));
   assert.ok(!contains(root, 'Activity 1!'));
   assert.ok(root.textContent.indexOf('Activity 13!') < root.textContent.indexOf('Activity 12!'));

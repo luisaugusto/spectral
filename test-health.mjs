@@ -1,12 +1,10 @@
 // Read-only GitHub Actions test report ingestion and local, deterministic analytics.
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { cmd } from './github.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { inflateRawSync } from 'node:zlib';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
-const exec = promisify(execFile);
 const MAX_ZIP = 30 * 1024 * 1024,
   MAX_FILE = 16 * 1024 * 1024,
   MAX_UNPACK = 64 * 1024 * 1024;
@@ -660,7 +658,7 @@ export function parseReportArchive(bytes, _meta = {}) {
 // Default GitHub client: all access is read-only, authenticated by the user's
 // existing gh CLI. Bounded responses; no untrusted shell interpolation.
 async function ghRead(args, signal, binary = false) {
-  const { stdout } = await exec(
+  const stdout = await cmd(
     'gh',
     ['api', '--hostname', 'github.com', '--method', 'GET', '-H', 'X-GitHub-Api-Version: 2022-11-28', ...args],
     {

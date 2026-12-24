@@ -675,3 +675,208 @@ test('attributes new commits to the verified GitHub account, not a global alias'
   for (const account of [null, { id: 0, login: 'spectral' }, { id: 1, login: 'broken\nemail' }])
     assert.throws(() => commitIdentity(account), /verify/);
 });
+
+test('saved PR refresh preserves linear repair exactly, verifies forward base and fails closed on overlap or stale head', async (t) => {
+  const { refreshRepairReview, diffDigest } = await import('./worker.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'spectral-linear-refresh-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const raw = (...args) =>
+    cmd('git', [
+      '-C',
+      dir,
+      '-c',
+      'commit.gpgsign=false',
+      '-c',
+      'user.email=test@example.com',
+      '-c',
+      'user.name=Test',
+      ...args,
+    ]);
+  const log = [];
+  const git = async (...args) => {
+    log.push(args[0]);
+    if (args[0] === 'fetch') return '';
+    if (args[0] === 'push') assert.fail('Refresh cannot push');
+    return raw(...args);
+  };
+  const save = async (msg) => {
+    await raw('add', '-A');
+    await raw('commit', '-m', msg);
+    return (await raw('rev-parse', 'HEAD')).trim();
+  };
+  await raw('init', '-b', 'main');
+  const attr = join(dir, '.gitattributes');
+  writeFileSync(attr, '*.txt text\n');
+  const base = await save('base');
+  await raw('switch', '-c', 'pr');
+  writeFileSync(join(dir, 'pr.txt'), 'PR content\n');
+  const head = await save('PR');
+  writeFileSync(attr, '*.txt -text\n');
+  const commit = await save('repair');
+  const diff = await raw(
+    'diff',
+    '--no-ext-diff',
+    '--no-textconv',
+    '--binary',
+    '--full-index',
+    '--no-renames',
+    '--no-color',
+    head,
+    commit,
+  );
+  const r = {
+    repo: 'org/test',
+    issue: null,
+    pull: 3,
+    head,
+    base,
+    baseRef: 'main',
+    target: 'pr',
+    commit,
+    reviewPaths: ['.gitattributes'],
+    evidence: 'Original checks passed.',
+  };
+  r.digest = diffDigest(r, diff);
+  await raw('switch', 'main');
+  writeFileSync(join(dir, 'upstream.txt'), 'upstream\n');
+  const next = await save('forward base');
+  let checked = false;
+  const fresh = await refreshRepairReview(r, diff, git, next, {
+    verify: async (candidate) => {
+      assert.equal(candidate.head, head);
+      assert.equal(candidate.base, next);
+      checked = true;
+    },
+  });
+  assert.ok(checked);
+  assert.equal(fresh.commit, commit);
+  assert.equal(fresh.head, head);
+  assert.equal(fresh.base, next);
+  assert.notEqual(fresh.digest, r.digest);
+  assert.equal(
+    await raw(
+      'diff',
+      '--no-ext-diff',
+      '--no-textconv',
+      '--binary',
+      '--full-index',
+      '--no-renames',
+      '--no-color',
+      head,
+      fresh.commit,
+    ),
+    diff,
+  );
+  assert.deepEqual(fresh.reviewPaths, r.reviewPaths);
+  assert.match(fresh.evidence, /earlier base/);
+  assert.equal(r.base, base);
+  await assert.rejects(
+    refreshRepairReview(r, diff, git, next, {
+      verify: async () => {
+        throw Error('The PR source branch changed.');
+      },
+    }),
+    /source branch changed/,
+  );
+  assert.equal(r.commit, commit);
+  await raw('read-tree', next);
+  writeFileSync(attr, '*.txt binary\n');
+  const overlap = await save('overlapping base');
+  await assert.rejects(
+    refreshRepairReview(r, diff, git, overlap, {
+      verify: () => assert.fail('overlap must not reach publish'),
+    }),
+    /overlap.*original diff is still available/,
+  );
+  await raw('switch', '--detach', head);
+  writeFileSync(join(dir, 'rewrite.txt'), 'rewrite\n');
+  const rewrite = await save('alternate history');
+  // Because this still descends from old base, use the prior refreshed base
+  // as the pinned base to establish a genuine non-forward rewrite.
+  await assert.rejects(
+    refreshRepairReview(fresh, diff, git, rewrite, { verify: () => assert.fail() }),
+    /rewritten/,
+  );
+  assert.equal(await raw('show', commit + ':.gitattributes'), '*.txt -text\n');
+  assert.ok(!log.includes('push'));
+});
+
+test('merged PR refresh rejects an auto-merge whose reversed base delta does not restore the original saved candidate', async (t) => {
+  const { refreshRepairReview, diffDigest } = await import('./worker.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'spectral-roundtrip-refresh-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const raw = (...args) =>
+    cmd('git', [
+      '-C',
+      dir,
+      '-c',
+      'commit.gpgsign=false',
+      '-c',
+      'user.email=test@example.com',
+      '-c',
+      'user.name=Test',
+      ...args,
+    ]);
+  const save = async (msg) => {
+    await raw('add', '-A');
+    await raw('commit', '-m', msg);
+    return (await raw('rev-parse', 'HEAD')).trim();
+  };
+  await raw('init', '-b', 'main');
+  const attr = join(dir, '.gitattributes');
+  writeFileSync(attr, '*.txt text\n');
+  await save('initial');
+  await raw('switch', '-c', 'pr');
+  writeFileSync(join(dir, 'pr.txt'), 'PR\n');
+  const head = await save('PR');
+  await raw('switch', 'main');
+  writeFileSync(join(dir, 'base.txt'), 'prior base\n');
+  const base = await save('prior base');
+  await raw('switch', '-c', 'repair', 'pr');
+  await raw('merge', '--no-commit', '--no-ff', base);
+  writeFileSync(attr, '*.txt -text\n');
+  const commit = await save('repair merge');
+  const diff = await raw(
+    'diff',
+    '--no-ext-diff',
+    '--no-textconv',
+    '--binary',
+    '--full-index',
+    '--no-renames',
+    '--no-color',
+    head,
+    commit,
+  );
+  const r = {
+    repo: 'org/test',
+    issue: null,
+    pull: 4,
+    head,
+    base,
+    baseRef: 'main',
+    target: 'pr',
+    commit,
+    reviewPaths: ['.gitattributes'],
+  };
+  r.digest = diffDigest(r, diff);
+  await raw('switch', 'main');
+  writeFileSync(join(dir, 'upstream.txt'), 'new base\n');
+  const next = await save('next base');
+  const log = [];
+  const git = async (...args) => {
+    log.push(args);
+    if (args[0] === 'fetch') return '';
+    if (args[0] === 'push' || args[0] === 'update-ref')
+      assert.fail('No accepted candidate should be published or saved');
+    if (args[0] === 'merge-tree' && args.some((a) => a.startsWith('--merge-base=')))
+      return (await raw('rev-parse', base + '^{tree}')).trim();
+    return raw(...args);
+  };
+  await assert.rejects(
+    refreshRepairReview(r, diff, git, next, { verify: () => assert.fail() }),
+    /overlap.*original diff is still available/,
+  );
+  assert.ok(log.some((args) => args[0] === 'merge-tree' && args.includes('--merge-base=' + next)));
+  assert.equal(r.commit, commit);
+  assert.equal(await raw('show', commit + ':.gitattributes'), '*.txt -text\n');
+});

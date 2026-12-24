@@ -126,11 +126,14 @@ function runBadge(r) {
     labelCase(s),
   );
 }
+function githubRepoURL(repo) {
+  const [owner, name] = repo.split('/');
+  return 'https://github.com/' + encodeURIComponent(owner) + '/' + encodeURIComponent(name);
+}
 function repoURL(repo, run) {
   const id = String(run?.runId);
   return validRepo(repo) && /^\d+$/.test(id)
-    ? 'https://github.com/' +
-        repo +
+    ? githubRepoURL(repo) +
         '/actions/runs/' +
         id +
         (Number(run.attempt) > 1 ? '/attempts/' + Number(run.attempt) : '')
@@ -1535,7 +1538,7 @@ export function initTestHealth({
       const output = j.openedIssue || j.openedPR;
       if (output && validRepo(repo) && Number.isSafeInteger(output.number)) {
         const a = node('a', 'th-run-link', j.openedIssue ? 'Open issue ↗' : 'Open PR ↗');
-        a.href = 'https://github.com/' + repo + '/' + (j.openedIssue ? 'issues/' : 'pull/') + output.number;
+        a.href = githubRepoURL(repo) + '/' + (j.openedIssue ? 'issues/' : 'pull/') + output.number;
         a.target = '_blank';
         a.rel = 'noopener noreferrer';
         row.append(a);

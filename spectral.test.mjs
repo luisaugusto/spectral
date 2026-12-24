@@ -381,11 +381,27 @@ test(
       writeFileSync(w, 'name: Old name\n');
       git('add', '.');
       git('commit', '-m', 'base');
+      git('switch', '-c', 'pr-branch');
+      writeFileSync(src + '/pr.txt', 'Original PR\n');
+      git('add', '.');
+      git('commit', '-m', 'PR');
       const head = git('rev-parse', 'HEAD');
+      git('switch', 'main');
+      writeFileSync(src + '/old-upstream.txt', 'Prior base\n');
+      git('add', '.');
+      git('commit', '-m', 'prior base');
+      const base = git('rev-parse', 'HEAD');
+      git('switch', '-c', 'repair', 'pr-branch');
+      git('merge', '--no-ff', '--no-commit', base);
       writeFileSync(w, 'name: New name\n');
       git('add', '.');
       git('commit', '-m', 'proposal');
       const commit = git('rev-parse', 'HEAD');
+      git('switch', 'main');
+      writeFileSync(src + '/new-upstream.txt', 'Updated base\n');
+      git('add', '.');
+      git('commit', '-m', 'new base');
+      const next = git('rev-parse', 'HEAD');
       git('clone', '--bare', src, gitDir);
       git('clone', '--bare', src, remote);
       execFileSync('git', ['--git-dir=' + remote, 'update-ref', 'refs/heads/pr-branch', head]);
@@ -396,6 +412,10 @@ test(
       writeFileSync(
         bin + '/git',
         `#!/bin/sh
+ if [ "$6" = fetch ]; then
+  [ "$8" = 'https://github.com/org/testing.git' ] || exit 99
+  exec /usr/bin/git "$1" "$2" "$3" "$4" "$5" "$6" "$7" '${remote}' "$9"
+ fi
  if [ "$6" = push ]; then
   [ "$8" = 'https://github.com/org/testing.git' ] || exit 99
   exec /usr/bin/git "$1" "$2" "$3" "$4" "$5" "$6" "$7" '${remote}' "$9"
@@ -425,7 +445,7 @@ test(
         issue: 1,
         pull: 2,
         head,
-        base: head,
+        base,
         baseRef: 'main',
         target: 'pr-branch',
         commit,
@@ -459,7 +479,7 @@ test(
           },
         },
       };
-      const stubGitHub = (sha) => {
+      const stubGitHub = (sha, baseSha = base) => {
         gh.data.repository.pullRequest.headRefOid = sha;
         gh.data.repository.pullRequest.mergeable = 'CONFLICTING';
         writeFileSync(
@@ -467,7 +487,7 @@ test(
           `#!/bin/sh
  case "$2" in
   graphql) printf '%s\\n' '${JSON.stringify(gh)}' ;;
-  -H) if [ "$4" = user ]; then printf '%s\n' '{"id":12345,"login":"test-user"}'; exit 0; fi; if [ "$4" = 'repos/org/testing' ]; then printf '%s\n' '{"permissions":{"push":true}}'; exit 0; fi; [ "$4" = 'repos/org/testing/branches/main' ] || exit 99; printf '%s\\n' '${JSON.stringify({ commit: { sha: head } })}' ;;
+  -H) if [ "$4" = user ]; then printf '%s\n' '{"id":12345,"login":"test-user"}'; exit 0; fi; if [ "$4" = 'repos/org/testing' ]; then printf '%s\n' '{"permissions":{"push":true}}'; exit 0; fi; [ "$4" = 'repos/org/testing/branches/main' ] || exit 99; printf '%s\\n' '${JSON.stringify({ commit: { sha: baseSha } })}' ;;
   *) exit 99 ;;
  esac
  `,
@@ -509,10 +529,36 @@ test(
       assert.equal((await post('discard', null, origin, discardID)).status, 200);
       assert.equal((await post('approve', draft.digest, origin, discardID)).status, 400);
       assert.equal(published(), head);
-      stubGitHub(head);
-      const approved = await post('approve', draft.digest);
+      stubGitHub(head, next);
+      const refreshed = await post('approve', draft.digest);
+      assert.equal(refreshed.status, 200, await refreshed.clone().text());
+      assert.equal((await refreshed.json()).needsReview, true);
+      assert.equal(published(), head, 'First approval refreshes only; nothing pushed');
+      const updated = await (await post('show')).json();
+      assert.equal(updated.refreshed, true);
+      assert.equal(updated.includesBase, true);
+      assert.notEqual(updated.digest, draft.digest);
+      assert.match(updated.diff, /new-upstream\.txt/);
+      assert.match(updated.diff, /New name/);
+      assert.match(updated.baseDiff, /pr\.txt/);
+      assert.match(updated.baseDiff, /New name/);
+      assert.doesNotMatch(updated.baseDiff, /new-upstream\.txt/);
+      assert.equal((await post('approve', draft.digest)).status, 400);
+      assert.equal(published(), head, 'Original approval never authorizes new candidate');
+      const approved = await post('approve', updated.digest);
       assert.equal(approved.status, 200, await approved.clone().text());
-      assert.equal(published(), commit);
+      assert.notEqual(published(), commit);
+      assert.notEqual(published(), head);
+      const actual = execFileSync('git', ['--git-dir=' + remote, 'show', '-s', '--format=%P', published()], {
+        encoding: 'utf8',
+      }).trim();
+      assert.equal(actual, head + ' ' + next);
+      assert.equal(
+        execFileSync('git', ['--git-dir=' + remote, 'show', published() + ':.github/workflows/test.yml'], {
+          encoding: 'utf8',
+        }),
+        'name: New name\n',
+      );
       assert.equal((await post('show')).status, 400);
       assert.equal((await post('approve', draft.digest)).status, 400);
     } finally {
