@@ -24,16 +24,18 @@ const walk=(n,allowHidden=false)=>n.hidden&&!allowHidden?[]:[n,...n.children.fla
 const button=(root,name)=>walk(root).find(n=>n.tag==='button'&&n.textContent===name);
 const contains=(root,s)=>walk(root).some(n=>n.textContent.includes(s));
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
-const run={repo:'example/project',runId:101,attempt:2,sha:'a'.repeat(40),branch:'gh-readonly-queue/main/x',event:'merge_group',branchScope:'queue',workflow:'PR tests',status:'completed',conclusion:'failure',startedAt:'2026-11-20T12:34:00Z',durationSeconds:2400,runnerMinutes:39,estimatedCostUsd:0.59,costBasis:'NoMac rate estimate',coveragePct:null,selectionScope:'unknown',reportStatus:'imported',environment:{xcode:'27.2',simulator:'iPhone 16 Pro'},phases:[{name:'build',durationSeconds:90,statusCode:0},{name:'UI tests',durationSeconds:2210,statusCode:65}]};
+const run={lane:'suite',laneReason:'Report imported',repo:'example/project',runId:101,attempt:2,sha:'a'.repeat(40),branch:'gh-readonly-queue/main/x',event:'merge_group',branchScope:'queue',workflow:'PR tests',status:'completed',conclusion:'failure',startedAt:'2026-11-20T12:34:00Z',durationSeconds:2400,runnerMinutes:39,estimatedCostUsd:0.59,costBasis:'NoMac rate estimate',coveragePct:null,selectionScope:'unknown',reportStatus:'imported',environment:{xcode:'27.2',simulator:'iPhone 16 Pro'},phases:[{name:'build',durationSeconds:90,statusCode:0},{name:'UI tests',durationSeconds:2210,statusCode:65}]};
 const missing={...run,runId:100,attempt:1,conclusion:'cancelled',estimatedCostUsd:0.18,reportStatus:'missing',phases:[],reportIssue:'Artifact was not uploaded.'};
-const unhealthy={id:'Example/Slow',outcome:'Passed',durationSeconds:140,health:{status:'unhealthy',reason:'Above the comparable p95',baselineMedianSeconds:105,baselineP95Seconds:110,baselineSamples:12,deltaPct:33,estimatedRecoverableSeconds:35}};
+const unhealthy={id:'Example/Slow',outcome:'Passed',durationSeconds:140,health:{status:'unhealthy',regression:true,actionable:true,reason:'Above the comparable p95',baselineMedianSeconds:105,baselineP95Seconds:110,baselineSamples:12,deltaPct:33,estimatedRecoverableSeconds:35}};
 const healthy={id:'Example/Healthy',outcome:'Passed',durationSeconds:22,health:{status:'healthy',reason:'Within baseline',baselineMedianSeconds:25,baselineP95Seconds:31,baselineSamples:8}};
 const unknown={id:'Example/Unknown',outcome:'Skipped',durationSeconds:null,health:{status:'unknown',reason:'No matching cohort',baselineSamples:0}};
 const warnings=['Duration increased across the comparable cohort'];
-function setup(){
+function setup({expensiveOnly=false}={}){
  const root=new DOMNode('main'),calls=[],notices=[],timers=new Map();let nth=0,synced=false;
  const context={validRepo,document:doc,URLSearchParams,Intl,Date,Math,setInterval:fn=>{timers.set(++nth,fn);return nth},clearInterval:n=>timers.delete(n),setTimeout:fn=>{timers.set(++nth,fn);return nth},clearTimeout:n=>timers.delete(n)};
  const api=runInNewContext(source+'\n({initTestHealth,runLane,trendDelta,duration,currency});',context);
+ const expensive={...unhealthy,health:{status:'unhealthy',expensive:true,regression:false,actionable:false,reason:'Top p95 cost',actionReason:'At least one prior comparable run required.',hypotheticalSeconds:14,hypotheticalPercent:10}};
+ const signal=expensiveOnly?expensive:unhealthy;
  const request=async(path,payload)=>{
   calls.push({path,payload});const url=new URL(path,'http://local.test');
   if(url.pathname.endsWith('/summary')){
@@ -41,10 +43,10 @@ function setup(){
    return {repo:'example/project',scope:url.searchParams.get('scope'),period:url.searchParams.get('period'),buckets:main?[]:[
     {date:'2026-11-19',coveragePct:78,durationSeconds:1200,estimatedCostUsd:0.1},
     {date:'2026-11-20',coveragePct:null,durationSeconds:2400,estimatedCostUsd:0.77}
-   ],latest:main?null:run,branches:[{name:run.branch,count:2,scope:'queue'}],warnings:main?[]:['Cost estimate only'],alerts:main?[]:[{id:'duration-alert',message:warnings[0],runId:101,attempt:2}],slowTests:main?[]:[{...unhealthy.health,id:unhealthy.id,latestSeconds:140}],counts:{runs:main?0:2,reports:main?0:1,costKnown:main?0:2},sync:{state:synced?'complete':'idle',watched:synced},webhook:{configured:false,pending:0,failed:0}};
+   ],latest:main?null:run,branches:[{name:run.branch,count:2,scope:'queue'}],warnings:main?[]:['Cost estimate only'],alerts:main||expensiveOnly?[]:[{id:'duration-alert',message:warnings[0],runId:101,attempt:2}],slowTests:main?[]:[{...signal.health,id:signal.id,latestSeconds:140}],laneCounts:{suite:2,checks:1,metadata:1,all:4},counts:{runs:main?0:2,reports:main?0:1,costKnown:main?0:2},sync:{state:synced?'complete':'idle',watched:synced},webhook:{configured:false,pending:0,failed:0}};
   }
   if(url.pathname.endsWith('/runs'))return {items:url.searchParams.get('scope')==='main'?[]:url.searchParams.get('page')==='2'?[missing]:[run],page:Number(url.searchParams.get('page')),pageSize:1,total:url.searchParams.get('scope')==='main'?0:2,hasMore:url.searchParams.get('scope')==='all'&&url.searchParams.get('page')==='1'};
-  if(url.pathname.endsWith('/detail'))return url.searchParams.get('runId')==='101'?{...run,tests:[unknown,healthy,unhealthy]}:{...missing,tests:[]};
+  if(url.pathname.endsWith('/detail'))return url.searchParams.get('runId')==='101'?{...run,healthAction:{actionable:!expensiveOnly},tests:[unknown,healthy,signal]}:{...missing,tests:[]};
   if(url.pathname.endsWith('/jobs'))return {jobs:[]};
   if(url.pathname.endsWith('/sync')){synced=true;return {status:'running'}}
   if(url.pathname.endsWith('/action'))return {job:'id-123',run:{id:'id-123',state:'running',kind:payload.kind,testId:payload.testId}};
@@ -75,7 +77,7 @@ test('ranked detail filters tests and submits exact run attempt, scope and case 
  button(root,'Unhealthy').fire('click');assert.ok(!contains(root,'No matching cohort'));
  button(root,'Fix').fire('click');await settle();
  const action=calls.filter(c=>c.path.endsWith('/action')).at(-1).payload;
- assert.equal(action.kind,'fix-test');assert.equal(action.repo,'example/project');assert.equal(action.runId,101);assert.equal(action.attempt,2);assert.equal(action.testId,'Example/Slow');assert.equal(action.period,'day');
+ assert.equal(action.kind,'fix-test');assert.equal(action.repo,'example/project');assert.equal(action.runId,101);assert.equal(action.attempt,2);assert.equal(action.testId,'Example/Slow');assert.equal(action.period,'day');assert.equal(action.lane,'suite');
 });
 test('sync is an explicit existing-report import; initiated background sync does not claim early completion',async()=>{
  const {c,root,calls,notices,timers}=setup();await c.refresh();
@@ -91,4 +93,21 @@ test('missing periods and values are not interpreted as zero or a comparison',()
  assert.equal(api.trendDelta([{date:'2026-11-02',coveragePct:80},{date:'2026-11-03',coveragePct:null}],'day',coverage),null);
  assert.equal(api.trendDelta([{date:'2026-11-02',coveragePct:80},{date:'2026-11-03',coveragePct:76}],'day',coverage).tone,'bad');
  assert.equal(api.runLane({branch:'main',branchScope:'queue',event:'merge_group'}),'Merge queue');assert.equal(api.runLane({branchScope:'main'}),'Default branch');
+});
+
+test('suite lane defaults independently of branch, expenses show a free scenario, and detail has no run investigate without a regression',async()=>{
+ const {c,root,calls}=setup({expensiveOnly:true});await c.refresh();
+ assert.equal(new URL(calls.find(x=>x.path.includes('/summary')).path,'http://local').searchParams.get('lane'),'suite');
+ assert.ok(contains(root,'No paid investigation is required'));assert.ok(contains(root,'If 10% faster: 14s'));
+ assert.ok(contains(root,'hypothetical'));assert.ok(contains(root,'No actionable regression'));assert.ok(contains(root,'At least one prior comparable run required'));
+ const investigate=button(root,'Investigate');assert.equal(investigate.disabled,true);
+ button(root,'Fast checks').fire('click');await settle();
+ assert.ok(calls.some(x=>new URL(x.path,'http://local').searchParams.get('lane')==='checks'));
+ button(root,'All workflows').fire('click');await settle();
+ assert.ok(calls.some(x=>new URL(x.path,'http://local').searchParams.get('lane')==='all'));
+ button(root,'Test suites').fire('click');await settle();
+ button(root,'Details →').fire('click');await settle();
+ assert.equal(button(root,'Investigate'),undefined);
+ assert.equal(button(root,'Fix').disabled,true);assert.ok(contains(root,'At least one prior comparable run required'));
+ assert.ok(calls.every(x=>!x.path.endsWith('/action')));
 });

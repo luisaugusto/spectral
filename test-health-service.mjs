@@ -2,15 +2,16 @@ import {mkdirSync,readFileSync,writeFileSync,renameSync} from 'node:fs';
 import path from 'node:path';
 import {createWebhookInbox} from './test-health-webhook.mjs';
 import {validRepo} from './core.mjs';
+import {classifyRunLane} from './test-health.mjs';
 
 const minute=60_000, WATCH_INTERVAL=5*minute, MAX_WATCHES=50;
 const normalize=r=>r.toLowerCase();
 const positive=n=>Number.isSafeInteger(Number(n))&&Number(n)>0;
 export function healthQuery(input){
  const repo=input.repo;if(!validRepo(repo))throw Error('Choose owner/repository.');
- const scope=input.scope??'all',period=input.period??'day',branch=input.branch??'';
- if(!['main','all','queue','other'].includes(scope)||!['day','week','month'].includes(period))throw Error('Invalid trend period or branch scope.');
- if(typeof branch!=='string'||branch.length>300||/[\x00-\x1f\x7f]/.test(branch))throw Error('Invalid branch filter.');return {repo:normalize(repo),scope,period,branch};
+ const scope=input.scope??'all',period=input.period??'day',branch=input.branch??'',lane=input.lane??'suite';
+ if(!['main','all','queue','other'].includes(scope)||!['day','week','month'].includes(period)||!['suite','checks','all'].includes(lane))throw Error('Invalid trend period, branch scope or workflow lane.');
+ if(typeof branch!=='string'||branch.length>300||/[\x00-\x1f\x7f]/.test(branch))throw Error('Invalid branch filter.');return {repo:normalize(repo),scope,period,branch,lane};
 }
 export function createTestHealthService(dir,{store,readRepository,webhookSecret,clock=()=>Date.now(),redact=e=>String(e?.message||e).slice(0,240)}={}){
  mkdirSync(dir,{recursive:true,mode:0o700});const file=path.join(dir,'watched-repositories.json');
@@ -57,27 +58,27 @@ export function compactRun(run){
  return {repo,runId,attempt,sha,branch,event,workflow,conclusion,startedAt,completedAt,durationSeconds,runnerMinutes,estimatedCostUsd,costBasis,coveragePct,coverageScope,reportStatus,reportKind,environment,phases,cohortKey,testResult,selectionScope,reportedAt,createdAt,source,tests:[...(run.tests||[])].filter(t=>Number.isFinite(t.durationSeconds)).sort((a,b)=>b.durationSeconds-a.durationSeconds).slice(0,15).map(({id,durationSeconds,outcome})=>({id,durationSeconds,outcome}))};
 }
 export function healthActionSnapshot(store,input){
- const {repo,scope,period,branch}=healthQuery(input),kind=input.kind;
+ const {repo,scope,period,branch,lane}=healthQuery(input),kind=input.kind;
  if(!['investigate-tests','fix-test'].includes(kind)||!positive(input.runId)||!positive(input.attempt))throw Error('Choose a supported test-health action and exact run attempt.');
- const summary=store.summary(repo,{scope,period,...(branch?{branch}:{})}),detail=store.detail(repo,Number(input.runId),Number(input.attempt));
- if(!detail||(branch&&detail.branch!==branch)||(scope!=='all'&&detail.branchScope&&detail.branchScope!==scope))throw Error('Test run is no longer available in this view. Sync and try again.');
+ const summary=store.summary(repo,{scope,period,lane,...(branch?{branch}:{})}),detail=store.detail(repo,Number(input.runId),Number(input.attempt));
+ if(!detail||(branch&&detail.branch!==branch)||(scope!=='all'&&detail.branchScope&&detail.branchScope!==scope)||classifyRunLane(detail).lane!=='suite'||(lane!=='all'&&lane!=='suite'))throw Error('Test run is no longer available in this view. Sync and try again.');
  const run=compactRun(detail);if(!run||run.repo?.toLowerCase()!==repo)throw Error('Run identity could not be verified.');
  let warning,selectedTest;
  const selected=input.testId!=null?detail.tests?.find(x=>x.id===input.testId):null;
  if(input.testId!=null&&(typeof input.testId!=='string'||input.testId.length>400))throw Error('Choose a test.');
  if(kind==='investigate-tests'){
-  if(input.testId!=null){if(selected?.health?.status!=='unhealthy')throw Error('The test no longer meets the unhealthy criteria. Refresh first.');warning=selected.health.reason;}
+  if(input.testId!=null){if(selected?.health?.status!=='unhealthy'||selected.health.actionable!==true)throw Error(selected?.health?.actionReason||'The test no longer meets actionable unhealthy criteria. Refresh first.');warning=selected.health.reason;}
   else if(typeof input.warningId==='string'){const alert=summary.alerts?.find(a=>a.id===input.warningId&&String(a.runId)===String(run.runId)&&Number(a.attempt)===Number(run.attempt));if(!alert)throw Error('The trend changed. Refresh before investigating.');warning=alert.message;}
   else if(summary.alerts?.some(a=>String(a.runId)===String(run.runId)&&Number(a.attempt)===Number(run.attempt)))warning=summary.alerts.find(a=>String(a.runId)===String(run.runId)&&Number(a.attempt)===Number(run.attempt)).message;
-  else {const flagged=detail.tests?.find(t=>t.health?.status==='unhealthy');if(!flagged)throw Error('No current unhealthy trend to investigate.');warning=flagged.health.reason;}
+  else {const flagged=detail.tests?.find(t=>t.health?.regression===true&&t.health.actionable===true);if(!flagged)throw Error('No actionable test regression or current trend to investigate.');warning=flagged.health.reason;}
  }else{
-  if(selected?.health?.status!=='unhealthy')throw Error('The test no longer meets the unhealthy criteria. Refresh first.');
+  if(selected?.health?.status!=='unhealthy'||selected.health.actionable!==true)throw Error(selected?.health?.actionReason||'The test no longer meets actionable unhealthy criteria. Refresh first.');
   const t=selected;selectedTest={id:t.id,reason:t.health.reason,latestSeconds:t.durationSeconds??t.health.latestSeconds,baselineMedianSeconds:t.health.baselineMedianSeconds,baselineP95Seconds:t.health.baselineP95Seconds,baselineSamples:t.health.baselineSamples,deltaSeconds:t.health.deltaSeconds,deltaPct:t.health.deltaPct,estimatedRecoverableSeconds:t.health.estimatedRecoverableSeconds};
  }
- const historical=store.runs(repo,{scope:'all',page:1,pageSize:100}).items;
+ const historical=store.runs(repo,{scope:'all',lane:'suite',page:1,pageSize:100}).items;
  const passed=x=>x.conclusion==='success'&&(!x.testResult||x.testResult==='Passed')||x.source==='ledger-baseline'&&x.conclusion===null&&x.reportStatus==='available'&&x.testResult==='Passed'&&x.jobs?.some(j=>j.conclusion==='success');
  const dateOf=x=>Date.parse(x.completedAt??x.reportedAt??x.createdAt);const seen=new Set([String(run.runId)]);
  const baseline=historical.filter(x=>!seen.has(String(x.runId))&&passed(x)&&(run.cohortKey?x.cohortKey===run.cohortKey:x.workflow===run.workflow&&x.event===run.event&&x.coverageScope===run.coverageScope&&x.reportKind===run.reportKind&&JSON.stringify(x.environment)===JSON.stringify(run.environment))&&dateOf(x)<dateOf(run)).filter(x=>{if(seen.has(String(x.runId)))return false;seen.add(String(x.runId));return true}).slice(0,20).map(x=>compactRun(store.detail(repo,x.runId,x.attempt)||x)).filter(Boolean);
  if(!baseline.length)throw Error('There is not enough recorded history to support this investigation.');
- return {repo,kind,scope:branch?scope+' · '+branch:scope,period,warning,selectedTest,run,baseline};
+ return {repo,kind,scope:(branch?scope+' · '+branch:scope)+' · '+lane,period,warning,selectedTest,run,baseline};
 }

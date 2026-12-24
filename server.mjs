@@ -47,7 +47,7 @@ const healthDir=path.join(dir,'test-health'),healthStore=createTestHealthStore(h
 const healthService=createTestHealthService(healthDir,{store:healthStore,readRepository:repo=>api(`repos/${repo}`),webhookSecret:process.env.SPECTRAL_GITHUB_WEBHOOK_SECRET,redact:fail});
 const healthKinds=new Set(['investigate-tests','fix-test']);
 const healthBusy=(repo,except)=>db.jobs.some(j=>j.id!==except&&sameRepo(j.repo,repo)&&healthKinds.has(j.kind)&&(['running','publishing','needs-review','queued'].includes(j.state)||j.session||active.has(j.id)));
-const healthRepo=async input=>{const {repo,scope,period,branch}=healthQuery(input);if(isDemo(repo))return {repo,scope,period,branch,demo:true};await healthService.readAccess(repo);return {repo,scope,period,branch,demo:false}};
+const healthRepo=async input=>{const {repo,scope,period,branch,lane}=healthQuery(input);if(isDemo(repo))return {repo,scope,period,branch,lane,demo:true};await healthService.readAccess(repo);return {repo,scope,period,branch,lane,demo:false}};
 function rememberFailure(j,e){
  j.errorDetail=safeFailure(e);
  j.note=brief(j.errorDetail);
@@ -409,9 +409,9 @@ const listener=http.createServer(async(req,res)=>{
  const names=await pages('user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member');return out(200,names.map(r=>r.full_name).filter(validRepo))}
  if(u.pathname.startsWith('/api/test-health/')){
   const operation=u.pathname.slice('/api/test-health/'.length),input=req.method==='GET'?Object.fromEntries(u.searchParams):await body(req);
-  const {repo,scope,period,branch,demo}=await healthRepo(input);
-  if(req.method==='GET'&&operation==='summary')return out(200,{...healthStore.summary(repo,{scope,period,...(branch?{branch}:{})}),sync:healthService.syncStatus(repo),webhook:healthService.webhook.status(),canAct:!demo&&await hasWrite(repo)&&!!nomacKey()});
-  if(req.method==='GET'&&operation==='runs')return out(200,healthStore.runs(repo,{scope,page:Number(input.page||1),pageSize:20,...(branch?{branch}:{})}));
+  const {repo,scope,period,branch,lane,demo}=await healthRepo(input);
+  if(req.method==='GET'&&operation==='summary')return out(200,{...healthStore.summary(repo,{scope,period,lane,...(branch?{branch}:{})}),sync:healthService.syncStatus(repo),webhook:healthService.webhook.status(),canAct:!demo&&await hasWrite(repo)&&!!nomacKey()});
+  if(req.method==='GET'&&operation==='runs')return out(200,healthStore.runs(repo,{scope,lane,page:Number(input.page||1),pageSize:20,...(branch?{branch}:{})}));
   if(req.method==='GET'&&operation==='detail'){
    const runId=Number(input.runId),attempt=Number(input.attempt);
    if(!Number.isSafeInteger(runId)||runId<1||!Number.isSafeInteger(attempt)||attempt<1)throw Error('Choose a workflow run attempt.');

@@ -21,3 +21,26 @@ Import a preserved Ledger report bundle before opening Spectral (no API call or 
 Most repositories need only upload a compact XCTest or JUnit test report in Actions; supported reports are auto-detected. Optional `testHealth` in `.spectral/preferences.json` can provide `artifactNames` (extra artifact names) and `runnerRates` (USD/hour by exact normalized runner label, e.g. `{"nomac":0.90}`). Unpriced runner labels remain unknown. The illustrative default for NoMac is $0.90/hour, not the user's bill. Preserved job log ranges estimate occupancy rather than full workflow time.
 
 Trend alerts compare adjacent calendar buckets from the same cohort, with at least two comparable observations per side. Starting thresholds: coverage drop ≥2 percentage points, successful workflow wall duration or runner occupancy +10% and ≥2 minutes, cost per attempt +20% and ≥$0.10 (holding estimate basis constant). Cost per attempt distinguishes regression from higher volume. Test-case regressions compare up to 20 earlier successful attempts, ≥5 samples, +25% and ≥3 seconds and above historical p95; relative expense also flags cases at this run's same test-group p95, with an absolute five-second floor. These are configurable-policy starting points, not industry standards. Informational missing-data warnings do not start investigations.
+
+### Comparing workflow lanes and estimating test improvements
+
+The default **Test suites** lane requires a parsed test/coverage report, a
+declared result artifact, or evidence an actual test job or step executed.
+Skipped full-suite jobs, words such as TestFlight, and check-only workflows do
+not contribute to suite averages. Select **Fast checks** for executed quick or
+quality-check jobs, or **All workflows** to include metadata-only runs too.
+This does not discard history. The classifier uses report and job/step evidence,
+not a repository-specific workflow name or a runtime cutoff; unrecognized jobs
+remain metadata-only rather than being assumed to have run tests. Missing or
+expired report evidence is explicitly labelled. Existing incomplete imported
+reports receive a bounded metadata recheck independently of the latest-run list.
+
+Savings estimates come from existing reports without launching an agent. For a
+measured regression, the potential work reduction is latest case duration minus
+its comparable historical median. A relatively expensive but stable case has
+only an illustrative 10%-faster scenario, not a predicted improvement. Neither
+case-level estimate is billed savings or additive workflow wall time, especially
+when workers overlap. A paid case investigation or fix requires at least one
+verified prior comparable successful run and a usable report. Run-wide
+investigation requires an actionable timing regression or comparable trend,
+not merely a relatively expensive test.

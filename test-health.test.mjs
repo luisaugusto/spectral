@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync,readFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {deflateRawSync} from 'node:zlib';
-import {readReportZip,parseReportArchive,parseJUnit,createTestHealthStore,assessTests,testHealthCohortKey} from './test-health.mjs';
+import {readReportZip,parseReportArchive,parseJUnit,createTestHealthStore,assessTests,testHealthCohortKey,classifyRunLane} from './test-health.mjs';
 
 const repo='org/project',sha='a'.repeat(40),iso=n=>new Date(Date.UTC(2026,11,23,12,n)).toISOString();
 const crc=bytes=>{let c=0xffffffff;for(const b of bytes){c^=b;for(let i=0;i<8;i++)c=c&1?(c>>>1)^0xedb88320:c>>>1}return (c^0xffffffff)>>>0};
@@ -191,4 +191,80 @@ test('actionable period alerts require adjacent comparable samples, absolute and
  assert.deepEqual(trendAlerts([...before,...after],'day').map(a=>a.metric).sort(),['coveragePct','durationSeconds','estimatedCostUsd','runnerMinutes']);
  assert.equal(trendAlerts([...before,after[0]],'day').length,0);assert.equal(trendAlerts([...before,...after.map(x=>({...x,environment:{xcode:'28'}}))],'day').length,0);
  assert.equal(trendAlerts([...before,...after.map(x=>({...x,costBasis:'different estimate'}))],'day').some(a=>a.metric==='estimatedCostUsd'),false);
+});
+
+test('workflow lane uses executed job/step evidence, not TestFlight or skipped suite names',()=>{
+ const start='2026-12-23T00:00:00Z',end='2026-12-23T00:10:00Z';
+ const step=(name,conclusion='success')=>({name,conclusion,startedAt:start,completedAt:end});
+ const j=(name,conclusion='success',steps)=>({name,conclusion,startedAt:start,completedAt:end,...(steps?{steps}:{})});
+ const fast=j('Fast Swift and CI regression checks','success',[step('Run CI regressions'),step('Run fast tests')]);
+ const full=j('Full iOS suite and 70% application coverage (merge queue)','success',[step('Run the complete iOS test suite')]);
+ const skipped={...full,conclusion:'skipped'};
+ assert.equal(classifyRunLane({jobs:[fast,skipped]}).lane,'checks');
+ assert.equal(classifyRunLane({jobs:[full,fast],reportStatus:'missing'}).lane,'suite');
+ assert.equal(classifyRunLane({jobs:[{...full,conclusion:'failure',steps:[step('Run test suite','failure')]}],reportStatus:'missing'}).lane,'suite');
+ assert.equal(classifyRunLane({jobs:[{...full,conclusion:'failure',steps:[step('Setup failed','failure'),step('Run tests','skipped')]}],reportStatus:'missing'}).lane,'metadata');
+ assert.equal(classifyRunLane({workflow:'Production TestFlight',jobs:[j('Build Production TestFlight'),skipped],reportStatus:'missing'}).lane,'metadata');
+ assert.equal(classifyRunLane({jobs:[j('Build and test','success',[step('Run pytest')])]}).lane,'suite');
+ assert.equal(classifyRunLane({reportStatus:'expired',artifacts:[{name:'junit-test-results'}]}).lane,'suite');
+ assert.equal(classifyRunLane({reportStatus:'expired',artifacts:[{name:'TestFlight-upload-receipt'}]}).lane,'metadata');
+ assert.equal(classifyRunLane({testCounts:{total:10},jobs:[fast]}).lane,'suite');
+});
+
+test('suite trends exclude checks and metadata while preserving all workflow history',async()=>{
+ const dir=mkdtempSync(tmpdir()+'/spectral-health-lanes-'),runs=[
+  {...makeRun(1,1,{minute:0,event:'merge_group',branch:'gh-readonly-queue/main/pr-1-'+sha}),name:'PR tests'},
+  {...makeRun(2,1,{minute:15,event:'pull_request',branch:'feature'}),name:'PR tests'},
+  {...makeRun(3,1,{minute:30}),name:'Production TestFlight',path:'.github/workflows/testflight.yml'},
+  {...makeRun(4,1,{minute:45}),name:'CI'}
+ ];
+ const mk=(id,name,start,end,conclusion='success',steps=[])=>({id,name,labels:['nomac'],status:'completed',conclusion,
+  started_at:iso(start),completed_at:iso(end),steps});
+ const st=(name,start,end,conclusion='success')=>({name,status:'completed',conclusion,started_at:iso(start),completed_at:iso(end)});
+ const client={metadata:async()=>({id:123,full_name:repo,default_branch:'main'}),listRuns:async()=>({workflow_runs:runs}),
+  getRun:async(_r,id)=>runs.find(r=>r.id===id),listArtifacts:async(_r,id)=>id===1?[artifact(11,'ledger-ios-attempt-1',8)]:[],
+  listJobs:async(_r,id)=>id===1?[mk(11,'Full iOS suite',0,10,'success',[st('Run complete test suite',1,9)])]:
+   id===2?[mk(21,'Fast Swift checks',15,17),mk(22,'Full iOS suite',15,15,'skipped')]:
+   id===3?[mk(31,'Build and upload Production TestFlight',30,35)]:[mk(41,'CI',45,55,'failure',[st('Run tests',46,55,'failure')])],
+  downloadArtifact:async()=>zip({'junit.xml':junit()})};
+ try{
+  const store=createTestHealthStore(dir,{client,now:()=>Date.UTC(2026,11,24)});
+  await store.backfill(repo,{limit:4});
+  assert.deepEqual(store.runs(repo).items.map(x=>x.runId),[4,1]);
+  assert.deepEqual(store.runs(repo,{lane:'checks'}).items.map(x=>x.runId),[2]);
+  assert.equal(store.runs(repo,{lane:'all'}).total,4);
+  const s=store.summary(repo);assert.deepEqual(s.laneCounts,{suite:2,checks:1,metadata:1,all:4});
+  assert.equal(s.counts.missing,1);assert.equal(s.buckets.at(-2).durationSeconds,600);
+  assert.equal(store.summary(repo,{lane:'all'}).buckets.at(-2).durationSeconds,(600+120+300+600)/4);
+  assert.equal(store.detail(repo,3,1).reportStatus,'not-applicable');
+  assert.equal(store.detail(repo,3,1).lane,'metadata');
+ }finally{rmSync(dir,{recursive:true,force:true})}
+});
+
+test('expensive-only tests have hypothetical free savings, require one prior run for agent proof, and do not create a run-wide action',()=>{
+ const one=timingRun(1,1,{duration:40});one.tests.push(...Array.from({length:8},(_,i)=>({id:'UITests/C/test'+i,durationSeconds:5,outcome:'Passed',executions:1,kind:'UITests'})));
+ const current={...one,runId:2,createdAt:iso(2),startedAt:iso(2)};
+ let h=assessTests(current,[one,current])[0].health;
+ assert.equal(h.regression,false);assert.equal(h.expensive,true);assert.equal(h.actionable,true);
+ assert.equal(h.hypotheticalSeconds,4);assert.equal(h.estimatedRecoverableSeconds,null);
+ h=assessTests(current,[current])[0].health;assert.equal(h.actionable,false);assert.match(h.actionReason,/one verified prior/);
+});
+
+test('older seeded report outside the recent list is enriched independently without downloading its archive',async()=>{
+ const dir=mkdtempSync(tmpdir()+'/spectral-health-old-seed-'),ledger='tabletop-ledger/tabletop-ledger';
+ const baseline={schema_version:1,repo:ledger,case_columns:['duration_seconds','result'],test_ids:['UI/C/test'],runs:[{
+  run:700,artifact:800,name:'ledger-ios-attempt-1',created:iso(5),sha,branch:'gh-readonly-queue/main/pr-1-'+sha,attempt:1,
+  job:{id:900,name:'Full iOS suite',conclusion:'success'},cases:[[10,'Passed']],counts:{Passed:1,Failed:0,Skipped:0},test_result:'Passed',
+  environment:{xcode:'Xcode 27'},application_gate:'PASS: 80/100 application lines covered (80.0000%); minimum 70.0%.'
+ }]};
+ let lookedUp=[];
+ const client={metadata:async()=>({id:12,full_name:ledger,default_branch:'main'}),listRuns:async()=>({workflow_runs:[]}),
+  getRun:async(_r,id,{attempt})=>{lookedUp.push([id,attempt]);return {...makeRun(id,attempt,{event:'merge_group',branch:baseline.runs[0].branch}),repository:{full_name:ledger},head_repository:{full_name:ledger}}},
+  listJobs:async()=>[job(900,'nomac',0,10)],listArtifacts:async()=>{throw Error('known old report must not be fetched again')}};
+ try{
+  const store=createTestHealthStore(dir,{client,now:()=>Date.UTC(2026,11,24)});store.importLedgerBaseline(baseline);
+  const sync=await store.backfill(ledger,{limit:1});
+  assert.equal(sync.rechecked,1);assert.deepEqual(lookedUp,[[700,1]]);assert.equal(sync.errors.length,0);
+  const run=store.detail(ledger,700,1);assert.equal(run.durationSeconds,600);assert.equal(run.coveragePct,80);assert.equal(run.tests.length,1);
+ }finally{rmSync(dir,{recursive:true,force:true})}
 });

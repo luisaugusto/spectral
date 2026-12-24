@@ -71,7 +71,59 @@ export function readReportZip(bytes){
  }};
 }
 const baseName=name=>name.split('/').at(-1).toLowerCase();
-const reportLike=name=>/(?:junit|test|coverage|report|result|xctest|xcresult)/i.test(name)&&!/(?:diagnostic|simulator-preview|screenshot|\.ipa|\.xcarchive)/i.test(name);
+const words=name=>String(name||'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim();
+const excludedReport=name=>/(?:test[ -]?flight|diagnostic|simulator-preview|screenshot|\.ipa|\.xcarchive)/i.test(name);
+const declaredTestReport=name=>!excludedReport(name)&&/\b(?:junit|xctest|xcresult|coverage|test(?:s|ing)? (?:report|reports|result|results|output))\b/.test(words(name));
+const reportLike=name=>!excludedReport(name)&&/\b(?:test|tests|testing|junit|xctest|xcresult|coverage|report|reports|result|results)\b/.test(words(name));
+const excludedTestName=name=>/\b(?:testflight|test flight|upload|publish|artifact|archive|signing|deploy|release|install|prepare|setup|set up|assert workflow|coverage gate|required check|runner health)\b/.test(words(name));
+const checkName=name=>!excludedTestName(name)&&/\b(?:fast|quick|lint|format|checks?|quality|static analysis|codeql|semgrep|swiftlint|typecheck|type check|compile|build|preflight|smoke check)\b/.test(words(name));
+const fastCheckName=name=>/\b(?:fast|quick|lint|format|static analysis|codeql|semgrep|swiftlint|typecheck|type check|preflight|smoke check)\b/.test(words(name));
+const testName=name=>!excludedTestName(name)&&/\b(?:test|tests|testing|testsuite|xctest|junit|pytest|e2e|end to end|test suite|full .{0,20}suite)\b/.test(words(name));
+const didExecute=x=>{
+ const conclusion=String(x?.conclusion||'').toLowerCase();
+ if(['skipped','neutral','stale'].includes(conclusion))return false;
+ // Started and completed timestamps are evidence; a canceled step must
+ // actually have occupied measurable time, not merely been marked canceled.
+ const started=x?.startedAt||x?.started_at,ended=x?.completedAt||x?.completed_at;
+ const span=elapsed(started,ended);
+ return span!==null&&(span>0||['success','failure','timed_out','action_required'].includes(conclusion));
+};
+function executionEvidence(jobs){
+ const suite=[],checks=[];
+ for(const j of array(jobs)){
+  if(!didExecute(j))continue;
+  const stepRows=Array.isArray(j.steps)?j.steps:null;
+  const actualSteps=stepRows?.filter(didExecute)||[];
+  const actualTest=actualSteps.some(step=>testName(step.name)&&!fastCheckName(step.name));
+  // Explicit fast/check jobs without report evidence remain check-only, even
+  // if they run some smoke/regression assertions. A general CI job can have a
+  // genuine executed test step. Never use skipped steps as evidence.
+  if(fastCheckName(j.name)&&!(/\b(?:full|complete|integration|unit|ui|end to end|e2e)\b/.test(words(j.name))&&testName(j.name))){
+   if(actualTest&&/\b(?:full|complete|integration|end to end|e2e)\b/.test(words(actualSteps.find(step=>testName(step.name)&&!fastCheckName(step.name))?.name))){suite.push(j.name);continue}
+   checks.push(j.name);continue;
+  }
+  if(actualTest||(!stepRows?.length&&testName(j.name))){suite.push(j.name);continue}
+  if(checkName(j.name)||actualSteps.some(step=>checkName(step.name)))checks.push(j.name);
+ }
+ return {suite,checks};
+}
+export function classifyRunLane(run){
+ const reportEvidence=(run.tests?.length||run.testCounts?.total||0)>0||
+  ['xcode','junit','mixed','coverage-only'].includes(run.reportKind)&&['available','partial'].includes(run.reportStatus);
+ if(reportEvidence)return {lane:'suite',laneReason:'Test report evidence was imported.'};
+ const evidence=executionEvidence(run.jobs);
+ if(evidence.suite.length)return {lane:'suite',laneReason:'Executed test job: '+evidence.suite.slice(0,3).join(', ')+'. Report may be missing.'};
+ if(array(run.artifacts).some(a=>a.declaredTestReport===true||declaredTestReport(a.name)))
+  return {lane:'suite',laneReason:'This exact attempt produced a test-report artifact; report content may be unavailable.'};
+ if(evidence.checks.length)return {lane:'checks',laneReason:'Executed fast or quality checks, without evidence of a separate test suite.'};
+ return {lane:'metadata',laneReason:'No imported test report or executed test-suite job evidence.'};
+}
+const inLane=(run,lane)=>lane==='all'||classifyRunLane(run).lane===lane;
+function presentedRun(run){
+ const classification=classifyRunLane(run);
+ return {...run,...classification,...(classification.lane!=='suite'&&!hasReport(run)&&run.reportStatus!=='not-applicable'?{
+  historicalReportStatus:run.reportStatus,reportStatus:'not-applicable',reportIssue:classification.laneReason}: {})};
+}
 function safeResult(value){return value==='Passed'||value==='Failed'||value==='Skipped'?value:'Unknown'}
 function xcodeCases(payload){
  if(!Array.isArray(payload.testNodes))throw Error('Missing XCTest hierarchy');
@@ -317,6 +369,7 @@ function jobsMetadata(raw,rates){
   const rateKey=Object.keys(rates).find(k=>labels.includes(k.toLowerCase())),rate=rateKey?finite(rates[rateKey]):null;
   jobs.push({id,name:clean(j.name),labels,startedAt:timestamp(j.started_at),completedAt:timestamp(j.completed_at),
    durationSeconds:duration,conclusion:clean(j.conclusion),status:clean(j.status),
+   ...(Array.isArray(j.steps)?{steps:j.steps.slice(0,200).map(step=>({name:clean(step.name),status:clean(step.status),conclusion:clean(step.conclusion),startedAt:timestamp(step.started_at),completedAt:timestamp(step.completed_at)}))}:{}),
    estimatedCostUsd:duration===null||rate===null?null:duration*rate/3600,
    estimatedRateUsdPerHour:rate,rateLabel:rateKey||null});
  }
@@ -421,12 +474,15 @@ export function assessTests(run,runs,thresholds=DEFAULT_THRESHOLDS){
   const regression=comparable&&enough&&delta>=settings.regressionSeconds&&deltaPct!==null&&deltaPct>=settings.regressionPct&&seconds>p95;
   const expensive=comparable&&group.length>=5&&seconds>=settings.expensiveMinSeconds&&seconds>=groupP95;
   const status=regression||expensive?'unhealthy':comparable&&enough?'healthy':'unknown';
+  const actionable=status==='unhealthy'&&baseline.length>0&&!!key&&run.reportStatus==='available';
+  const actionReason=actionable?null:status!=='unhealthy'?'No flagged slow test for this case.':run.reportStatus!=='available'?'The report is incomplete or unavailable.':!key?'Execution environment is not comparable.':`At least one verified prior comparable successful run is required before starting a paid test action (${baseline.length} recorded).`;
   const reason=!comparable?'Failed/skipped/repeated or unmeasured case; excluded from timing baseline.':
    regression?`Above historical p95 and +${Math.round(deltaPct)}% / +${delta.toFixed(1)}s versus comparable median.`:
    expensive?`At or above this run's comparable test-group p95 (${groupP95.toFixed(1)}s).`:
    enough?'Within comparable timing baseline.':`Only ${times.length} comparable successful observations; need ${settings.minSamples}.`;
   return {...t,health:{status,reason,baselineMedianSeconds:median,baselineP95Seconds:p95,baselineSamples:times.length,
-   deltaSeconds:delta,deltaPct,estimatedRecoverableSeconds:regression?delta:null,expensive,regression}};
+   deltaSeconds:delta,deltaPct,estimatedRecoverableSeconds:regression?delta:null,
+   hypotheticalSeconds:expensive&&!regression?seconds*.10:null,hypotheticalPercent:expensive&&!regression?10:null,actionable,actionReason,expensive,regression}};
  });
 }
 function bucketStart(time,period){
@@ -442,7 +498,11 @@ function shiftBucket(d,period,n){
  return shifted;
 }
 export const testHealthCohortKey=envKey;
-function compactRun(run){const {tests,...small}=run;return {...small,cohortKey:envKey(run)}}
+function compactRun(run){const {tests,...small}=presentedRun(run);return {...small,cohortKey:envKey(run)}}
+function healthRunAction(run,tests){
+ const regression=tests.find(t=>t.health.regression&&t.health.actionable);
+ return {actionable:!!regression,reason:regression?regression.health.reason:'No actionable case regression; comparatively expensive cases alone do not justify a run-wide investigation.'};
+}
 function coverageOf(rows){
  let covered=rows.filter(r=>finite(r.coveragePct)!==null);
  if(!covered.length)return null;
@@ -457,7 +517,7 @@ function coverageOf(rows){
 // Compare adjacent observed calendar buckets within the same execution cohort.
 // Mean spend per attempt separates a cost regression from increased run volume.
 export function trendAlerts(rows,period){
- const cohorts=new Map();for(const r of rows){const key=envKey(r);if(!key)continue;const g=cohorts.get(key)||[];g.push(r);cohorts.set(key,g)}
+ const cohorts=new Map();for(const r of rows){if(classifyRunLane(r).lane!=='suite')continue;const key=envKey(r);if(!key)continue;const g=cohorts.get(key)||[];g.push(r);cohorts.set(key,g)}
  const result=[];
  const specs=[
   {key:'coveragePct',label:'Coverage',unit:'pp',direction:-1,absolute:2,relative:0,eligible:r=>success(r)&&r.selectionScope==='full'},
@@ -487,8 +547,11 @@ export function trendAlerts(rows,period){
  }
  return result;
 }
-function summarize(repo,runs,period,limit,scope,branch,now,thresholds,metadata){
- const all=runs.filter(r=>r.testRelated),filtered=all.filter(r=>eligibleScope(r,scope)&&(!branch||r.branch===branch)).sort(sortRuns);
+function summarize(repo,runs,period,limit,scope,branch,lane,now,thresholds,metadata){
+ const all=runs.map(presentedRun),withinBranch=all.filter(r=>eligibleScope(r,scope)&&(!branch||r.branch===branch)),
+  filtered=withinBranch.filter(r=>inLane(r,lane)).sort(sortRuns);
+ const laneCounts={suite:0,checks:0,metadata:0,all:withinBranch.length};
+ for(const r of withinBranch)laneCounts[classifyRunLane(r).lane]++;
  const branchCounts=new Map();
  if(metadata?.defaultBranch)branchCounts.set(metadata.defaultBranch,{name:metadata.defaultBranch,count:0,scope:'main'});
  for(const r of all){if(!r.branch)continue;const entry=branchCounts.get(r.branch)||{name:r.branch,count:0,scope:r.branchScope};if(entry.count&&entry.scope!==r.branchScope)entry.scope='mixed';else if(!entry.count)entry.scope=r.branchScope;entry.count++;branchCounts.set(r.branch,entry)}
@@ -519,14 +582,16 @@ function summarize(repo,runs,period,limit,scope,branch,now,thresholds,metadata){
   partial:filtered.filter(r=>r.reportStatus==='partial').length,queue:all.filter(r=>r.branchScope==='queue').length,
   main:all.filter(r=>r.branchScope==='main').length,costKnown:filtered.filter(r=>r.estimatedCostUsd!==null).length};
  const warnings=[];
- if(!filtered.length)warnings.push('No imported test-related runs for this branch scope.');
+ if(lane==='suite'&&(laneCounts.checks||laneCounts.metadata))warnings.push(`Excluded ${laneCounts.checks} check-only and ${laneCounts.metadata} metadata-only runs from suite trends. Choose Checks or All to include them.`);
+ if(lane==='all'&&laneCounts.checks+laneCounts.metadata)warnings.push('All runs mixes different workflow lanes; averages may hide changes in test-suite duration.');
+ if(!filtered.length)warnings.push('No imported runs match this branch and workflow lane.');
  if(counts.queue&&scope==='main')warnings.push('Merge queue candidates are excluded from actual default-branch runs; use All or Queue to see them.');
  if(filtered.some(r=>r.estimatedCostUsd===null||!r.costComplete))warnings.push('Cost is an estimate for runners with configured rates only. Unknown costs are not zero.');
  if(counts.missing+counts.expired+counts.invalid+counts.partial)warnings.push('Some test-related runs have missing, expired, invalid or partial reports; test metrics are incomplete.');
  if(filtered.some(r=>r.coverageScope==='xccov-report')&&filtered.some(r=>r.coverageScope==='application-full-denominator'))warnings.push('Raw Xcode target coverage is not the application gate; chart prefers the complete application denominator where available.');
  if(filtered.some(r=>r.source==='ledger-baseline'&&!r.startedAt))warnings.push('Historical seed dates come from artifact creation; workflow durations and billed minutes require GitHub job metadata.');
  if(latestReport&&slow.some(t=>t.health.baselineSamples<thresholds.minSamples))warnings.push('Relative expensive tests can be flagged with limited comparable history; timing regressions require a baseline.');
- return {repo,scope,branch:branch||null,period,metadata,branches,thresholds,buckets,latest:latest?compactRun(latest):null,
+ return {repo,scope,branch:branch||null,lane,laneCounts,period,metadata,branches,thresholds,buckets,latest:latest?compactRun(latest):null,
   slowRun:latestReport?{runId:latestReport.runId,attempt:latestReport.attempt}:null,
   slowTests:slow.map(t=>({id:t.id,latestSeconds:t.durationSeconds,...t.health})),alerts:trendAlerts(filtered,period),warnings,counts};
 }
@@ -611,9 +676,9 @@ export function createTestHealthStore(dir,{client=githubActionsClient(),now=()=>
   const artifacts=[],reports=[],seenIds=new Set(),seenHashes=new Set();let invalid=0,expired=0,matched=0;
   for(const a of rawArtifacts){
    if(!positiveId(a.id)||seenIds.has(Number(a.id))||!artifactAttempt(a,raw,meta.id))continue;
-   if(!reportLike(a.name||'')&&!artifactNames.includes(a.name))continue;
+   if(!reportLike(a.name||'')&&!artifactNames.includes(a.name)&&!(!excludedReport(a.name||'')&&/(?:^|[-_])(?:ios|android|swift|xcode|simulator|ui|unit|e2e|integration)[-_](?:test[-_])?attempt[-_]\d+/i.test(a.name||''))&&!(executionEvidence(jobData.jobs).suite.length&&!excludedReport(a.name||'')&&/\battempt[-_]\d+\b/i.test(a.name||'')))continue;
    seenIds.add(Number(a.id));matched++;
-   const entry=artifactInfo(a,'pending');artifacts.push(entry);
+   const entry={...artifactInfo(a,'pending'),declaredTestReport:declaredTestReport(a.name)||artifactNames.includes(a.name)};artifacts.push(entry);
    if(a.expired||entry.expiresAt&&Date.parse(entry.expiresAt)<=now()){entry.status='expired';expired++;continue}
    if(matched>MAX_ARTIFACTS||entry.sizeBytes!==null&&entry.sizeBytes>MAX_ZIP){entry.status='invalid';entry.reason='Report artifact exceeds configured import bounds';invalid++;continue}
    try{
@@ -627,12 +692,29 @@ export function createTestHealthStore(dir,{client=githubActionsClient(),now=()=>
   }
   if(signal?.aborted)throw Error('Import canceled');
   const merged=mergedReports(reports),has=reports.length>0;
-  const looksTest=/test|coverage|junit/i.test(raw.name||'')||/test|coverage|junit/i.test(raw.path||'')||jobs.some(j=>/test|coverage|junit/i.test(j.name||''));
-  const testRelated=has||matched>0||looksTest||existing?.testRelated||false;
+  if(existing?.reportStatus==='partial'){
+   const currentIds=new Set(merged.tests.map(t=>t.id));
+   if(!has||array(existing.tests).some(t=>!currentIds.has(t.id))||
+      existing.coveragePct!==null&&merged.coverage===null){
+    const environment={...existing.environment};
+    if(jobs.length)environment.runnerLabels=[...new Set(jobData.jobs.flatMap(j=>j.labels))].sort();
+    const preserved={};
+    if(common.runnerMinutes===null&&existing.runnerMinutes!==null){
+     preserved.runnerMinutes=existing.runnerMinutes;preserved.runnerMinutesBasis=existing.runnerMinutesBasis;preserved.macRunnerMinutes=existing.macRunnerMinutes;
+    }
+    if(common.estimatedCostUsd===null&&existing.estimatedCostUsd!==null){
+     preserved.estimatedCostUsd=existing.estimatedCostUsd;preserved.costBasis=existing.costBasis;preserved.costComplete=existing.costComplete;
+    }
+    if(!jobs.length&&existing.jobs?.length)preserved.jobs=existing.jobs;
+    return add({...existing,...common,...preserved,source:existing.source,environment,warnings:[...new Set([...(existing.warnings||[]),...warnings,'A later artifact read did not reproduce the existing partial evidence. Preserved the earlier imported report.'])]});
+   }
+  }
+  const lane=classifyRunLane({...common,tests:merged.tests,reportKind:merged.reportKind,reportStatus:has?'available':'missing',artifacts});
+  const testRelated=lane.lane!=='metadata';
   const reportStatus=has?(invalid||expired||merged.warnings.some(w=>/differ|multiple Xcode|Multiple report environments/i.test(w))?'partial':'available'):
-   invalid?'invalid':expired?'expired':testRelated?'missing':'not-applicable';
+   lane.lane==='suite'?(invalid?'invalid':expired?'expired':'missing'):'not-applicable';
   const counts=testCounts(merged.tests),environment={...merged.environment,runnerLabels:[...new Set(jobData.jobs.flatMap(j=>j.labels))].sort()};
-  return add({...common,testRelated,artifacts,reportStatus,reportKind:merged.reportKind,
+  return add({...common,...lane,testRelated,artifacts,reportStatus,reportKind:merged.reportKind,
    reportIssue:!has?(reportStatus==='expired'?'Relevant artifact has expired':reportStatus==='invalid'?'Report could not be read':reportStatus==='missing'?'No recognized test report for this exact attempt':null):null,
    coveragePct:merged.coverage?.pct??null,coverageScope:merged.coverage?.scope??null,coverage:merged.coverage,
    selectionScope:merged.selectionScope,environment,summaryDurationSeconds:merged.summaryDurationSeconds,
@@ -648,7 +730,11 @@ export function createTestHealthStore(dir,{client=githubActionsClient(),now=()=>
   const start=since===undefined?undefined:timestamp(since);if(since!==undefined&&!start)throw Error('Invalid historical import start date');
   const end=before===undefined?undefined:timestamp(before);if(before!==undefined&&!end)throw Error('Invalid historical import end date');
   const meta=await metadata(repo,signal);
-  let scanned=0,imported=0,skipped=0,attempts=0,ancestryChecks=0;const errors=[];
+  let scanned=0,imported=0,skipped=0,attempts=0,ancestryChecks=0,rechecked=0;const errors=[],checked=new Set();
+  const incomplete=repoRuns(repo).filter(r=>r.reportStatus==='available'&&!r.metadataComplete&&(!r.lastCheckedAt||now()-Date.parse(r.lastCheckedAt)>=5*60*1000))
+   .sort((a,b)=>(Date.parse(a.lastCheckedAt)||0)-(Date.parse(b.lastCheckedAt)||0)||sortRuns(b,a)).slice(0,8);
+  for(const r of incomplete){if(signal?.aborted)break;checked.add(runKey(repo,r.runId,r.attempt));rechecked++;
+   try{await ingestRun(repo,r.runId,{attempt:r.attempt,signal});imported++}catch(e){errors.push({runId:r.runId,attempt:r.attempt,error:safeError(e)});add({...r,lastCheckedAt:new Date(now()).toISOString()})}}
   for(let page=1;scanned<limit&&page<=5;page++){
    if(signal?.aborted)break;
    const perPage=Math.min(limit,30),result=await client.listRuns(repo,{page,perPage,since:start,before:end,signal});
@@ -661,7 +747,8 @@ export function createTestHealthStore(dir,{client=githubActionsClient(),now=()=>
     // Scan exact past attempts, latest first; bounded across all runs.
     for(let attempt=Number(raw.run_attempt);attempt>=1&&attempt>Number(raw.run_attempt)-10&&attempts<100;attempt--){
      if(signal?.aborted)break;
-     const existing=state.runs[runKey(repo,raw.id,attempt)];
+     const attemptKey=runKey(repo,raw.id,attempt);if(checked.has(attemptKey)){skipped++;continue}checked.add(attemptKey);
+     const existing=state.runs[attemptKey];
      if(existing?.reportStatus==='available'&&existing.metadataComplete){
       if(ancestryChecks<10&&existing.branchScope==='queue'&&existing.queueTarget===meta.defaultBranch&&existing.defaultBranchContains!=='verified-ancestor'&&client.defaultBranchContains&&
          (!existing.ancestryCheckedAt||now()-Date.parse(existing.ancestryCheckedAt)>30*60*1000)){
@@ -678,7 +765,7 @@ export function createTestHealthStore(dir,{client=githubActionsClient(),now=()=>
    }
    if(rows.length<perPage||attempts>=100)break;
   }
-  return {repo,requested:limit,scanned,imported,skipped,errors,complete:!signal?.aborted};
+  return {repo,requested:limit,scanned,imported,skipped,rechecked,errors,complete:!signal?.aborted};
  }
  async function backfill(repo,options={}){
   repo=requireRepo(repo);if(backfills.has(repo))return backfills.get(repo);
@@ -743,20 +830,22 @@ export function createTestHealthStore(dir,{client=githubActionsClient(),now=()=>
   return {repo,imported,skipped,enriched};
  }
  function queryScope(scope){if(!['main','queue','other','all'].includes(scope))throw Error('Invalid test-health branch scope');return scope}
+ function queryLane(lane){if(!['suite','checks','all'].includes(lane))throw Error('Invalid test-health workflow lane');return lane}
  function queryBranch(branch){if(branch!==undefined&&branch!==null&&(typeof branch!=='string'||branch.length>300))throw Error('Invalid test-health branch');return branch||null}
- function summary(repo,{period='day',limit=30,scope='all',branch}={}){
-  repo=requireRepo(repo);queryScope(scope);branch=queryBranch(branch);if(!['day','week','month'].includes(period))throw Error('Invalid trend period');
+ function summary(repo,{period='day',limit=30,scope='all',branch,lane='suite'}={}){
+  repo=requireRepo(repo);queryScope(scope);queryLane(lane);branch=queryBranch(branch);if(!['day','week','month'].includes(period))throw Error('Invalid trend period');
   limit=Math.min(90,Math.max(1,Number.isSafeInteger(limit)?limit:30));
-  return summarize(repo,repoRuns(repo),period,limit,scope,branch,now(),settings,state.repositories[repo]||null);
+  return summarize(repo,repoRuns(repo),period,limit,scope,branch,lane,now(),settings,state.repositories[repo]||null);
  }
- function runs(repo,{page=1,pageSize=20,scope='all',branch}={}){
-  repo=requireRepo(repo);queryScope(scope);branch=queryBranch(branch);page=Math.min(1000,Math.max(1,Number.isSafeInteger(page)?page:1));pageSize=Math.min(100,Math.max(1,Number.isSafeInteger(pageSize)?pageSize:20));
-  const values=repoRuns(repo).filter(r=>r.testRelated&&eligibleScope(r,scope)&&(!branch||r.branch===branch)).sort(sortRuns),start=(page-1)*pageSize;
+ function runs(repo,{page=1,pageSize=20,scope='all',branch,lane='suite'}={}){
+  repo=requireRepo(repo);queryScope(scope);queryLane(lane);branch=queryBranch(branch);page=Math.min(1000,Math.max(1,Number.isSafeInteger(page)?page:1));pageSize=Math.min(100,Math.max(1,Number.isSafeInteger(pageSize)?pageSize:20));
+  const values=repoRuns(repo).filter(r=>inLane(r,lane)&&eligibleScope(r,scope)&&(!branch||r.branch===branch)).sort(sortRuns),start=(page-1)*pageSize;
   return {items:values.slice(start,start+pageSize).map(compactRun),page,pageSize,total:values.length,hasMore:start+pageSize<values.length};
  }
  function detail(repo,id,attempt){
   repo=requireRepo(repo);id=requireId(id,'run');attempt=requireId(attempt,'attempt');
-  const r=state.runs[runKey(repo,id,attempt)];return r?{...r,cohortKey:envKey(r),tests:assessTests(r,repoRuns(repo),settings)}:null;
+  const r=state.runs[runKey(repo,id,attempt)];if(!r)return null;const tests=assessTests(r,repoRuns(repo),settings);
+  return {...presentedRun(r),cohortKey:envKey(r),tests,healthAction:healthRunAction(r,tests)};
  }
  return {backfill,ingestRun,importLedgerBaseline,summary,runs,detail};
 }
