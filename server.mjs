@@ -1,3 +1,5 @@
+import {actionReceipts} from './action-receipts.mjs';
+const receipts=actionReceipts();
 import http from 'node:http';
 import {readFileSync,mkdirSync,writeFileSync,renameSync,existsSync,statSync} from 'node:fs';
 import path from 'node:path';
@@ -384,7 +386,7 @@ async function reviewAction({id,choice,digest}){
 }
 const host='127.0.0.1',port=Number(process.env.PORT||4317);
 const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"};
-const assets={'/':['index.html','text/html'], '/board.js':['board.js','text/javascript'], '/style.css':['style.css','text/css'], '/health-dashboard.js':['health-dashboard.js','text/javascript'], '/test-health.css':['test-health.css','text/css']};
+const assets={'/pending.js':['pending.js','text/javascript'],'/':['index.html','text/html'], '/board.js':['board.js','text/javascript'], '/style.css':['style.css','text/css'], '/health-dashboard.js':['health-dashboard.js','text/javascript'], '/test-health.css':['test-health.css','text/css']};
 async function body(req){let s='';for await(const c of req){s+=c;if(s.length>12000)throw Error('Request too large.')}return JSON.parse(s||'{}')}
 async function rawWebhook(req){const chunks=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>MAX_WEBHOOK_BYTES)return null;chunks.push(chunk)}return Buffer.concat(chunks)}
 const listener=http.createServer(async(req,res)=>{
@@ -398,6 +400,7 @@ const listener=http.createServer(async(req,res)=>{
   const receipt=healthService.webhook.receive(req.headers,raw);const {status:code,...result}=receipt;out(code,result);if(result.queued)void healthService.webhook.drain();return;
  }
  if(req.method==='POST'&&(req.headers.origin!=='http://'+host+':'+port||req.headers['x-spectral-token']!==token||req.headers['content-type']!=='application/json'))return out(403,{error:'Only this local Spectral tab can make changes.'});
+ if(req.method==='POST'&&u.pathname==='/api/action-status')return out(200,receipts.status((await body(req)).operationId));
  if(req.method==='GET'&&u.pathname==='/core.mjs'){res.writeHead(200,{...headers,'Content-Type':'text/javascript'});res.end(readFileSync(path.join(root,'core.mjs')));return}
  if(req.method==='GET'&&assets[u.pathname]){const [f,m]=assets[u.pathname];res.writeHead(200,{...headers,'Content-Type':m});res.end(readFileSync(path.join(root,'public',f)));return}
  if(req.method==='GET'&&u.pathname==='/api/config')return out(200,{token,default:defaultRepo(),boardSelection:readBoardRepositories(dir),healthDefault:healthService.watchedRepos()[0]||defaultRepo(),nomacLimits:NOMAC_LIMITS,nomacQueueSeconds:NOMAC_QUEUE_SECONDS,jobProgress:true,reviewFeedback:true,commentReceipts:true,batchWorkflows:false});
@@ -418,8 +421,8 @@ const listener=http.createServer(async(req,res)=>{
    const detail=healthStore.detail(repo,runId,attempt);return detail?out(200,{...detail,canAct:!demo&&await hasWrite(repo)&&!!nomacKey()}):out(404,{error:'Test run not found. Sync run history first.'});
   }
   if(req.method==='GET'&&operation==='jobs')return out(200,{jobs:db.jobs.filter(j=>sameRepo(j.repo,repo)&&healthKinds.has(j.kind)).filter((j,i,list)=>i>=list.length-30||['running','publishing','queued','submitting','needs-review'].includes(j.state)).map(describeJob)});
-  if(req.method==='POST'&&operation==='sync'){if(demo)throw Error('Choose a real GitHub repository to import reports.');return out(202,await healthService.startSync(repo,{limit:input.limit??30,before:input.before}))}
-  if(req.method==='POST'&&operation==='action')return out(200,await startHealthAction(input));
+  if(req.method==='POST'&&operation==='sync'){if(demo)throw Error('Choose a real GitHub repository to import reports.');return out(202,await receipts.run(input,()=>healthService.startSync(repo,{limit:input.limit??30,before:input.before})))}
+  if(req.method==='POST'&&operation==='action')return out(200,await receipts.run(input,startHealthAction));
   return out(404,{error:'Test health endpoint not found.'});
  }
  if(req.method==='POST'&&u.pathname==='/api/pr-feedback'){
@@ -456,14 +459,14 @@ const listener=http.createServer(async(req,res)=>{
  if(!j||(!isDemo(j.repo)&&!await hasWrite(j.repo)))return out(404,{error:'No job details.'});
  return out(200,{detail:jobDetail(j),progress:publicProgress(j)});
  }
- if(req.method==='POST'&&u.pathname==='/api/review')return out(200,await reviewAction(await body(req)));
- if(req.method==='POST'&&u.pathname==='/api/batch')return out(200,await batchAction(await body(req)));
- if(req.method==='POST'&&u.pathname==='/api/action')return out(200,await action(await body(req)));
+ if(req.method==='POST'&&u.pathname==='/api/review')return out(200,await receipts.run(await body(req),reviewAction));
+ if(req.method==='POST'&&u.pathname==='/api/batch')return out(200,await receipts.run(await body(req),batchAction));
+ if(req.method==='POST'&&u.pathname==='/api/action')return out(200,await receipts.run(await body(req),action));
  if(req.method==='POST'&&u.pathname==='/api/cancel'){
- const {id}=await body(req),c=active.get(id);if(!c)throw Error('No active job.');c.abort();return out(200,{ok:true});
+ return out(200,await receipts.run(await body(req),({id})=>{const c=active.get(id);if(!c)throw Error('No active job.');c.abort();return {ok:true}}));
  }
  return out(404,{error:'Not found.'});
- }catch(e){if(!res.headersSent)out(400,{error:fail(e)});else res.destroy();}
+ }catch(e){if(!res.headersSent)out(e.uncertain?503:400,{error:fail(e)});else res.destroy();}
 });
 listener.listen(port,host,()=>console.log('Spectral: http://'+host+':'+port));
 async function recover(){
