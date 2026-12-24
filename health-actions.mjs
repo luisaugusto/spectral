@@ -17,19 +17,28 @@ const text = (v, n = 600) =>
     .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, ' ')
     .trim()
     .slice(0, n);
+const stripHtmlLikeTagsFully = (input) => {
+  let current = String(input ?? '');
+  let previous;
+  do {
+    previous = current;
+    current = current.replace(/<[^>]*>/g, '');
+  } while (current !== previous);
+  return current;
+};
 // Do not carry external links, raw logs, @mentions, or issue-closing directives
 // from model text into an issue/PR. Explicit GitHub run links are added by host.
 const publicText = (v, n = 2500) =>
-  text(v, n)
-    .replace(/https?:\/\/[^\s<>)\]]+/gi, '[link removed]')
-    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/@(?=[\w-])/g, '@\u200b')
-    .replace(
-      /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b(?=[\s:]+(?:#\d+|[\w.-]+\/[\w.-]+#\d+))/gi,
-      'Addresses',
-    )
-    .replace(/<[^>]*>/g, '')
-    .replace(/\b(?:nmk_|gh[pousr]_)[A-Za-z0-9_-]+/g, '[redacted]');
+  stripHtmlLikeTagsFully(
+    text(v, n)
+      .replace(/https?:\/\/[^\s<>)\]]+/gi, '[link removed]')
+      .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+      .replace(/@(?=[\w-])/g, '@\u200b')
+      .replace(
+        /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b(?=[\s:]+(?:#\d+|[\w.-]+\/[\w.-]+#\d+))/gi,
+        'Addresses',
+      ),
+  ).replace(/\b(?:nmk_|gh[pousr]_)[A-Za-z0-9_-]+/g, '[redacted]');
 const safeTest = (v) => {
   if (
     typeof v !== 'string' ||
