@@ -49,7 +49,7 @@ const runDurationHelp=r=>finite(r.durationSeconds)?text(r.durationBasis,'Workflo
 const periods={day:'day over day',week:'week over week',month:'month over month'};
 const metrics=[
  {key:'coveragePct',label:'Code coverage',fmt:percentage,delta:(v,p)=>signed(v-p,' pp'),direction:'up',note:'Reported coverage only; missing reports are excluded.'},
- {key:'estimatedCostUsd',label:'Estimated runner cost',fmt:currency,delta:(v,p)=>p>0?signed((v-p)/p*100,'%'):v===p?'0%':'No prior cost',direction:'down',note:'Known estimates, including failed or canceled jobs. Not billing totals.'},
+ {key:'averageEstimatedCostUsd',label:'Average estimated runner cost per attempt',skipGaps:true,fmt:currency,delta:(v,p)=>p>0?signed((v-p)/p*100,'%'):v===p?'0%':'No prior cost',direction:'down',note:'Mean of known priced attempts, including failed or canceled attempts. Partial estimates include only priced runners; not billed totals.'},
  {key:'durationSeconds',label:'Wall duration',fmt:duration,delta:(v,p)=>p>0?signed((v-p)/p*100,'%'):v===p?'0%':'No prior time',direction:'down',note:'Average workflow wall time. Compare matching lanes and cohorts.'},
  {key:'runnerMinutes',label:'Runner occupancy',fmt:x=>finite(x)?duration(x*60):'—',delta:(v,p)=>p>0?signed((v-p)/p*100,'%'):v===p?'0%':'No prior time',direction:'down',note:'Average known summed runner time; historical log spans are proxies.'}
 ];
@@ -61,13 +61,13 @@ function adjacentDates(a,b,period){
  return next.toISOString().slice(0,10)===new Date(b).toISOString().slice(0,10);
 }
 export function trendDelta(buckets,period,metric){
- const sorted=ordered(buckets),last=sorted.at(-1),prev=sorted.at(-2);
- if(!last||!prev||!adjacentDates(prev.date,last.date,period)||!finite(last[metric.key])||!finite(prev[metric.key]))return null;
+ const sorted=ordered(buckets).filter(b=>!metric.skipGaps||finite(b[metric.key])),last=sorted.at(-1),prev=sorted.at(-2);
+ if(!last||!prev||(!metric.skipGaps&&!adjacentDates(prev.date,last.date,period))||!finite(last[metric.key])||!finite(prev[metric.key]))return null;
  const diff=last[metric.key]-prev[metric.key];return {label:metric.delta(last[metric.key],prev[metric.key]),tone:diff===0?'neutral':(metric.direction==='up'?diff>0:diff<0)?'good':'bad'};
 }
 function svg(tag,attributes={}){const n=document.createElementNS(svgNS,tag);for(const [k,v] of Object.entries(attributes))n.setAttribute(k,String(v));return n;}
 function trendChart(buckets,metric,period){
- const points=ordered(buckets),valid=points.filter(b=>finite(b[metric.key]));
+ const points=ordered(buckets).filter(b=>!metric.skipGaps||finite(b[metric.key])),valid=points.filter(b=>finite(b[metric.key]));
  if(!valid.length)return empty('No reported data','Sync a repository with compatible test artifacts to populate this trend.');
  const chart=svg('svg',{viewBox:'0 0 340 116',role:'img','aria-label':metric.label+' over time: '+valid.map(b=>day(b.date)+' '+metric.fmt(b[metric.key])).join(', '),class:'th-chart'});
  const w=340,h=116,left=3,right=5,top=11,bottom=26;
@@ -78,10 +78,10 @@ function trendChart(buckets,metric,period){
  let pen='',prev=null;
  for(const b of points){
   if(!finite(b[metric.key])){prev=null;continue}
-  pen+=(prev&&adjacentDates(prev.date,b.date,period)?' L':' M')+x(b).toFixed(2)+' '+y(b).toFixed(2);prev=b;
+  pen+=(prev&&(metric.skipGaps||adjacentDates(prev.date,b.date,period))?' L':' M')+x(b).toFixed(2)+' '+y(b).toFixed(2);prev=b;
  }
  chart.append(svg('path',{d:pen.trim(),class:'th-line','stroke-linejoin':'round','stroke-linecap':'round',fill:'none'}));
- for(const b of valid){const p=svg('circle',{cx:x(b),cy:y(b),r:2.7,class:'th-point'});const hint=svg('title');hint.textContent=day(b.date)+' · '+metric.fmt(b[metric.key]);p.append(hint);chart.append(p);}
+ for(const b of valid){const p=svg('circle',{cx:x(b),cy:y(b),r:2.7,class:'th-point'});const hint=svg('title');hint.textContent=day(b.date)+' · '+metric.fmt(b[metric.key])+(metric.skipGaps?' · '+number(b.costKnownCount)+' priced attempts · '+number(b.costPartialCount)+' partial estimates':'');p.append(hint);chart.append(p);}
  const start=svg('text',{x:left,y:h-4,class:'th-axis'});start.textContent=day(points[0].date);chart.append(start);
  if(points.length>1){const end=svg('text',{x:w-right,y:h-4,'text-anchor':'end',class:'th-axis'});end.textContent=day(points.at(-1).date);chart.append(end);}
  return chart;
@@ -90,9 +90,10 @@ function trendCard(buckets,period,metric){
  const n=node('article','th-trend'),last=ordered(buckets).filter(b=>finite(b[metric.key])).at(-1);
  n.append(node('span','th-trend-label',metric.label),node('strong','th-value',metric.fmt(last?.[metric.key])));
  const change=trendDelta(buckets,period,metric);
- n.append(append(node('div','th-change'),status(change?.tone??'neutral',change?.label??'No comparable previous '+period),node('span','th-muted',periods[period])));
+ n.append(append(node('div','th-change'),status(change?.tone??'neutral',change?.label??'No comparable previous '+period),node('span','th-muted',metric.skipGaps?'versus previous observed '+period:periods[period])));
  n.append(trendChart(buckets,metric,period));
  n.append(node('small','th-muted',(last?'Latest reported '+day(last.date)+'. ':'')+metric.note));
+ if(metric.skipGaps&&last)n.append(node('small','th-muted',number(last.costKnownCount)+' of '+number(last.workflowCount)+' attempts priced · '+number(last.costPartialCount)+' partial estimates; periods without priced runs omitted.'));
  if(metric.key==='durationSeconds'&&last)n.append(node('small','th-muted','Median '+duration(last.p50DurationSeconds)+' · p90 '+duration(last.p90DurationSeconds)));
  return n;
 }
@@ -176,7 +177,7 @@ function health(t){
  return {...h,state,tone:state==='healthy'?'good':state==='unhealthy'?'warn':'neutral',reason:text(h.reason,state==='unknown'?'No comparable baseline.':'No rationale reported.')};
 }
 function jobLabel(j){return j.kind==='investigate-tests'?'Investigate test health':j.kind==='fix-test'?'Optimize slow test':labelCase(j.kind);}
-function jobTarget(j){return text(j.testId??j.testHealth?.testId??j.target?.testId,'Repository test health');}
+function jobTarget(j){return text(j.suiteId??j.health?.suiteId??j.testId??j.testHealth?.testId??j.target?.testId,'Repository test health');}
 
 export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notify=()=>{},limit=40,root=document.getElementById('test-monitoring')}){
  let repo=validRepo(defaultRepo)?defaultRepo.toLowerCase():'',choices=[],scope='queue',branch='',lane='suite',branchOptions=[],period='day',page=1,testPage=1,testFilter='all',summary=null,runs=null,jobs=[],detail=null,selected=null,visible=false,version=0,jobVersion=0,loading=false,detailLoading=false,syncing=false,loadError='',detailError='',jobError='',pendingAction=false,syncMessage='',syncTimer=null,autoSync=false,lastRefreshAt=0;
@@ -222,26 +223,27 @@ export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notif
  }
  function oneRun(r){if(!r?.runId)return;loading=false;selected={runId:r.runId,attempt:r.attempt??1};detail=null;testFilter='all';testPage=1;detailError='';render();void loadDetail();}
  function back(){version++;selected=null;detail=null;detailLoading=false;detailError='';render();if(!summary||!runs)void refresh();}
- function jobBlockReason(kind,r,testId){
+ function jobBlockReason(kind,r,testId,suiteId){
   if(pendingAction)return 'Another action is being submitted.';
   if(!r?.runId)return 'The exact workflow run is unavailable.';
   if((detail?.canAct??summary?.canAct)===false)return 'Connect NoMac and write access to this repository to start a paid job.';
   if(jobs.some(j=>active(j)))return 'A test-health job is already running or awaiting review.';
+  if(suiteId){const suite=summary?.slowSuites?.find(s=>s.id===suiteId);if(suite?.actionable!==true)return text(suite?.actionReason,'Not enough verified matching suite reports.');}
   if(testId){
-   const h=keyRun(detail)===keyRun(r)?detail?.tests?.find(t=>t.id===testId)?.health:summary?.slowTests?.find(t=>t.id===testId);
+   const h=detail?.tests?.find(t=>t.id===testId)?.health;
    if(h?.actionable!==true)return text(h?.actionReason,'Not enough verified comparable history for a paid test action.');
   }
   return null;
  }
- function actionControl(label,kind,r,testId,warningId,primary=false){
-  const reason=jobBlockReason(kind,r,testId),box=node('div','th-action-control');
-  box.append(btn(label,()=>void startAction(kind,r,testId,warningId),primary?'th-primary':'th-secondary',!!reason,reason||'Start a paid agent job with the selected evidence.'));
+ function actionControl(label,kind,r,testId,warningId,primary=false,suiteId){
+  const reason=jobBlockReason(kind,r,testId,suiteId),box=node('div','th-action-control');
+  box.append(btn(label,()=>void startAction(kind,r,testId,warningId,suiteId),primary?'th-primary':'th-secondary',!!reason,reason||'Start a paid agent job with the selected evidence.'));
   if(reason)box.append(node('small','th-muted th-block',reason));
   return box;
  }
- async function startAction(kind,r,testId,warningId){
-  if(jobBlockReason(kind,r,testId))return;const chosenRepo=repo;pendingAction=true;render();
-  try{const result=await request('/api/test-health/action',{repo:chosenRepo,kind,runId:r.runId,attempt:r.attempt??1,scope,period,lane,...(branch?{branch}:{}),...(testId?{testId}:{}),...(warningId?{warningId}:{})});if(chosenRepo!==repo)return;
+ async function startAction(kind,r,testId,warningId,suiteId){
+  if(jobBlockReason(kind,r,testId,suiteId))return;const chosenRepo=repo;pendingAction=true;render();
+  try{const result=await request('/api/test-health/action',{repo:chosenRepo,kind,runId:r.runId,attempt:r.attempt??1,scope,period,lane,...(branch?{branch}:{}),...(testId?{testId}:{}),...(suiteId?{suiteId}:{}),...(warningId?{warningId}:{})});if(chosenRepo!==repo)return;
    if(result.run&&typeof result.run==='object'&&result.run.id&&!jobs.some(j=>j.id===result.run.id))jobs.unshift(result.run);
    notify(kind==='fix-test'?'Optimization job started.':'Investigation started.');
    await refreshJobs();
@@ -290,19 +292,19 @@ export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notif
   overview.append(details);
   if(s.webhook){const relay=node('p','th-muted th-relay',s.webhook.configured?'Signed webhook receiver enabled; HTTPS relay required.':'Live webhook delivery requires a configured HTTPS relay. This local app polls watched repositories every few minutes.');if(s.webhook.configured){relay.append(document.createTextNode(' '+number(s.webhook.pending)+' pending · '+number(s.webhook.failed)+' failed deliveries.'));}overview.append(relay);}
   if(scope==='main'&&!buckets.length){overview.append(append(empty('No default-branch test runs','Merge-queue results may still provide your most useful timing history.'),btn('Show all runs',()=>selectScope('all'),'th-secondary')));}
-  const warnings=arr(s.warnings),alerts=arr(s.alerts),slowTests=arr(s.slowTests),warnPanel=section('Test health signals','Savings estimates use existing reports. No paid investigation is required. Regression estimates are test work, not runner wall time or billing.');
-  if(!alerts.length&&slowTests.length&&!slowTests.some(t=>t.regression))warnPanel.append(node('p','th-muted','No actionable regression in this snapshot. Relatively expensive tests can still be optimization candidates.'));
-  if(!alerts.length&&!slowTests.length){warnPanel.append(empty('No flagged regressions in this snapshot',s.latest?'Only tests with a sufficient comparable baseline can be classified.':'No comparable test data yet.'));}
+  const warnings=arr(s.warnings),alerts=arr(s.alerts),slowSuites=arr(s.slowSuites),warnPanel=section('Test suite health','Largest suites by measured case work, not runner wall time or billing. Savings estimates use existing reports. No paid investigation is required.');
+  if(!alerts.length&&slowSuites.length&&!slowSuites.some(t=>t.regression))warnPanel.append(node('p','th-muted','No actionable regression in this snapshot. Relatively expensive suites can still be optimization candidates.'));
+  if(!alerts.length&&!slowSuites.length)warnPanel.append(empty('No flagged suites in this snapshot',s.latest?'Suite regressions require matching inventory, outcomes and execution environment.':'No comparable test data yet.'));
   for(const alert of alerts){const row=append(node('div','th-warning'),status('warn','Unhealthy'),append(node('div'),node('strong','',alert.message)));
    row.append(actionControl('Investigate','investigate-tests',alert,null,alert.id));warnPanel.append(row)}
   for(const w of warnings)warnPanel.append(node('p','th-muted',typeof w==='string'?w:text(w.message??w.reason,'Report warning')));
-  for(const t of slowTests.slice(0,10)){
-   const info=append(node('div'),node('strong','th-test-name',text(t.id,'Unknown test')),node('p','th-muted',text(t.reason,'Above the comparable baseline')),node('small','th-muted','Latest '+duration(t.latestSeconds)+' · baseline '+duration(t.baselineMedianSeconds)+' · p95 '+duration(t.baselineP95Seconds)+' · '+number(t.baselineSamples)+' samples'));
-   const row=append(node('div','th-warning'),status('warn',signalLabel(t)),info,append(node('div','th-regression'),node('strong','',signed(t.deltaPct,'%')),node('small','th-muted',savingsText(t))));
-   const source=s.slowRun||s.latest;if(source)row.append(actionControl('Investigate','investigate-tests',source,t.id));
+  for(const t of slowSuites.slice(0,10)){
+   const info=append(node('div'),node('strong','th-test-name',text(t.id,'Unknown suite')),node('p','th-muted',text(t.reason)),node('small','th-muted',number(t.caseCount)+' cases · '+number(t.measuredCount)+' measured · '+duration(t.latestSeconds)+' · '+percentage(t.sharePct)+' of measured test work'),node('small','th-muted th-block','Median '+duration(t.baselineMedianSeconds)+' · p95 '+duration(t.baselineP95Seconds)+' · '+number(t.baselineSamples)+' matching samples'));
+   const row=append(node('div','th-warning'),status('warn',t.changedInventory?'Inventory changed':signalLabel(t)),info,append(node('div','th-regression'),node('strong','',t.regression?signed(t.deltaPct,'%'):percentage(t.sharePct)),node('small','th-muted',savingsText(t))));
+   const source=s.slowRun||s.latest;if(source){row.append(actionControl('Investigate','investigate-tests',source,null,null,false,t.id));row.append(btn('Suite details',()=>oneRun(source),'th-secondary'));}
    warnPanel.append(row);
   }
-  if(slowTests.length>10)warnPanel.append(node('p','th-muted','Showing first 10 signals. Open the latest run to review every reported test.'));
+  if(slowSuites.length>10)warnPanel.append(node('p','th-muted','Showing first 10 suites. Open the latest report to review all suites and individual tests.'));
   if(s.latest)warnPanel.append(btn('View latest run',()=>oneRun(s.latest),'th-secondary'));
   overview.append(warnPanel);
  }
@@ -357,8 +359,11 @@ export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notif
   const phases=section('Timing breakdown','Measured phases are not necessarily additive when work overlaps.');phases.append(timing(r));detailPanel.append(phases);
   if(arr(r.jobs).length){const p=section('Workflow jobs','Compute estimates are attributed to the runner job, not individual test wall time.'),{table:t,body:b}=table(['Job','Result','Duration','Estimated cost']);for(const j of r.jobs){const row=node('tr');cell(row,text(j.name,'Job'));cell(row,labelCase(j.conclusion));cell(row,duration(j.durationSeconds));cell(row,currency(j.estimatedCostUsd));b.append(row)}p.append(append(node('div','th-table-scroll'),t));detailPanel.append(p)}
   const tests=arr(r.tests).slice().sort((a,b)=>(finite(b.durationSeconds)?b.durationSeconds:-1)-(finite(a.durationSeconds)?a.durationSeconds:-1));
-  if(tests.length){const suites=new Map();for(const tcase of tests){const pieces=String(tcase.id||'Unknown').split('/'),name=pieces.length>1?pieces.slice(0,-1).join('/'):text(tcase.kind,'Unknown suite'),row=suites.get(name)||{name,count:0,seconds:0,known:0,unhealthy:0};row.count++;if(finite(tcase.durationSeconds)){row.seconds+=tcase.durationSeconds;row.known++}if(health(tcase).state==='unhealthy')row.unhealthy++;suites.set(name,row)}
-   const suitePanel=section('Test suite breakdown','Sum of measured test-case time; parallel workers may overlap. Not additional billed wall time.'),{table:st,body:sb}=table(['Suite','Cases','Measured test work','Unhealthy']);for(const suite of [...suites.values()].sort((a,b)=>b.seconds-a.seconds).slice(0,20)){const row=node('tr');cell(row,suite.name);cell(row,String(suite.count));cell(row,suite.known?duration(suite.seconds):'—');cell(row,String(suite.unhealthy));sb.append(row)}suitePanel.append(append(node('div','th-table-scroll'),st));detailPanel.append(suitePanel)}
+  if(arr(r.suites).length){
+   const suitePanel=section('Test suite breakdown','Sum of measured test-case time; parallel workers may overlap. Not additional billed wall time.'),{table:st,body:sb}=table(['Suite','Cases','Measured test work','Share','Health']);
+   for(const suite of r.suites){const row=node('tr');cell(row,suite.id);cell(row,String(suite.caseCount));cell(row,duration(suite.latestSeconds));cell(row,percentage(suite.sharePct));cell(row,signalLabel(suite),node('small','th-muted th-block',suite.reason));sb.append(row)}
+   suitePanel.append(append(node('div','th-table-scroll'),st));detailPanel.append(suitePanel)
+  }
   const testPanel=section('Ranked individual tests','Slowest recorded test first. Regressed tests exceeded past comparable timings. Expensive tests are slow relative to this run, not necessarily regressions. An unknown classification is not healthy.');
   if(tests.length)testPanel.append(append(node('div','th-run-health'),status('good',number(tests.filter(t=>health(t).state==='healthy').length)+' healthy'),status('warn',number(tests.filter(t=>health(t).state==='unhealthy').length)+' unhealthy'),status('neutral',number(tests.filter(t=>health(t).state==='unknown').length)+' unknown')));
   if(!tests.length){testPanel.append(empty('No individual test results',text(r.reportIssue,'Report status: '+reportLabel(r)+'. Test results cannot be ranked without a usable report.')));detailPanel.append(testPanel);return;}

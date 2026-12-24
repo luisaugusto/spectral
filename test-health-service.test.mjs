@@ -17,3 +17,17 @@ test('expensive-only cases may be optimized with prior evidence but cannot trigg
  expense.tests[0].health.actionable=false;expense.tests[0].health.actionReason='No prior comparable run.';
  assert.throws(()=>healthActionSnapshot(scoped,{...input,kind:'fix-test',testId:'testFoo'}),/No prior comparable run/);
 });
+
+test('suite investigation snapshots only the selected parser group and exact verified baseline attempts',()=>{
+ const cases=[{id:'ClassA/test',kind:'ClassA',durationSeconds:9,outcome:'Passed'},{id:'ClassB/other',kind:'ClassB',durationSeconds:100,outcome:'Passed'}];
+ const now={...run,tests:cases,suites:[{id:'ClassA',status:'unhealthy',actionable:true,reason:'Measured suite work',baselineRuns:[{runId:1,attempt:1}]}]};
+ const prior={...previous,tests:cases};
+ const local={...store,detail:(r,id)=>r===repo?(id===2?now:id===1?prior:null):null};
+ const input={repo,kind:'investigate-tests',scope:'all',runId:2,attempt:1,suiteId:'ClassA'};
+ const output=healthActionSnapshot(local,input);
+ assert.equal(output.selectedSuite.id,'ClassA');assert.equal(output.baseline.length,1);assert.deepEqual(output.run.tests.map(t=>t.id),['ClassA/test']);assert.deepEqual(output.baseline[0].tests.map(t=>t.id),['ClassA/test']);
+ assert.throws(()=>healthActionSnapshot(local,{...input,suiteId:'ClassB'}),/actionable/);
+ assert.throws(()=>healthActionSnapshot(local,{...input,testId:'ClassA/test'}),/Choose one suite/);
+ now.suites[0].actionable=false;now.suites[0].actionReason='Matching inventory unavailable';
+ assert.throws(()=>healthActionSnapshot(local,input),/Matching inventory unavailable/);
+});

@@ -41,9 +41,9 @@ function setup({expensiveOnly=false,chartRuns=null}={}){
   if(url.pathname.endsWith('/summary')){
    const main=url.searchParams.get('scope')==='main';
    return {repo:'example/project',scope:url.searchParams.get('scope'),period:url.searchParams.get('period'),buckets:main?[]:[
-    {date:'2026-11-19',coveragePct:78,durationSeconds:1200,estimatedCostUsd:0.1},
-    {date:'2026-11-20',coveragePct:null,durationSeconds:2400,estimatedCostUsd:0.77}
-   ],latest:main?null:run,branches:[{name:run.branch,count:2,scope:'queue'}],warnings:main?[]:['Cost estimate only'],alerts:main||expensiveOnly?[]:[{id:'duration-alert',message:warnings[0],runId:101,attempt:2}],slowTests:main?[]:[{...signal.health,id:signal.id,latestSeconds:140}],laneCounts:{suite:2,checks:1,metadata:1,all:4},counts:{runs:main?0:2,reports:main?0:1,costKnown:main?0:2},sync:{state:synced?'complete':'idle',watched:synced},webhook:{configured:false,pending:0,failed:0}};
+    {date:'2026-11-19',coveragePct:78,durationSeconds:1200,averageEstimatedCostUsd:0.1,costKnownCount:1,costPartialCount:0,workflowCount:1},
+    {date:'2026-11-20',coveragePct:null,durationSeconds:2400,averageEstimatedCostUsd:0.77,costKnownCount:2,costPartialCount:1,workflowCount:3}
+   ],latest:main?null:run,branches:[{name:run.branch,count:2,scope:'queue'}],warnings:main?[]:['Cost estimate only'],alerts:main||expensiveOnly?[]:[{id:'duration-alert',message:warnings[0],runId:101,attempt:2}],slowSuites:main?[]:[{...signal.health,id:'ExampleSuite',caseCount:3,measuredCount:2,sharePct:85,latestSeconds:140}],laneCounts:{suite:2,checks:1,metadata:1,all:4},counts:{runs:main?0:2,reports:main?0:1,costKnown:main?0:2},sync:{state:synced?'complete':'idle',watched:synced},webhook:{configured:false,pending:0,failed:0}};
   }
   if(url.pathname.endsWith('/runs'))return {items:url.searchParams.get('scope')==='main'?[]:chartRuns??(url.searchParams.get('page')==='2'?[missing]:[run]),page:Number(url.searchParams.get('page')),pageSize:chartRuns?chartRuns.length:1,total:url.searchParams.get('scope')==='main'?0:chartRuns?.length??2,hasMore:!chartRuns&&url.searchParams.get('scope')!=='main'&&url.searchParams.get('page')==='1'};
   if(url.pathname.endsWith('/detail'))return url.searchParams.get('runId')==='101'?{...run,healthAction:{actionable:!expensiveOnly},tests:[unknown,healthy,signal]}:{...missing,tests:[]};
@@ -69,6 +69,7 @@ test('Test Monitoring defaults to merge queue, filters branch, distinguishes mer
 });
 test('ranked detail filters tests and submits exact run attempt, scope and case ID',async()=>{
  const {c,root,calls}=setup();await c.refresh();
+ assert.ok(contains(root,'Test suite health'));assert.ok(contains(root,'ExampleSuite'));assert.ok(!contains(root,'Example/Slow'));
  const investigate=button(root,'Investigate');investigate.fire('click');await settle();
  const warningAction=calls.find(c=>c.path.endsWith('/action'));assert.equal(warningAction.payload.warningId,'duration-alert');assert.equal(warningAction.payload.scope,'queue');
  button(root,'Details →').fire('click');await settle();
@@ -146,4 +147,19 @@ test('recent duration chart mirrors listed attempts chronologically, distinguish
  button(root,'Default branch').fire('click');await settle();
  assert.equal(walk(root).find(n=>n.tag==='svg'&&n.attrs.class==='th-run-chart'),undefined);
  assert.ok(contains(root,'No runs in this view'));
+});
+
+test('suite investigation targets the suite, with details available and no case-level overview',async()=>{
+ const {c,root,calls}=setup();await c.refresh();
+ const buttons=walk(root).filter(n=>n.tag==='button'&&n.textContent==='Investigate');
+ buttons[1].fire('click');await settle();
+ const action=calls.find(c=>c.path.endsWith('/action')).payload;
+ assert.equal(action.suiteId,'ExampleSuite');assert.equal(action.runId,101);assert.equal(action.attempt,2);assert.equal(action.testId,undefined);
+ button(root,'Suite details').fire('click');await settle();assert.ok(contains(root,'Ranked individual tests'));
+});
+test('cost comparison skips unpriced periods without treating them as zero',()=>{
+ const {api}=setup(),m={key:'averageEstimatedCostUsd',skipGaps:true,direction:'down',delta:(a,b)=>String(a-b)};
+ const rows=[{date:'2026-11-01',averageEstimatedCostUsd:2},{date:'2026-11-02',averageEstimatedCostUsd:null},{date:'2026-11-03',averageEstimatedCostUsd:0},{date:'2026-11-04',averageEstimatedCostUsd:null}];
+ assert.equal(api.trendDelta(rows,'day',m).label,'-2');
+ assert.equal(api.trendDelta(rows,'day',{...m,skipGaps:false}),null);
 });

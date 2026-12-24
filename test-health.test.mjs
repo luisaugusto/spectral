@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync,readFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {deflateRawSync} from 'node:zlib';
-import {readReportZip,parseReportArchive,parseJUnit,createTestHealthStore,assessTests,testHealthCohortKey,classifyRunLane} from './test-health.mjs';
+import {readReportZip,parseReportArchive,parseJUnit,createTestHealthStore,assessTests,assessSuites,costBucket,testHealthCohortKey,classifyRunLane} from './test-health.mjs';
 
 const repo='org/project',sha='a'.repeat(40),iso=n=>new Date(Date.UTC(2026,11,23,12,n)).toISOString();
 const crc=bytes=>{let c=0xffffffff;for(const b of bytes){c^=b;for(let i=0;i<8;i++)c=c&1?(c>>>1)^0xedb88320:c>>>1}return (c^0xffffffff)>>>0};
@@ -267,4 +267,29 @@ test('older seeded report outside the recent list is enriched independently with
   assert.equal(sync.rechecked,1);assert.deepEqual(lookedUp,[[700,1]]);assert.equal(sync.errors.length,0);
   const run=store.detail(ledger,700,1);assert.equal(run.durationSeconds,600);assert.equal(run.coveragePct,80);assert.equal(run.tests.length,1);
  }finally{rmSync(dir,{recursive:true,force:true})}
+});
+
+test('suite work compares matching report inventory, outcomes and execution environment and ranks total contributions',()=>{
+ const history=Array.from({length:6},(_,i)=>timingRun(i+1,i,{duration:10}));
+ const current=timingRun(10,10,{duration:20});
+ current.tests.push({id:'UITests/B/test',durationSeconds:7,outcome:'Passed',executions:1});
+ const rows=assessSuites(current,history);
+ assert.equal(rows[0].id,'UITests/C');assert.equal(rows[0].latestSeconds,20);assert.equal(rows[0].regression,true);assert.equal(rows[0].estimatedRecoverableSeconds,10);
+ assert.equal(rows[0].sharePct,100*20/27);assert.equal(rows[0].baselineSamples,6);assert.equal(rows[1].actionable,false);
+ const grown=structuredClone(current);grown.tests[1].id='UITests/C/added';
+ const growth=assessSuites(grown,history)[0];assert.equal(growth.regression,false);assert.equal(growth.changedInventory,true);assert.equal(growth.estimatedRecoverableSeconds,null);assert.equal(growth.actionable,false);
+ const partial={...current,reportStatus:'partial'};assert.equal(assessSuites(partial,history)[0].regression,false);
+ const selected={...current,selectionScope:'selected'},prior=history.map(r=>({...r,selectionScope:'selected'}));
+ assert.equal(assessSuites(selected,prior)[0].actionable,false);
+ const changed=structuredClone(current);changed.tests[0].outcome='Skipped';assert.equal(assessSuites(changed,history)[0].regression,false);
+ const junit={...current,reportKind:'junit',tests:[{id:'org.Case/test/param',kind:'org.Case',durationSeconds:20,outcome:'Passed',executions:1}]};
+ assert.equal(assessSuites(junit,[])[0].id,'org.Case');
+});
+test('average cost per priced attempt is distinct from summed cost, including zero and partial estimates',()=>{
+ assert.deepEqual(costBucket([]),{estimatedCostUsd:null,averageEstimatedCostUsd:null,costKnownCount:0,costPartialCount:0});
+ assert.equal(costBucket([{estimatedCostUsd:null}]).averageEstimatedCostUsd,null);
+ const first=costBucket([{estimatedCostUsd:1,costComplete:true},{estimatedCostUsd:3,costComplete:false},{estimatedCostUsd:null}]);
+ const next=costBucket([{estimatedCostUsd:2,costComplete:true}]);
+ assert.equal(first.estimatedCostUsd,4);assert.equal(first.averageEstimatedCostUsd,next.averageEstimatedCostUsd);assert.equal(first.costKnownCount,2);assert.equal(first.costPartialCount,1);
+ assert.equal(costBucket([{estimatedCostUsd:0,costComplete:true}]).averageEstimatedCostUsd,0);
 });

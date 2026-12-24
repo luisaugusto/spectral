@@ -485,6 +485,64 @@ export function assessTests(run,runs,thresholds=DEFAULT_THRESHOLDS){
    hypotheticalSeconds:expensive&&!regression?seconds*.10:null,hypotheticalPercent:expensive&&!regression?10:null,actionable,actionReason,expensive,regression}};
  });
 }
+// Group by parser-defined identity rather than a display name. JUnit class
+// names may include package separators; parameterized case names may contain /.
+export function suiteIdForCase(t,reportKind){
+ if(reportKind==='junit')return t.kind||'Unknown suite';
+ const segments=String(t.id||'').split('/');
+ return segments.length>1?segments.slice(0,-1).join('/'):t.kind||'Unknown suite';
+}
+function groupedSuites(run){
+ const suites=new Map();
+ for(const t of run.tests||[]){
+  const id=suiteIdForCase(t,run.reportKind),g=suites.get(id)||[];
+  g.push(t);suites.set(id,g);
+ }
+ return suites;
+}
+const caseSignature=cases=>JSON.stringify(cases.map(t=>[t.id,t.outcome,t.executions,finite(t.durationSeconds)!==null]).sort((a,b)=>a[0].localeCompare(b[0])));
+const reliableCases=cases=>cases.length>0&&cases.some(t=>t.outcome==='Passed')&&cases.every(t=>t.executions===1&&
+ (t.outcome==='Skipped'||t.outcome==='Passed'&&finite(t.durationSeconds)!==null));
+const caseWork=cases=>cases.reduce((n,t)=>n+(finite(t.durationSeconds)??0),0);
+export function assessSuites(run,runs,thresholds=DEFAULT_THRESHOLDS){
+ const settings={...DEFAULT_THRESHOLDS,...thresholds},key=envKey(run),suites=groupedSuites(run),
+  total=caseWork(run.tests||[]),past=[],seen=new Set([run.runId]);
+ if(key)for(const prev of [...runs].sort(sortRuns)){
+  if(sortRuns(prev,run)<=0||seen.has(prev.runId)||!success(prev)||envKey(prev)!==key)continue;
+  seen.add(prev.runId);past.push({run:prev,suites:groupedSuites(prev)});if(past.length>=settings.window)break;
+ }
+ const ranked=[...suites].sort((a,b)=>caseWork(b[1])-caseWork(a[1])||a[0].localeCompare(b[0]));
+ return ranked.map(([id,cases],rank)=>{
+  const measured=cases.filter(t=>finite(t.durationSeconds)!==null).length,seconds=measured?caseWork(cases):null,
+   share=seconds!==null&&total>0?100*seconds/total:null,signature=caseSignature(cases);
+  const comparable=!!key&&success(run)&&reliableCases(cases);
+  const historical=past.filter(p=>p.suites.has(id));
+  const matches=comparable?historical.filter(p=>reliableCases(p.suites.get(id))&&caseSignature(p.suites.get(id))===signature&&
+   (run.selectionScope==='full'||caseSignature(p.run.tests||[])===caseSignature(run.tests||[]))):[];
+  const times=matches.map(p=>caseWork(p.suites.get(id))),median=percentile(times,.5),p95=percentile(times,.95),
+   enough=times.length>=settings.minSamples,delta=seconds!==null&&median!==null?seconds-median:null,deltaPct=delta!==null&&median>0?100*delta/median:null;
+  const regression=comparable&&enough&&delta>=settings.regressionSeconds&&deltaPct!==null&&deltaPct>=settings.regressionPct&&seconds>p95;
+  // Show the largest measured work contributors, not a percentile of individual cases.
+  const expensive=seconds!==null&&seconds>=settings.expensiveMinSeconds&&(rank<3||share>=10);
+  const status=regression||expensive?'unhealthy':comparable&&enough?'healthy':'unknown';
+  const changedInventory=!!historical.length&&matches.length===0&&comparable&&
+   historical.some(p=>caseSignature(p.suites.get(id))!==signature);
+  const actionable=status==='unhealthy'&&matches.length>0&&id.length<=400;
+  const actionReason=actionable?null:!comparable?'Complete successful reports with comparable execution environments and single, measured passing cases are required.':
+   changedInventory?'Suite inventory or outcomes changed; an exact matching baseline is required.':
+   'At least one verified prior run with identical suite case inventory and outcomes is required.';
+  const reason=regression?`Above historical p95 and +${Math.round(deltaPct)}% / +${delta.toFixed(1)}s versus comparable median.`:
+   changedInventory?'Suite inventory or outcomes changed; growth is not a timing regression.':
+   expensive?'One of the largest contributors to this run’s measured test work.':
+   enough?'Within comparable suite timing baseline.':`Only ${times.length} comparable successful suite observations; need ${settings.minSamples}.`;
+  return {id,caseCount:cases.length,measuredCount:measured,latestSeconds:seconds,sharePct:share,
+   status,reason,baselineMedianSeconds:median,baselineP95Seconds:p95,baselineSamples:times.length,
+   deltaSeconds:delta,deltaPct,estimatedRecoverableSeconds:regression?delta:null,
+   hypotheticalSeconds:expensive&&!regression?seconds*.1:null,hypotheticalPercent:expensive&&!regression?10:null,
+   actionable,actionReason,expensive,regression,changedInventory,
+   baselineRuns:matches.map(p=>({runId:p.run.runId,attempt:p.run.attempt}))};
+ });
+}
 function bucketStart(time,period){
  const d=new Date(time);d.setUTCHours(0,0,0,0);
  if(period==='week')d.setUTCDate(d.getUTCDate()-(d.getUTCDay()+6)%7);
@@ -547,6 +605,10 @@ export function trendAlerts(rows,period){
  }
  return result;
 }
+export function costBucket(rows){
+ const costs=rows.map(r=>finite(r.estimatedCostUsd)).filter(x=>x!==null),sum=costs.length?costs.reduce((a,b)=>a+b,0):null;
+ return {estimatedCostUsd:sum,averageEstimatedCostUsd:costs.length?sum/costs.length:null,costKnownCount:costs.length,costPartialCount:rows.filter(r=>finite(r.estimatedCostUsd)!==null&&r.costComplete!==true).length};
+}
 function summarize(repo,runs,period,limit,scope,branch,lane,now,thresholds,metadata){
  const all=runs.map(presentedRun),withinBranch=all.filter(r=>eligibleScope(r,scope)&&(!branch||r.branch===branch)),
   filtered=withinBranch.filter(r=>inLane(r,lane)).sort(sortRuns);
@@ -557,14 +619,14 @@ function summarize(repo,runs,period,limit,scope,branch,lane,now,thresholds,metad
  for(const r of all){if(!r.branch)continue;const entry=branchCounts.get(r.branch)||{name:r.branch,count:0,scope:r.branchScope};if(entry.count&&entry.scope!==r.branchScope)entry.scope='mixed';else if(!entry.count)entry.scope=r.branchScope;entry.count++;branchCounts.set(r.branch,entry)}
  const branches=[...branchCounts.values()].sort((a,b)=>a.name===metadata?.defaultBranch?-1:b.name===metadata?.defaultBranch?1:b.count-a.count||a.name.localeCompare(b.name));
  const latest=filtered[0]||null,latestReport=filtered.find(r=>r.tests?.length);
- const slow=latestReport?assessTests(latestReport,all,thresholds).filter(t=>t.health.status==='unhealthy').sort((a,b)=>
-  (b.health.estimatedRecoverableSeconds||0)-(a.health.estimatedRecoverableSeconds||0)||(b.durationSeconds||0)-(a.durationSeconds||0)): [];
+ const suites=latestReport?assessSuites(latestReport,all,thresholds):[];
+ const slow=suites.filter(t=>t.status==='unhealthy');
  const grouped=new Map();
  for(const r of filtered){const day=bucketStart(orderTime(r),period).toISOString().slice(0,10);if(!grouped.has(day))grouped.set(day,[]);grouped.get(day).push(r)}
  const current=bucketStart(now,period),buckets=[];
  for(let i=limit-1;i>=0;i--){
   const date=shiftBucket(current,period,-i).toISOString().slice(0,10),rows=grouped.get(date)||[];
-  const durations=rows.map(r=>finite(r.durationSeconds)).filter(x=>x!==null),costs=rows.map(r=>finite(r.estimatedCostUsd)).filter(x=>x!==null),coverage=coverageOf(rows);
+  const durations=rows.map(r=>finite(r.durationSeconds)).filter(x=>x!==null),coverage=coverageOf(rows);
   const occupancy=rows.map(r=>finite(r.runnerMinutes)).filter(x=>x!==null),macOccupancy=rows.map(r=>finite(r.macRunnerMinutes)).filter(x=>x!==null);
   const occupancyBasis=[...new Set(rows.filter(r=>finite(r.runnerMinutes)!==null).map(r=>r.runnerMinutesBasis||'measured job duration'))];
   buckets.push({date,workflowCount:rows.length,reportCount:rows.filter(hasReport).length,passingCount:rows.filter(r=>r.testResult==='Passed').length,
@@ -574,8 +636,8 @@ function summarize(repo,runs,period,limit,scope,branch,lane,now,thresholds,metad
    runnerMinutes:occupancy.length?occupancy.reduce((a,b)=>a+b,0)/occupancy.length:null,
    macRunnerMinutes:macOccupancy.length?macOccupancy.reduce((a,b)=>a+b,0)/macOccupancy.length:null,
    runnerMinutesKnownCount:occupancy.length,runnerMinutesBasis:occupancyBasis.length===1?occupancyBasis[0]:occupancyBasis.length>1?'mixed measured duration and timestamped log proxy':null,
-   estimatedCostUsd:costs.length?costs.reduce((a,b)=>a+b,0):null,costKnownCount:costs.length,
-   slowCount:rows.some(r=>r.tests?.length)?assessTests(rows.find(r=>r.tests?.length),all,thresholds).filter(t=>t.health.status==='unhealthy').length:0});
+   ...costBucket(rows),
+   slowCount:rows.some(r=>r.tests?.length)?assessSuites(rows.find(r=>r.tests?.length),all,thresholds).filter(t=>t.status==='unhealthy').length:0});
  }
  const counts={runs:filtered.length,reports:filtered.filter(hasReport).length,missing:filtered.filter(r=>r.reportStatus==='missing').length,
   expired:filtered.filter(r=>r.reportStatus==='expired').length,invalid:filtered.filter(r=>r.reportStatus==='invalid').length,
@@ -590,10 +652,10 @@ function summarize(repo,runs,period,limit,scope,branch,lane,now,thresholds,metad
  if(counts.missing+counts.expired+counts.invalid+counts.partial)warnings.push('Some test-related runs have missing, expired, invalid or partial reports; test metrics are incomplete.');
  if(filtered.some(r=>r.coverageScope==='xccov-report')&&filtered.some(r=>r.coverageScope==='application-full-denominator'))warnings.push('Raw Xcode target coverage is not the application gate; chart prefers the complete application denominator where available.');
  if(filtered.some(r=>r.source==='ledger-baseline'&&!r.startedAt))warnings.push('Historical seed dates come from artifact creation; workflow durations and billed minutes require GitHub job metadata.');
- if(latestReport&&slow.some(t=>t.health.baselineSamples<thresholds.minSamples))warnings.push('Relative expensive tests can be flagged with limited comparable history; timing regressions require a baseline.');
+ if(latestReport&&slow.some(t=>t.baselineSamples<thresholds.minSamples))warnings.push('Largest suites can be ranked with limited comparable history; timing regressions require matching cases and outcomes.');
  return {repo,scope,branch:branch||null,lane,laneCounts,period,metadata,branches,thresholds,buckets,latest:latest?compactRun(latest):null,
   slowRun:latestReport?{runId:latestReport.runId,attempt:latestReport.attempt}:null,
-  slowTests:slow.map(t=>({id:t.id,latestSeconds:t.durationSeconds,...t.health})),alerts:trendAlerts(filtered,period),warnings,counts};
+  slowSuites:slow,alerts:trendAlerts(filtered,period),warnings,counts};
 }
 
 export function createTestHealthStore(dir,{client=githubActionsClient(),now=()=>Date.now(),runnerRates=DEFAULT_RATES,thresholds=DEFAULT_THRESHOLDS,artifactNames=[]}={}){
@@ -845,7 +907,7 @@ export function createTestHealthStore(dir,{client=githubActionsClient(),now=()=>
  function detail(repo,id,attempt){
   repo=requireRepo(repo);id=requireId(id,'run');attempt=requireId(attempt,'attempt');
   const r=state.runs[runKey(repo,id,attempt)];if(!r)return null;const tests=assessTests(r,repoRuns(repo),settings);
-  return {...presentedRun(r),cohortKey:envKey(r),tests,healthAction:healthRunAction(r,tests)};
+  return {...presentedRun(r),cohortKey:envKey(r),tests,suites:assessSuites(r,repoRuns(repo),settings),healthAction:healthRunAction(r,tests)};
  }
  return {backfill,ingestRun,importLedgerBaseline,summary,runs,detail};
 }

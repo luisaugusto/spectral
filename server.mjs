@@ -122,7 +122,7 @@ async function refreshIssueNotifications(repo){
  return entry.promise;
 }
 const flush=repo=>{for(const k of cached.keys())if(k.startsWith(repo+':'))cached.delete(k)};
-const describeJob=({issue,issues,pr,kind,state,id,note,shots,started,phase,runner,stage,health,openedIssue,openedPR})=>({issue,issues,pr,kind,state,id,note:fail(note),shots,started,phase,runner,stage,health:health?{testId:health.selectedTest?.id,runId:health.run?.runId,attempt:health.run?.attempt}:undefined,openedIssue,openedPR,runId:health?.run?.runId,attempt:health?.run?.attempt,testId:health?.selectedTest?.id});
+const describeJob=({issue,issues,pr,kind,state,id,note,shots,started,phase,runner,stage,health,openedIssue,openedPR})=>({issue,issues,pr,kind,state,id,note:fail(note),shots,started,phase,runner,stage,health:health?{testId:health.selectedTest?.id,suiteId:health.selectedSuite?.id,runId:health.run?.runId,attempt:health.run?.attempt}:undefined,openedIssue,openedPR,runId:health?.run?.runId,attempt:health?.run?.attempt,testId:health?.selectedTest?.id,suiteId:health?.selectedSuite?.id});
 function decorate(b){
  const jobs=db.jobs.filter(j=>sameRepo(j.repo,b.repo));
  return {...b,runningWorkflows:workflowCount(db.jobs,b.repo),supportsDisableAutoMerge:true,writable:isDemo(b.repo)||(isLive(b.repo)&&b.canWrite===true),workerReady:isDemo(b.repo)||!!nomacKey(),

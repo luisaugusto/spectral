@@ -46,3 +46,20 @@ when workers overlap. A paid case investigation or fix requires at least one
 verified prior comparable successful run and a usable report. Run-wide
 investigation requires an actionable timing regression or comparable trend,
 not merely a relatively expensive test.
+
+The overview ranks test suites by their sum of measured case work and share of
+the recorded work. It is not elapsed or billed time. Suite regressions require
+complete successful reports, identical suite case IDs, outcomes and execution
+counts, and the same execution cohort; selected or unknown selection also
+requires matching whole-report inventories. Inventory growth is not a timing
+regression. Expensive suites may be investigated with at least one verified
+matching baseline, or opened in run details without starting a paid job.
+Individual case health and focused Fix actions remain in run details.
+
+The cost trend is the mean estimated cost per priced workflow attempt in each
+calendar period, including failed and canceled attempts when priced. Partially
+priced attempts include only known priced runners and are counted explicitly;
+unknown estimates are excluded, genuine priced zeroes retained. Empty periods
+are omitted from the cost graph and comparison uses the previous observed
+priced period. Summed known cost remains available in the trend data, but is
+not the average cost chart or an invoice.

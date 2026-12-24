@@ -2,7 +2,7 @@ import {mkdirSync,readFileSync,writeFileSync,renameSync} from 'node:fs';
 import path from 'node:path';
 import {createWebhookInbox} from './test-health-webhook.mjs';
 import {validRepo} from './core.mjs';
-import {classifyRunLane} from './test-health.mjs';
+import {classifyRunLane,suiteIdForCase} from './test-health.mjs';
 
 const minute=60_000, WATCH_INTERVAL=5*minute, MAX_WATCHES=50;
 const normalize=r=>r.toLowerCase();
@@ -52,22 +52,27 @@ export function createTestHealthService(dir,{store,readRepository,webhookSecret,
  return {startSync,syncStatus,tick,webhook,stop,readAccess,watchedRepos:()=>Object.keys(watched)};
 }
 // Take only selected evidence, not arbitrary request text or full logs, into a paid worker.
-export function compactRun(run){
+export function compactRun(run,suiteId){
  if(!run||!positive(run.runId)||!positive(run.attempt)||!/^([a-f0-9]{40})$/i.test(run.sha||''))return null;
  const {repo,runId,attempt,sha,branch,event,workflow,conclusion,startedAt,completedAt,durationSeconds,runnerMinutes,estimatedCostUsd,costBasis,coveragePct,coverageScope,reportStatus,reportKind,environment,phases,cohortKey,testResult,selectionScope,reportedAt,createdAt,source}=run;
- return {repo,runId,attempt,sha,branch,event,workflow,conclusion,startedAt,completedAt,durationSeconds,runnerMinutes,estimatedCostUsd,costBasis,coveragePct,coverageScope,reportStatus,reportKind,environment,phases,cohortKey,testResult,selectionScope,reportedAt,createdAt,source,tests:[...(run.tests||[])].filter(t=>Number.isFinite(t.durationSeconds)).sort((a,b)=>b.durationSeconds-a.durationSeconds).slice(0,15).map(({id,durationSeconds,outcome})=>({id,durationSeconds,outcome}))};
+ return {repo,runId,attempt,sha,branch,event,workflow,conclusion,startedAt,completedAt,durationSeconds,runnerMinutes,estimatedCostUsd,costBasis,coveragePct,coverageScope,reportStatus,reportKind,environment,phases,cohortKey,testResult,selectionScope,reportedAt,createdAt,source,tests:[...(run.tests||[])].filter(t=>Number.isFinite(t.durationSeconds)&&(!suiteId||suiteIdForCase(t,run.reportKind)===suiteId)).sort((a,b)=>b.durationSeconds-a.durationSeconds).slice(0,15).map(({id,durationSeconds,outcome})=>({id,durationSeconds,outcome}))};
 }
 export function healthActionSnapshot(store,input){
  const {repo,scope,period,branch,lane}=healthQuery(input),kind=input.kind;
  if(!['investigate-tests','fix-test'].includes(kind)||!positive(input.runId)||!positive(input.attempt))throw Error('Choose a supported test-health action and exact run attempt.');
  const summary=store.summary(repo,{scope,period,lane,...(branch?{branch}:{})}),detail=store.detail(repo,Number(input.runId),Number(input.attempt));
  if(!detail||(branch&&detail.branch!==branch)||(scope!=='all'&&detail.branchScope&&detail.branchScope!==scope)||classifyRunLane(detail).lane!=='suite'||(lane!=='all'&&lane!=='suite'))throw Error('Test run is no longer available in this view. Sync and try again.');
- const run=compactRun(detail);if(!run||run.repo?.toLowerCase()!==repo)throw Error('Run identity could not be verified.');
- let warning,selectedTest;
+ if(input.suiteId!=null&&(kind!=='investigate-tests'||input.testId!=null||input.warningId!=null||typeof input.suiteId!=='string'||input.suiteId.length>400))throw Error('Choose one suite to investigate.');
+ const run=compactRun(detail,input.suiteId);if(!run||run.repo?.toLowerCase()!==repo)throw Error('Run identity could not be verified.');
+ let warning,selectedTest,selectedSuite;
  const selected=input.testId!=null?detail.tests?.find(x=>x.id===input.testId):null;
  if(input.testId!=null&&(typeof input.testId!=='string'||input.testId.length>400))throw Error('Choose a test.');
  if(kind==='investigate-tests'){
-  if(input.testId!=null){if(selected?.health?.status!=='unhealthy'||selected.health.actionable!==true)throw Error(selected?.health?.actionReason||'The test no longer meets actionable unhealthy criteria. Refresh first.');warning=selected.health.reason;}
+  if(input.suiteId!=null){
+   const suite=detail.suites?.find(s=>s.id===input.suiteId);
+   if(suite?.status!=='unhealthy'||suite.actionable!==true||!suite.baselineRuns?.length)throw Error(suite?.actionReason||'Suite no longer meets actionable criteria.');
+   const {baselineRuns,...metrics}=suite;selectedSuite=metrics;warning='Suite '+suite.id+': '+suite.reason;
+  }else if(input.testId!=null){if(selected?.health?.status!=='unhealthy'||selected.health.actionable!==true)throw Error(selected?.health?.actionReason||'The test no longer meets actionable unhealthy criteria. Refresh first.');warning=selected.health.reason;}
   else if(typeof input.warningId==='string'){const alert=summary.alerts?.find(a=>a.id===input.warningId&&String(a.runId)===String(run.runId)&&Number(a.attempt)===Number(run.attempt));if(!alert)throw Error('The trend changed. Refresh before investigating.');warning=alert.message;}
   else if(summary.alerts?.some(a=>String(a.runId)===String(run.runId)&&Number(a.attempt)===Number(run.attempt)))warning=summary.alerts.find(a=>String(a.runId)===String(run.runId)&&Number(a.attempt)===Number(run.attempt)).message;
   else {const flagged=detail.tests?.find(t=>t.health?.regression===true&&t.health.actionable===true);if(!flagged)throw Error('No actionable test regression or current trend to investigate.');warning=flagged.health.reason;}
@@ -78,7 +83,7 @@ export function healthActionSnapshot(store,input){
  const historical=store.runs(repo,{scope:'all',lane:'suite',page:1,pageSize:100}).items;
  const passed=x=>x.conclusion==='success'&&(!x.testResult||x.testResult==='Passed')||x.source==='ledger-baseline'&&x.conclusion===null&&x.reportStatus==='available'&&x.testResult==='Passed'&&x.jobs?.some(j=>j.conclusion==='success');
  const dateOf=x=>Date.parse(x.completedAt??x.reportedAt??x.createdAt);const seen=new Set([String(run.runId)]);
- const baseline=historical.filter(x=>!seen.has(String(x.runId))&&passed(x)&&(run.cohortKey?x.cohortKey===run.cohortKey:x.workflow===run.workflow&&x.event===run.event&&x.coverageScope===run.coverageScope&&x.reportKind===run.reportKind&&JSON.stringify(x.environment)===JSON.stringify(run.environment))&&dateOf(x)<dateOf(run)).filter(x=>{if(seen.has(String(x.runId)))return false;seen.add(String(x.runId));return true}).slice(0,20).map(x=>compactRun(store.detail(repo,x.runId,x.attempt)||x)).filter(Boolean);
+ const baseline=selectedSuite?detail.suites.find(s=>s.id===selectedSuite.id).baselineRuns.map(x=>compactRun(store.detail(repo,x.runId,x.attempt),selectedSuite.id)).filter(Boolean):historical.filter(x=>!seen.has(String(x.runId))&&passed(x)&&(run.cohortKey?x.cohortKey===run.cohortKey:x.workflow===run.workflow&&x.event===run.event&&x.coverageScope===run.coverageScope&&x.reportKind===run.reportKind&&JSON.stringify(x.environment)===JSON.stringify(run.environment))&&dateOf(x)<dateOf(run)).filter(x=>{if(seen.has(String(x.runId)))return false;seen.add(String(x.runId));return true}).slice(0,20).map(x=>compactRun(store.detail(repo,x.runId,x.attempt)||x)).filter(Boolean);
  if(!baseline.length)throw Error('There is not enough recorded history to support this investigation.');
- return {repo,kind,scope:(branch?scope+' · '+branch:scope)+' · '+lane,period,warning,selectedTest,run,baseline};
+ return {repo,kind,scope:(branch?scope+' · '+branch:scope)+' · '+lane,period,warning,selectedTest,selectedSuite,run,baseline};
 }
