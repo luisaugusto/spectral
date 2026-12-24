@@ -1,3 +1,4 @@
+import {pendingActions} from './pending.js';
 // Repository-scoped Test Monitoring. All health classifications and estimates
 // come from the backend; the browser does not infer results from missing data.
 import {validRepo} from './core.mjs';
@@ -180,7 +181,7 @@ function jobLabel(j){return j.kind==='investigate-tests'?'Investigate test healt
 function jobTarget(j){return text(j.suiteId??j.health?.suiteId??j.testId??j.testHealth?.testId??j.target?.testId,'Repository test health');}
 
 export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notify=()=>{},limit=40,onRoute=()=>{},root=document.getElementById('test-monitoring')}){
- let repo=validRepo(defaultRepo)?defaultRepo.toLowerCase():'',choices=[],scope='queue',branch='',lane='suite',branchOptions=[],period='day',page=1,testPage=1,testFilter='all',summary=null,runs=null,jobs=[],detail=null,selected=null,visible=false,version=0,jobVersion=0,loading=false,detailLoading=false,syncing=false,loadError='',detailError='',jobError='',pendingAction=false,syncMessage='',syncTimer=null,autoSync=false,lastRefreshAt=0;
+ let repo=validRepo(defaultRepo)?defaultRepo.toLowerCase():'',choices=[],scope='queue',branch='',lane='suite',branchOptions=[],period='day',page=1,testPage=1,testFilter='all',summary=null,runs=null,jobs=[],detail=null,selected=null,visible=false,version=0,jobVersion=0,loading=false,detailLoading=false,syncing=false,loadError='',detailError='',jobError='',syncMessage='',syncTimer=null,autoSync=false,lastRefreshAt=0;
  const routeState=()=>({tab:'test-monitoring',repo,scope,lane,period,branch,page,...(selected??{})});
  const publishRoute=options=>onRoute(routeState(),options);
  const heading=node('section','intro th-intro'),intro=append(node('div'),append(node('div','eyebrow'),node('span'),document.createTextNode(' WORKSPACE / TEST MONITORING')),append(node('h1','', 'Test health'),node('span','','.')),node('p','','Find costly tests, catch regressions, and improve your CI.'));
@@ -207,7 +208,7 @@ export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notif
  function setRepositories(next){choices=[...new Set(arr(next).filter(validRepo).map(r=>r.toLowerCase()).concat(repo?[repo]:[]))].sort();datalist.replaceChildren(...choices.map(r=>{const n=node('option');n.value=r;return n}));}
  setRepositories(repoChoices);
  function chooseRepo(next){next=String(next??'').trim().toLowerCase();if(!validRepo(next)){notify('Enter owner/repository.',true);return}
-  input.value=next;if(repo===next){autoSync=true;void refresh();return}repo=next;scope='queue';branch='';lane='suite';branchOptions=[];setRepositories(choices);summary=runs=detail=selected=null;jobs=[];page=1;testPage=1;loadError=detailError=jobError='';syncing=pendingAction=false;syncMessage='';autoSync=true;clearTimeout(syncTimer);publishRoute();render();void refresh();
+  input.value=next;if(repo===next){autoSync=true;void refresh();return}repo=next;scope='queue';branch='';lane='suite';branchOptions=[];setRepositories(choices);summary=runs=detail=selected=null;jobs=[];page=1;testPage=1;loadError=detailError=jobError='';watchingImport=syncing=false;syncMessage='';autoSync=true;clearTimeout(syncTimer);publishRoute();render();void refresh();
  }
  picker.addEventListener('submit',e=>{e.preventDefault();chooseRepo(input.value)});
  input.addEventListener('change',()=>{if(choices.includes(input.value.toLowerCase())&&input.value.toLowerCase()!==repo)chooseRepo(input.value)});
@@ -223,11 +224,11 @@ export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notif
   repo=next.repo;input.value=repo;scope=next.scope;lane=next.lane;period=next.period;branch=next.branch;page=next.page;
   selected=next.runId?{runId:next.runId,attempt:next.attempt}:null;
   summary=runs=detail=null;loading=detailLoading=false;testFilter='all';testPage=1;loadError=detailError=jobError='';
-  if(repoChanged){branchOptions=[];jobs=[];syncing=pendingAction=false;syncMessage='';clearTimeout(syncTimer);setRepositories(choices);}
+  if(repoChanged){branchOptions=[];jobs=[];watchingImport=syncing=false;syncMessage='';clearTimeout(syncTimer);setRepositories(choices);}
   else if(syncing)watchSync(repo);
   render();if(visible){autoSync=true;void refresh()}
  }
- function refreshControls(){for(const [k,v] of Object.entries(laneBtns))v.setAttribute('aria-pressed',String(lane===k));for(const [k,v] of Object.entries(scopeBtns))v.setAttribute('aria-pressed',String(scope===k));for(const [k,v] of Object.entries(periodBtns))v.setAttribute('aria-pressed',String(period===k));const opts=branchOptions.filter(b=>scope==='all'||b.scope===scope);const option=(value,label)=>{const o=node('option','',label);o.value=value;return o};branchPicker.replaceChildren(option('','All branches'),...opts.map(b=>option(b.name,b.name+(b.count!=null?' ('+b.count+')':''))),...(branch&&!opts.some(b=>b.name===branch)?[option(branch,branch)]:[]));branchPicker.value=branch;sync.disabled=syncing||!repo||repo==='demo/spectral';sync.textContent=syncing?'Syncing reports…':'Sync reports';}
+ function refreshControls(){for(const [k,v] of Object.entries(laneBtns))v.setAttribute('aria-pressed',String(lane===k));for(const [k,v] of Object.entries(scopeBtns))v.setAttribute('aria-pressed',String(scope===k));for(const [k,v] of Object.entries(periodBtns))v.setAttribute('aria-pressed',String(period===k));const opts=branchOptions.filter(b=>scope==='all'||b.scope===scope);const option=(value,label)=>{const o=node('option','',label);o.value=value;return o};branchPicker.replaceChildren(option('','All branches'),...opts.map(b=>option(b.name,b.name+(b.count!=null?' ('+b.count+')':''))),...(branch&&!opts.some(b=>b.name===branch)?[option(branch,branch)]:[]));branchPicker.value=branch;sync.disabled=syncing||!repo||repo==='demo/spectral';sync.textContent=syncing&&!imports.has(repo)?'Syncing reports…':'Sync reports';imports.bind(sync,repo);}
  function renderMessage(){
   message.replaceChildren();if(loadError)message.append(node('p','th-error',loadError),btn('Retry',()=>void refresh(),'th-secondary'));
   else if(loading)message.append(node('span','th-muted','Loading test health…'));
@@ -239,7 +240,6 @@ export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notif
  function oneRun(r){if(!r?.runId)return;loading=false;selected={runId:r.runId,attempt:r.attempt??1};detail=null;testFilter='all';testPage=1;detailError='';publishRoute();render();void loadDetail();}
  function back(){version++;selected=null;detail=null;detailLoading=false;detailError='';publishRoute({back:true});render();if(!summary||!runs)void refresh();}
  function jobBlockReason(kind,r,testId,suiteId){
-  if(pendingAction)return 'Another action is being submitted.';
   if(!r?.runId)return 'The exact workflow run is unavailable.';
   if((detail?.canAct??summary?.canAct)===false)return 'Connect NoMac and write access to this repository to start a paid job.';
   if(jobs.some(j=>active(j)))return 'A test-health job is already running or awaiting review.';
@@ -250,28 +250,49 @@ export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notif
   }
   return null;
  }
+ const launches=pendingActions('health',request,notify,()=>launches.any(repo)&&refreshJobs());
+ let watchingImport=false;
+ const imports=pendingActions('imports',request,notify,()=>{
+  if(imports.has(repo)&&!syncing){watchingImport=true;syncing=true;watchSync(repo)}
+  else if(!imports.has(repo)&&watchingImport){resetImport()}
+ });
+ const launchKey=(kind,r,testId,warningId,suiteId)=>JSON.stringify([repo,kind,r.runId,r.attempt??1,testId,warningId,suiteId]);
  function actionControl(label,kind,r,testId,warningId,primary=false,suiteId){
   const reason=jobBlockReason(kind,r,testId,suiteId),box=node('div','th-action-control');
-  box.append(btn(label,()=>void startAction(kind,r,testId,warningId,suiteId),primary?'th-primary':'th-secondary',!!reason,reason||'Start a paid agent job with the selected evidence.'));
+  box.append(launches.bind(btn(label,()=>void startAction(kind,r,testId,warningId,suiteId),primary?'th-primary':'th-secondary',!!reason,reason||'Start a paid agent job with the selected evidence.'),launchKey(kind,r,testId,warningId,suiteId)));
   if(reason)box.append(node('small','th-muted th-block',reason));
   return box;
  }
  async function startAction(kind,r,testId,warningId,suiteId){
-  if(jobBlockReason(kind,r,testId,suiteId))return;const chosenRepo=repo;pendingAction=true;render();
-  try{const result=await request('/api/test-health/action',{repo:chosenRepo,kind,runId:r.runId,attempt:r.attempt??1,scope,period,lane,...(branch?{branch}:{}),...(testId?{testId}:{}),...(suiteId?{suiteId}:{}),...(warningId?{warningId}:{})});if(chosenRepo!==repo)return;
-   if(result.run&&typeof result.run==='object'&&result.run.id&&!jobs.some(j=>j.id===result.run.id))jobs.push(result.run);
-   notify(kind==='fix-test'?'Optimization job started.':'Investigation started.');
-   await refreshJobs();
-  }catch(e){if(chosenRepo===repo)notify('Could not start job: '+e.message,true);}
-  finally{if(chosenRepo===repo){pendingAction=false;render()}}
+  if(jobBlockReason(kind,r,testId,suiteId))return;
+  const key=launchKey(kind,r,testId,warningId,suiteId),chosenRepo=repo;
+  const target={repo,kind,runId:r.runId,attempt:r.attempt??1};
+  const result=await launches.send(key,{...target,previous:jobs.map(j=>j.id)},'/api/test-health/action',{
+   ...target,scope,period,lane,...(branch?{branch}:{}),...(testId?{testId}:{}),...(suiteId?{suiteId}:{}),...(warningId?{warningId}:{})
+  });
+  if(!result||chosenRepo!==repo)return;
+  notify(kind==='fix-test'?'Optimization job started.':'Investigation started.');
+  await refreshJobs();
  }
  const syncState=x=>x?.sync?.state??x?.sync?.status??x?.state??x?.status;
  const syncPending=x=>['queued','pending','running','syncing','in_progress'].includes(syncState(x));
+ function resetImport(){
+  clearTimeout(syncTimer);syncTimer=null;watchingImport=syncing=false;syncMessage='';render();
+ }
+ function syncComplete(x){
+  if(syncPending(x))return false;
+  const terminal=['complete','failed'].includes(syncState(x));
+  const tracked=imports.has(repo);
+  const confirmed=imports.reconcile(repo,item=>terminal&&item.previous!==JSON.stringify(x.sync));
+  if(tracked&&!confirmed&&!imports.has(repo))resetImport();
+  return terminal&&(!tracked||confirmed);
+ }
  function finishSync(x){
+  watchingImport=false;imports.finish(repo);
   syncing=false;clearTimeout(syncTimer);syncTimer=null;
-  if(['failed','error'].includes(syncState(x))){syncMessage='Report sync failed: '+text(x?.sync?.error??x?.error,'Check connection and retry.');notify(syncMessage,true);}
+  if(['failed','error'].includes(syncState(x))){syncMessage='Report sync failed: '+text(x?.sync?.error??x?.error,'Import unavailable.')+' Check the connection and try again.';notify(syncMessage,true);}
   else{syncMessage='Report sync complete.';notify(syncMessage);}
-  renderControlsAndMessage();
+  render();
  }
  function watchSync(current){
   clearTimeout(syncTimer);
@@ -282,18 +303,25 @@ export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notif
     if(current!==repo||!syncing)return;
     if(requestUrl!==url('summary',{scope,period})){watchSync(current);return;}
     summary=snapshot;if(Array.isArray(snapshot.branches))branchOptions=snapshot.branches;render();
-    if(['complete','failed'].includes(syncState(snapshot))){finishSync(snapshot);await refresh();}
-    else watchSync(current);
+    if(syncComplete(snapshot)){finishSync(snapshot);await refresh();}
+    else if(syncing)watchSync(current);
    }catch(e){if(current===repo){syncMessage='Sync requested; status temporarily unavailable. Retrying…';renderControlsAndMessage();watchSync(current);}}
   },4000);
  }
  async function syncReports(before){
-  if(syncing||!repo)return;const current=repo;syncing=true;syncMessage='Importing existing workflow reports. No CI run is being started.';renderControlsAndMessage();
-  try{
-   const result=await request('/api/test-health/sync',{repo:current,limit,...(typeof before==='string'?{before}:{})});if(current!==repo)return;
-   if(result?.background===true||syncPending(result)){syncMessage='Report sync queued. Existing run reports will appear as they are imported.';renderControlsAndMessage();watchSync(current);}
-   else {finishSync(result);await refresh();}
-  }catch(e){if(current===repo){syncing=false;syncMessage='Report sync failed: '+e.message;notify(syncMessage,true);renderControlsAndMessage();}}
+  if(syncing||!repo||imports.has(repo))return;
+  const current=repo;
+  syncMessage='Importing existing workflow reports. No CI run is being started.';
+  const submission=imports.send(repo,{repo,previous:JSON.stringify(summary?.sync)},'/api/test-health/sync',
+   {repo,limit,...(typeof before==='string'?{before}:{})},'Syncing…');
+  watchingImport=syncing=true;renderControlsAndMessage();
+  const result=await submission;
+  if(current!==repo)return;
+  if(!result&&!imports.has(repo)){resetImport();return}
+  if(!result||result.background===true||syncPending(result)){
+   syncMessage=result?'Report sync queued. Existing run reports will appear as they are imported.':'Checking report sync status…';
+   renderControlsAndMessage();watchSync(current);
+  }else {finishSync(result);await refresh()}
  }
  function renderControlsAndMessage(){refreshControls();renderMessage();}
  function renderSummary(){
@@ -341,7 +369,7 @@ export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notif
   panel.append(append(node('div','th-table-scroll'),t));
   const max=finite(runs.total)&&finite(runs.pageSize)&&runs.pageSize>0?Math.ceil(runs.total/runs.pageSize):null;
   panel.append(append(node('div','th-pagination'),node('span','th-muted','Page '+page+(max?' of '+max:'')+' · '+number(runs.total)+' runs'),append(node('div','th-pagination-buttons'),btn('Previous',()=>{if(page>1){page--;publishRoute();runs=null;void refresh()}},'th-secondary',page<=1||loading),btn('Next',()=>{if(runs.hasMore){page++;publishRoute();runs=null;void refresh()}},'th-secondary',!runs.hasMore||loading))));
-  if(!runs.hasMore){const oldest=runs.items.at(-1),before=oldest?.createdAt||oldest?.startedAt||oldest?.reportedAt;if(before&&Number.isFinite(Date.parse(before)))panel.append(btn('Import older runs',()=>void syncReports(before),'th-secondary',syncing,'Read earlier GitHub Actions reports; no CI job starts'))}
+  if(!runs.hasMore){const oldest=runs.items.at(-1),before=oldest?.createdAt||oldest?.startedAt||oldest?.reportedAt;if(before&&Number.isFinite(Date.parse(before)))panel.append(imports.bind(btn('Import older runs',()=>void syncReports(before),'th-secondary',syncing,'Read earlier GitHub Actions reports; no CI job starts'),repo))}
   overview.append(panel);
  }
  function renderJobs(){
@@ -406,9 +434,11 @@ export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notif
  }
  async function refreshJobs(){
   if(!repo)return;const ticket=++jobVersion,current=repo,previous=JSON.stringify(jobs);
-  try{const response=await request(url('jobs'));if(ticket!==jobVersion||repo!==current)return;jobs=arr(response.jobs);jobError='';}
+  try{const response=await request(url('jobs'));if(ticket!==jobVersion||repo!==current)return;jobs=arr(response.jobs);jobError='';
+   launches.reconcile(repo,item=>jobs.some(j=>item.job?j.id===item.job:
+    !item.previous.includes(j.id)&&j.kind===item.kind&&j.runId===item.runId&&j.attempt===item.attempt));}
   catch(e){if(ticket===jobVersion&&repo===current)jobError='Job state unavailable: '+e.message}
-  if(ticket===jobVersion&&repo===current){renderJobs();if(visible&&!pendingAction&&previous!==JSON.stringify(jobs)){if(selected)renderDetail();else{overview.replaceChildren();renderSummary();renderRuns()}}}
+  if(ticket===jobVersion&&repo===current){renderJobs();if(previous!==JSON.stringify(jobs)){if(selected)renderDetail();else{overview.replaceChildren();renderSummary();renderRuns()}}}
  }
  async function refresh(){
   if(!repo){render();return}if(selected){await Promise.all([loadDetail(),refreshJobs()]);return}
@@ -417,7 +447,7 @@ export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notif
    const results=await Promise.allSettled([request(url('summary',{scope,period})),request(url('runs',{scope,page}))]);
    if(ticket!==version)return;
    lastRefreshAt=Date.now();
-   if(results[0].status==='fulfilled'){summary=results[0].value;if(Array.isArray(summary.branches))branchOptions=summary.branches;if(syncing&&['complete','failed'].includes(syncState(summary)))finishSync(summary);else if(!syncing&&syncPending(summary)){syncing=true;syncMessage='Importing existing workflow reports…';watchSync(repo);}}else loadError='Could not load trends: '+results[0].reason.message;
+   if(results[0].status==='fulfilled'){summary=results[0].value;if(Array.isArray(summary.branches))branchOptions=summary.branches;if(syncing&&syncComplete(summary))finishSync(summary);else if(!syncing&&syncPending(summary)){syncing=true;syncMessage='Importing existing workflow reports…';watchSync(repo);}}else loadError='Could not load trends: '+results[0].reason.message;
    if(results[1].status==='fulfilled')runs=results[1].value;else loadError+=(loadError?' · ':'')+'Could not load runs: '+results[1].reason.message;
   }finally{if(ticket===version){loading=false;render()}}
   void refreshJobs();

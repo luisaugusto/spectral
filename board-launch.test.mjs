@@ -1,9 +1,10 @@
+import {pendingActions} from './public/pending.js';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {runInNewContext as vm} from 'node:vm';
 import {JOBS,prState as pstatus,repairAction,canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,statusName,recentDone,closedIssuesUrl,jobIssues,jobTouches,issueActions,commonBatchActions,canImplementIssue,validRepo,normalizeRepositorySelection,canPublishDraft,prActionVersion} from './core.mjs';
-const runInNewContext=(src,ctx)=>vm(src,{JOBS,pstatus,repairAction,canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,statusName,recentDone,closedIssuesUrl,jobIssues,jobTouches,issueActions,commonBatchActions,canImplementIssue,validRepo,normalizeRepositorySelection,canPublishDraft,prActionVersion,...ctx});
+const runInNewContext=(src,ctx)=>vm(src,{pendingActions,JOBS,pstatus,repairAction,canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,statusName,recentDone,closedIssuesUrl,jobIssues,jobTouches,issueActions,commonBatchActions,canImplementIssue,validRepo,normalizeRepositorySelection,canPublishDraft,prActionVersion,...ctx});
 
 const source=readFileSync(new URL('./public/board.js',import.meta.url),'utf8').replace(/^import[^\n]+\n/gm,'');
 function setup(){
@@ -19,7 +20,7 @@ function setup(){
  notice=(msg,bad)=>notices.push({msg,bad});
  req=async (path,body)=>{
   calls.push({path,body});
-  if(body.kind==='fix-conflicts')throw Error('NoMac unavailable');
+  if(body.kind==='fix-conflicts')throw Object.assign(Error('NoMac unavailable'),{definitive:true});
   return {run:{id:'new-job-'+body.issue,state:'running',issue:body.issue,pr:body.pr}};
  };
  (kind,issue,pr,feedback,r='org/project')=>act(r,kind,issue==null?null:{number:issue},pr?{number:pr,sha:'expected'}:null,undefined,feedback);
@@ -33,7 +34,7 @@ test('all live workflow buttons dispatch directly and show no launch banner',asy
  assert.deepEqual(calls.map(c=>c.body.kind),jobs);
  assert.ok(calls.every(c=>c.path==='/api/action'));
  assert.equal(calls[4].body.sha,'expected');
- assert.deepEqual(notices.filter(n=>n.msg).map(n=>[n.msg,n.bad]),[['NoMac unavailable',true]]);
+ assert.deepEqual(notices.filter(n=>n.msg).map(n=>[n.msg,n.bad]),[['NoMac unavailable. Check the current state and try again.',true]]);
  assert.equal(calls[5].body.feedback,'feedback-snapshot');
  await invoke('fix-both',5,15);
  assert.equal(calls.length,jobs.length,'does not launch another repair on an active issue');
@@ -211,7 +212,7 @@ test('refreshed repair review labels base updates separately and renders complet
  const nodes=new Map(),document={getElementById:id=>{if(!nodes.has(id))nodes.set(id,new Node('div'));return nodes.get(id)},createElement:tag=>new Node(tag)},calls=[];
  const app=runInNewContext(source+`
  const panel=document.createElement('div');
- show=title=>{dialog.open=true;$('dialog-title').textContent=title;return panel};
+ show=(title,id)=>{dialogJob=id;dialog.open=true;$('dialog-title').textContent=title;return panel};
  req=async(path,payload)=>{
   calls.push(payload);
   return {refreshed:true,repair:true,includesBase:true,baseDiff:'PR scope only',diff:'FULL: includes base update',digest:'new-digest',paths:['.github/workflows/review.yml'],target:'pr',repo:'org/project'};
@@ -243,7 +244,7 @@ test('partial review shows reported evidence, does not claim verified findings a
  const nodes=new Map(),document={getElementById:id=>{if(!nodes.has(id))nodes.set(id,new Node('div'));return nodes.get(id)},createElement:tag=>new Node(tag)},calls=[];
  const app=runInNewContext(source+`
  const panel=document.createElement('div');
- show=title=>{dialog.open=true;$('dialog-title').textContent=title;return panel};
+ show=(title,id)=>{dialogJob=id;dialog.open=true;$('dialog-title').textContent=title;return panel};
  req=async(path,payload)=>{
   calls.push(payload);
   if(payload.choice!=='show')throw Error('Mock publication failure');
@@ -301,4 +302,24 @@ test('PR menu recovers from board invalidation without an artificial feedback co
  app.answer({count:2,digest:'fresh-digest',stale:false,refreshBoard:false,retryAt:null,error:null});
  await new Promise(r=>setImmediate(r));
  assert.ok(walk(app.menu).some(n=>n.tag==='button'&&n.textContent==='Fix Checks, Conflicts & Address Comments'&&!n.disabled));
+});
+
+test('draft publication guards equivalent PR controls through stale board refreshes',async()=>{
+ const stub={addEventListener(){},matches(){return false}};
+ const calls=[],response=Promise.withResolvers();
+ const ui=runInNewContext(source+`
+ const repo='org/project',draft={number:10,draft:true,sha:'head'};
+ repositories=[repo];boards.set(repo,{repo,writable:true,jobs:[],pullRequests:[draft]});
+ notice=()=>{};draw=()=>{};
+ req=async (path,payload)=>{
+  if(path==='/api/action'){calls.push(payload);return response.promise}
+  return {repo,writable:true,jobs:[],pullRequests:[{...draft}]};
+ };
+ ({publish:()=>act(repo,'publish-draft',null,draft),refresh:()=>load(true),
+ pending:()=>pending.has(actionKey(repo,'publish-draft',null,draft)),complete:()=>draft.draft=false})
+ `,{document:{getElementById:()=>stub},window:{addEventListener(){}},fetch:()=>new Promise(()=>{}),calls,response});
+ const first=ui.publish();await ui.publish();assert.equal(calls.length,1);
+ response.resolve({ok:true});await first;
+ await ui.refresh();await ui.publish();assert.ok(ui.pending());assert.equal(calls.length,1);
+ ui.complete();await ui.refresh();assert.ok(!ui.pending());
 });

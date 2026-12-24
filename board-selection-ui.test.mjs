@@ -1,3 +1,4 @@
+import {pendingActions} from './public/pending.js';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -20,7 +21,7 @@ function setup({stored,pendingValue,response}={}){
   const n=++count;
   return response?response(input,n):Promise.resolve({ok:true,status:200,json:async()=>({...snapshot(input.repositories,input.baseRevision+1,input.operationId),accepted:true})});
  };
- const context={JOBS,validRepo,normalizeRepositorySelection,canPublishDraft,document:{getElementById:()=>node},window:{addEventListener(){}},fetch,crypto:{randomUUID},localStorage:{getItem:k=>browser.get(k)??null,setItem:(k,v)=>browser.set(k,String(v)),removeItem:k=>browser.delete(k)},notices};
+ const context={pendingActions,JOBS,validRepo,normalizeRepositorySelection,canPublishDraft,document:{getElementById:()=>node},window:{addEventListener(){}},fetch,crypto:{randomUUID},localStorage:{getItem:k=>browser.get(k)??null,setItem:(k,v)=>browser.set(k,String(v)),removeItem:k=>browser.delete(k)},notices};
  const c=runInNewContext(source+`
  token='test-token';draw=()=>{};drawNotifications=()=>{};load=async()=>{};pollNotifications=async()=>{};notice=(...args)=>notices.push(args);
  ({restore:s=>restoreRepoSelection({boardSelection:s,default:'demo/spectral'}),change:setRepos,current:()=>repositories,flush:flushSelectionSave})

@@ -1,3 +1,4 @@
+import {pendingActions} from './pending.js';
 import {canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,prState as pstatus,repairAction,JOBS,statusName,jobTouches,canImplementIssue,validRepo,normalizeRepositorySelection,canPublishDraft,createWorkspaceRouter,prActionVersion} from './core.mjs';
 import {initTestHealth} from './health-dashboard.js';
 const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e};
@@ -9,10 +10,10 @@ const jobStatus=j=>j.stage==='design'&&j.state==='complete'?'Design ready':j.pha
 const activeLabels=Object.values(JOBS);
 let token,reviewFeedback,loading=false,seq=0,refreshPending=false,showBlocked=false;
 let repositories=[],menuAnchor=null,testHealth=null,workspaceRouter=null;const availableRepos=new Set();
-const boards=new Map(), errors=new Map(), submissions=new Map(), feedbackCache=new Map();
+const boards=new Map(), errors=new Map(), feedbackCache=new Map();
 const normalize=r=>r.toLowerCase(), refKey=(r,n)=>normalize(r)+':'+n;
 const repoData=r=>boards.get(normalize(r));
-const activeJobs=r=>[...submissions.values()].filter(j=>j.repo===normalize(r)).concat((repoData(r)?.jobs||[]).filter(j=>['running','publishing','queued'].includes(j.state)));
+const activeJobs=r=>(repoData(r)?.jobs||[]).filter(j=>['running','publishing','queued'].includes(j.state));
 const jobMatches=(j,i,p)=>((i?.number!=null&&jobTouches(j,i.number))||(p?.number!=null&&j.pr===p.number));
 const runnerReady=r=>!!repoData(r)?.workerReady;
 const menuOpen=()=>dropdown.matches(':popover-open');
@@ -61,15 +62,32 @@ function notice(msg,bad=false){
  if(msg&&!bad)toastTimer=setTimeout(()=>notice(''),5000);
 }
 $('toast-dismiss').addEventListener('click',()=>notice(''));
-async function req(url,payload){const r=await fetch(url,payload?{method:'POST',headers:{'Content-Type':'application/json','X-Spectral-Token':token},body:JSON.stringify(payload)}:{});const x=await r.json();if(!r.ok)throw Error(x.error);return x}
+async function req(url,payload){
+ const response=await fetch(url,payload?{
+  method:'POST',headers:{'Content-Type':'application/json','X-Spectral-Token':token},
+  body:JSON.stringify(payload),...(payload.operationId?{signal:AbortSignal.timeout(45000)}:{})
+ }:{});
+ const result=await response.json();
+ if(!response.ok)throw Object.assign(Error(result.error),{definitive:response.status<500&&response.status!==408});
+ return result;
+}
 function link(label,url,cls){const a=el('a',cls,label);if(typeof url==='string'&&/^https:\/\/github\.com\//.test(url)){a.href=url;a.target='_blank';a.rel='noopener noreferrer'}return a}
 function btn(label,f,cls='',disabled=false,title){const b=el('button',cls,label);b.type='button';b.disabled=disabled;if(title)b.title=title;b.addEventListener('click',f);return b}
-function show(title){closeMenu();dialog.classList.toggle('review-dialog',title==='Review changes');$('dialog-title').textContent=title;body.replaceChildren();if(!dialog.open)dialog.showModal();return body}
+let dialogJob;
+function show(title,id){dialogJob=id;closeMenu();dialog.classList.toggle('review-dialog',title==='Review changes');$('dialog-title').textContent=title;body.replaceChildren();if(!dialog.open)dialog.showModal();return body}
+const jobPending=pendingActions('jobs',(...args)=>req(...args),(...args)=>notice(...args),async()=>{
+ await Promise.allSettled(jobPending.keys().map(async id=>{
+  const {progress}=await req('/api/job-details',{id});
+  const done=jobPending.reconcile(id,item=>item.choice==='cancel'?progress.state!=='running':!['needs-review','publishing'].includes(progress.state));
+  if(done&&dialog.open&&dialogJob===id)dialog.close();
+ }));
+ await load(true);
+});
 async function reviewNote(j){
- const d=show('Review changes'); d.append(el('p','dialog-note','Loading saved diff…'));
+ const d=show('Review changes',j.id); d.append(el('p','dialog-note','Loading saved diff…'));
  try{
   const review=await req('/api/review',{id:j.id,choice:'show'});
-  if(!dialog.open||$('dialog-title').textContent!=='Review changes')return;
+  if(!dialog.open||dialogJob!==j.id||$('dialog-title').textContent!=='Review changes')return;
   const {diff,digest,paths,target,repo,refreshed,repair,includesBase,baseDiff,partial}=review;
   d.replaceChildren(el('p','dialog-note','Nothing has been pushed. Review the exact changes for '+repo+' → '+target+'.'));
   if(partial){
@@ -96,18 +114,20 @@ async function reviewNote(j){
   const message=el('p','dialog-note','');message.setAttribute('role','status');
   const m=el('div','menu');
   const run=async choice=>{
-   publish.disabled=discard.disabled=true;message.textContent=choice==='approve'?'Publishing approved diff…':'Discarding…';
+   if(jobPending.has(j.id))return;
+   message.textContent=choice==='approve'?'Publishing approved diff…':'Discarding…';
    try{
-    const x=await req('/api/review',{id:j.id,choice,digest:choice==='approve'?digest:undefined,acknowledgePartial:choice==='approve'&&!!partial});
-    if(x.needsReview){await reviewNote(j);return}
-    dialog.close();notice(x.note);await load(true);
+    const x=await jobPending.send(j.id,{repo:j.id,choice},'/api/review',{id:j.id,choice,acknowledgePartial:choice==='approve'&&!!partial,digest:choice==='approve'?digest:undefined},choice==='approve'?'Publishing…':'Discarding…');
+    if(!x){message.textContent=jobPending.has(j.id)?'Checking status…':'Action failed. Check status and try again.';return}
+    if(x.needsReview){if(dialog.open&&dialogJob===j.id)await reviewNote(j);return}
+    if(dialogJob===j.id)dialog.close();notice(x.note);await load(true);
    }
-   catch(e){message.textContent=e.message;publish.disabled=discard.disabled=false;}
+   catch(e){message.textContent=e.message;}
   };
   const publish=btn(partial?'Approve and publish partial repair':'Approve and publish',()=>run('approve'),'primary');
   const discard=btn('Discard saved changes',()=>run('discard'),'quiet');
-  m.append(publish,discard);d.append(m,message);
- }catch(e){if(dialog.open&&$('dialog-title').textContent==='Review changes')d.replaceChildren(el('p','error',e.message));}
+  m.append(jobPending.bind(publish,j.id),jobPending.bind(discard,j.id));d.append(m,message);
+ }catch(e){if(dialog.open&&dialogJob===j.id&&$('dialog-title').textContent==='Review changes')d.replaceChildren(el('p','error',e.message));}
 }
 function progressCard(p){
  const panel=el('dl','job-diagnostics');
@@ -122,7 +142,7 @@ function progressCard(p){
 }
 function workNote(j){
  if(j.state==='needs-review'){void reviewNote(j);return}
- const d=show('Workflow · '+(j.stage==='design'?'Design ready':jobsLabels[j.kind]||j.kind));
+ const d=show('Workflow · '+(j.stage==='design'?'Design ready':jobsLabels[j.kind]||j.kind),j.id);
  const status=el('div','job-detail'), note=el('p','dialog-note',j.note||j.state);
  const diagnostics=el('div',''), actions=el('div','menu'), images=el('div',''), feedback=el('p','hint','Loading job details…');
  const pollIsCurrent=()=>dialog.open&&status.isConnected;
@@ -139,11 +159,11 @@ function workNote(j){
  const renderActions=(p)=>{
   actions.replaceChildren();
   if(p.state==='needs-review'){actions.append(btn('Review changes',()=>reviewNote(j),'primary'));return;}
-  if(p.state==='running')actions.append(btn(p.phase==='waiting-for-mac'?'Cancel queued job':'Cancel job',async e=>{
-   const button=e.currentTarget;button.disabled=true;
-   try{await req('/api/cancel',{id:j.id});dialog.close();await load(true)}
-   catch(e){notice(e.message,true);button.disabled=false}
-  }));
+  if(p.state==='running')actions.append(jobPending.bind(btn(p.phase==='waiting-for-mac'?'Cancel queued job':'Cancel job',async()=>{
+   if(await jobPending.send(j.id,{repo:j.id,choice:'cancel'},'/api/cancel',{id:j.id},'Canceling…')){
+    if(dialogJob===j.id)dialog.close();await load(true);
+   }
+  }),j.id));
  };
  renderActions(j);updateShots(j.shots||[]);
  async function poll(){
@@ -176,26 +196,51 @@ function issueMenu(anchor,r,i){
  const m=el('div','menu');if(i.url)m.append(link('Open issue on GitHub ↗',i.url));
  if(i.state==='open'){
  const disabled=!b.writable||errors.has(r)||activeJobs(r).some(j=>jobMatches(j,i));
- for(const kind of ['close-done','not-planned'])m.append(btn(names[kind],()=>act(r,kind,i), '',disabled));
+ for(const kind of ['close-done','not-planned'])m.append(actionButton(r,kind,i,null,names[kind],()=>act(r,kind,i), '',disabled));
  m.append(btn(names.duplicate,()=>{
  const n=el('input','original');n.type='number';n.min='1';n.placeholder='Original issue number';n.setAttribute('aria-label',n.placeholder);n.required=true;n.step='1';
- const go=btn('Close as Duplicate',()=>{if(n.reportValidity())act(r,'duplicate',i,null,Number(n.value))});
+ const go=actionButton(r,'duplicate',i,null,'Close as Duplicate',()=>{if(n.reportValidity())act(r,'duplicate',i,null,Number(n.value))});
  m.replaceChildren(n,go,btn('Cancel',()=>closeMenu(true),'quiet'));placeMenu();n.focus({preventScroll:true});
  },'',disabled));
  }d.append(m);
  });
 }
+const pending=pendingActions('board',(...args)=>req(...args),(...args)=>notice(...args),()=>repositories.some(r=>pending.any(r))&&load(true));
+function actionKey(r,kind,i,p){
+ const operation=kind.startsWith('fix-')?'repair':kind;
+ return refKey(r,(p?'pr-'+p.number:'issue-'+i.number)+':'+operation);
+}
+function actionButton(r,kind,i,p,...args){
+ return pending.bind(btn(...args),actionKey(r,kind,i,p));
+}
+function reflected(b,item){
+ const {pr,issue,kind,job,previous}=item;
+ if(job)return b.jobs.some(j=>j.id===job);
+ if(Object.hasOwn(JOBS,kind))return b.jobs.some(j=>j.kind===kind&&!previous.includes(j.id)&&(pr?j.pr===pr:jobTouches(j,issue)));
+ if(!pr)return !b.issues.some(i=>i.number===issue&&i.state==='open');
+ const p=b.pullRequests.find(p=>p.number===pr);
+ if(!p)return true;
+ switch(kind){
+  case 'publish-draft':return p.draft===false;
+  case 'disable-auto':return p.auto===false;
+  case 'ready':return !!p.auto||!!p.queued;
+  case 'queue':return !!p.queued||!!p.queue;
+  case 'merge':return p.state==='MERGED';
+  default:return false;
+ }
+}
 async function act(r,kind,i,p,duplicate,feedback){
- const b=repoData(r);if(!b?.writable||errors.has(r))return;
- const key=refKey(r,p?'pr-'+p.number:'issue-'+i.number),isJob=Object.hasOwn(JOBS,kind),isPublish=kind==='publish-draft';
+ const b=repoData(r),key=actionKey(r,kind,i,p);
+ if(!b?.writable||errors.has(r)||pending.has(key))return;
+ const isJob=Object.hasOwn(JOBS,kind),isPublish=kind==='publish-draft';
  if((isJob||isPublish)&&activeJobs(r).some(j=>jobMatches(j,i,p)))return;
- if(isJob||isPublish){submissions.set(key,{repo:normalize(r),issue:i?.number??null,pr:p?.number,state:'submitting',kind,note:'Checking latest GitHub status before launch.'});draw()}
- closeMenu();if(dialog.open)dialog.close();notice('');
- try{
- const result=await req('/api/action',{repo:r,issue:i?.number??null,kind,pr:p?.number,sha:p?.sha,duplicate,feedback});
- const latest=repoData(r);if(result.run&&latest&&!latest.jobs.some(j=>j.id===result.run.id))latest.jobs.push(result.run);
- submissions.delete(key);draw();if(!isJob&&kind!=='ready')notice(kind==='disable-auto'?'Auto-merge disabled for PR #'+p.number+'.':kind==='publish-draft'?'PR #'+p.number+' is ready for review.':names[kind]+' requested.');await load(true);
- }catch(e){submissions.delete(key);draw();notice(e.message,true)}
+ if(dialog.open)dialog.close();notice('');
+ const target={repo:normalize(r),issue:i?.number??null,kind,pr:p?.number};
+ const result=await pending.send(key,{...target,previous:isJob?b.jobs.map(j=>j.id):undefined},'/api/action',{...target,sha:p?.sha,duplicate,feedback},isPublish?'Publishing…':'Starting…');
+ if(!result)return;
+ if(!p&&!isJob)closeMenu();
+ if(!isJob&&kind!=='ready')notice(names[kind]+' requested.');
+ await load(true);
 }
 const jobFor=(r,i,p)=>activeJobs(r).find(j=>jobMatches(j,i,p));
 const lastJob=(r,i,p)=>[...(repoData(r)?.jobs||[])].reverse().find(j=>jobMatches(j,i,p));
@@ -216,7 +261,7 @@ function issueCard(r,i){
  if(i.blockers.length){const wait=el('div','hint');wait.append(document.createTextNode('Waiting on '));i.blockers.forEach((d,n)=>{if(n)wait.append(document.createTextNode(', '));wait.append(link((d.repo&&d.repo!==r?d.repo+' ':'')+'#'+d.number,d.url))});card.append(wait)}
  if(!i.blockKnown)card.append(el('div','hint','Blockers not verified'));
  const actions=el('div','actions');
- if(canImplementIssue(i,!!running||last?.state==='needs-review'))actions.append(btn('Implement',()=>act(r,'implement',i),'small primary',!b.writable||errors.has(r)||!runnerReady(r),!runnerReady(r)?'Connect NoMac first':undefined));
+ if(canImplementIssue(i,!!running||last?.state==='needs-review'))actions.append(actionButton(r,'implement',i,null,'Implement',()=>act(r,'implement',i),'small primary',!b.writable||errors.has(r)||!runnerReady(r),!runnerReady(r)?'Connect NoMac first':undefined));
  if(running?.id||(!running&&last))actions.append(btn(running?'View job':last.state==='needs-review'?'Review changes':'Last job',()=>workNote(running||last),'small'));
  if(actions.childElementCount)card.append(actions);if(i.prs.some(p=>p.state==='OPEN')){const refs=el('div','chips');for(const p of i.prs.filter(p=>p.state==='OPEN'))refs.append(link('PR #'+p.number,p.url,'tag'));card.append(refs)}return card;
 }
@@ -291,13 +336,13 @@ function prMenu(anchor,r,p){
  const i=localIssue?b.issues.find(row=>row.number===localIssue.number):null;
  const menuResult=feedbackCache.get(cacheKey)?.result;
  const requiresBoardRefresh=!!(menuResult?.refreshBoard||menuResult?.boardStale);
- const actions=el('div','menu');const add=(kind,disabled=false,digest)=>actions.append(btn(names[kind],()=>act(r,kind,i,p,undefined,digest),'',!b.writable||errors.has(r)||requiresBoardRefresh||disabled));
+ const actions=el('div','actions pr-actions');const add=(kind,disabled=false,digest)=>actions.append(actionButton(r,kind,i,p,names[kind],()=>act(r,kind,i,p,undefined,digest),'small',!b.writable||errors.has(r)||requiresBoardRefresh||disabled));
  if(p.auto&&b.supportsDisableAutoMerge)add('disable-auto');
  if(p.draft){
   const held=[...(repoData(r)?.jobs||[])].reverse().find(j=>j.state==='needs-review'&&(j.pr===p.number||linked.some(i=>jobTouches(j,i.number))));
   if(running?.id)actions.append(btn('View job',()=>workNote(running),'small'));
   else if(held)actions.append(btn(held.partial?'Review partial changes':'Review changes',()=>reviewNote(held),'small primary'));
-  else actions.append(btn(names['publish-draft'],()=>act(r,'publish-draft',null,p),'small primary',!b.writable||errors.has(r)||!!running||!canPublishDraft(p),'Mark ready for review. GitHub may run PR checks; Spectral will not merge or queue it.'));
+  else actions.append(actionButton(r,'publish-draft',null,p,names['publish-draft'],()=>act(r,'publish-draft',null,p),'small primary',!b.writable||errors.has(r)||requiresBoardRefresh||!!running||!canPublishDraft(p),'Mark ready for review. GitHub may run PR checks; Spectral will not merge or queue it.'));
  }else{
  if(running){if(running.id)actions.append(btn('View job',()=>workNote(running),'small'));if(canEnableAutoMergeDuringRepair(p,b.auto,running))add('ready');}
  else if(last?.state==='needs-review')actions.append(btn(last.partial?'Review partial changes':'Review changes',()=>reviewNote(last),'small primary'));
@@ -441,10 +486,10 @@ function setRepos(next){
  applyRepoSelection(normalized);queueSelectionSave(normalized);
 }
 async function load(force=false){
- if(loading&&!force){refreshPending=true;return}const ticket=++seq,selected=[...repositories];let changed=force;loading=true;
+ if(loading&&!force){refreshPending=true;return}const ticket=++seq,selected=[...repositories];let changed=force,confirmed=false;loading=true;
  try{const responses=await Promise.allSettled(selected.map(r=>req('/api/board?repo='+encodeURIComponent(r)+'&closed=1'+(force?'&fresh=1':''))));if(ticket!==seq)return;
- responses.forEach((value,n)=>{const r=selected[n];if(value.status==='fulfilled'){if(JSON.stringify(boards.get(r))!==JSON.stringify(value.value)||errors.has(r))changed=true;boards.set(r,value.value);if(value.value.refresh?.stale){const info=value.value.refresh;errors.set(r,'Showing last known data from '+new Date(info.asOf).toLocaleTimeString()+'. '+(info.error||'Refresh delayed.')+(info.retryAt?' Retry after '+new Date(info.retryAt).toLocaleTimeString()+'.':''))}else errors.delete(r)}else{if(errors.get(r)!==value.reason.message)changed=true;errors.set(r,value.reason.message)}});
- }finally{if(ticket===seq){loading=false;if(changed&&!dialog.open&&!menuOpen())draw();if(refreshPending){refreshPending=false;void load()}}}
+ responses.forEach((value,n)=>{const r=selected[n];if(value.status==='fulfilled'){if(JSON.stringify(boards.get(r))!==JSON.stringify(value.value)||errors.has(r))changed=true;boards.set(r,value.value);if(value.value.refresh?.stale){const info=value.value.refresh;errors.set(r,'Showing last known data from '+new Date(info.asOf).toLocaleTimeString()+'. '+(info.error||'Refresh delayed.')+(info.retryAt?' Retry after '+new Date(info.retryAt).toLocaleTimeString()+'.':''))}else{errors.delete(r);if(force&&pending.reconcile(r,item=>reflected(value.value,item)))confirmed=true}}else{if(errors.get(r)!==value.reason.message)changed=true;errors.set(r,value.reason.message)}});
+ }finally{if(ticket===seq){loading=false;if(confirmed||(changed&&!dialog.open&&!menuOpen()))draw();if(refreshPending){refreshPending=false;void load()}}}
 }
 const notifySettings='spectral:desktop-notifications', feeds=new Map(), notifyPending=new Set();
 const notifyKey=(r,type)=>'spectral:notifications:'+r+':'+type;

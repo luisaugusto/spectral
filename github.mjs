@@ -22,7 +22,9 @@ export function githubError(e){
   ).filter(Boolean).join('; '):'';
  }catch{}
  const err=Error(raw.slice(0,400)+(detail?' ['+detail+']':''));
- err.status=status;return err;
+ err.status=status;
+ err.killed=e.killed;err.signal=e.signal;err.code=e.code;
+ return err;
 }
 export async function gh(...args){
  try{return await cmd('gh',args)}catch(e){
