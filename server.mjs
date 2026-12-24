@@ -1,3 +1,5 @@
+import { actionReceipts } from './action-receipts.mjs';
+const receipts = actionReceipts();
 import http from 'node:http';
 import { readFileSync, mkdirSync, writeFileSync, renameSync, existsSync, statSync } from 'node:fs';
 import path from 'node:path';
@@ -1045,6 +1047,7 @@ const headers = {
     "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
 };
 const assets = {
+  '/pending.js': ['pending.js', 'text/javascript'],
   '/': ['index.html', 'text/html'],
   '/board.js': ['board.js', 'text/javascript'],
   '/style.css': ['style.css', 'text/css'],
@@ -1096,6 +1099,8 @@ const listener = http.createServer(async (req, res) => {
         req.headers['content-type'] !== 'application/json')
     )
       return out(403, { error: 'Only this local Spectral tab can make changes.' });
+    if (req.method === 'POST' && u.pathname === '/api/action-status')
+      return out(200, receipts.status((await body(req)).operationId));
     if (req.method === 'GET' && u.pathname === '/core.mjs') {
       res.writeHead(200, { ...headers, 'Content-Type': 'text/javascript' });
       res.end(readFileSync(path.join(root, 'core.mjs')));
@@ -1177,10 +1182,13 @@ const listener = http.createServer(async (req, res) => {
         if (demo) throw Error('Choose a real GitHub repository to import reports.');
         return out(
           202,
-          await healthService.startSync(repo, { limit: input.limit ?? 30, before: input.before }),
+          await receipts.run(input, () =>
+            healthService.startSync(repo, { limit: input.limit ?? 30, before: input.before }),
+          ),
         );
       }
-      if (req.method === 'POST' && operation === 'action') return out(200, await startHealthAction(input));
+      if (req.method === 'POST' && operation === 'action')
+        return out(200, await receipts.run(input, startHealthAction));
       return out(404, { error: 'Test health endpoint not found.' });
     }
     if (req.method === 'POST' && u.pathname === '/api/pr-feedback') {
@@ -1327,20 +1335,25 @@ const listener = http.createServer(async (req, res) => {
       return out(200, { detail: jobDetail(j), progress: publicProgress(j) });
     }
     if (req.method === 'POST' && u.pathname === '/api/review')
-      return out(200, await reviewAction(await body(req)));
+      return out(200, await receipts.run(await body(req), reviewAction));
     if (req.method === 'POST' && u.pathname === '/api/batch')
-      return out(200, await batchAction(await body(req)));
-    if (req.method === 'POST' && u.pathname === '/api/action') return out(200, await action(await body(req)));
+      return out(200, await receipts.run(await body(req), batchAction));
+    if (req.method === 'POST' && u.pathname === '/api/action')
+      return out(200, await receipts.run(await body(req), action));
     if (req.method === 'POST' && u.pathname === '/api/cancel') {
-      const { id } = await body(req),
-        c = active.get(id);
-      if (!c) throw Error('No active job.');
-      c.abort();
-      return out(200, { ok: true });
+      return out(
+        200,
+        await receipts.run(await body(req), ({ id }) => {
+          const c = active.get(id);
+          if (!c) throw Error('No active job.');
+          c.abort();
+          return { ok: true };
+        }),
+      );
     }
     return out(404, { error: 'Not found.' });
   } catch (e) {
-    if (!res.headersSent) out(400, { error: publicHttpError(e) });
+    if (!res.headersSent) out(e.uncertain ? 503 : 400, { error: publicHttpError(e) });
     else res.destroy();
   }
 });

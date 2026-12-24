@@ -1,3 +1,4 @@
+import { pendingActions } from './public/pending.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -133,7 +134,7 @@ const unknown = {
   health: { status: 'unknown', reason: 'No matching cohort', baselineSamples: 0 },
 };
 const warnings = ['Duration increased across the comparable cohort'];
-function setup({ jobs = [], expensiveOnly = false, chartRuns = null, holdDetail = null } = {}) {
+function setup({ syncSnapshot, jobs = [], expensiveOnly = false, chartRuns = null, holdDetail = null } = {}) {
   const root = new DOMNode('main'),
     calls = [],
     notices = [],
@@ -141,7 +142,9 @@ function setup({ jobs = [], expensiveOnly = false, chartRuns = null, holdDetail 
     timers = new Map();
   let nth = 0,
     synced = false;
+  const env = { crypto, document: { querySelectorAll: () => walk(root), getElementById: () => null } };
   const context = {
+    pendingActions: (...args) => pendingActions(...args, env),
     validRepo,
     document: doc,
     URLSearchParams,
@@ -226,7 +229,7 @@ function setup({ jobs = [], expensiveOnly = false, chartRuns = null, holdDetail 
             ],
         laneCounts: { suite: 2, checks: 1, metadata: 1, all: 4 },
         counts: { runs: main ? 0 : 2, reports: main ? 0 : 1, costKnown: main ? 0 : 2 },
-        sync: { state: synced ? 'complete' : 'idle', watched: synced },
+        sync: syncSnapshot?.() ?? { state: synced ? 'complete' : 'idle', watched: synced },
         webhook: { configured: false, pending: 0, failed: 0 },
       };
     }
@@ -624,4 +627,53 @@ test('recent jobs appear newest first and older actionable jobs remain accessibl
   assert.ok(contains(root, 'Activity 0!'));
   assert.ok(!contains(root, 'Activity 1!'));
   assert.ok(root.textContent.indexOf('Activity 13!') < root.textContent.indexOf('Activity 12!'));
+});
+
+test('investigation guards the same evidence through redraw while unrelated controls remain available', async () => {
+  const jobs = [],
+    { c, root, calls } = setup({ jobs });
+  await c.refresh();
+  await settle();
+  const launch = button(root, 'Investigate');
+  launch.fire('click');
+  launch.fire('click');
+  assert.equal(launch.disabled, true);
+  assert.equal(launch.textContent, 'Starting…');
+  await settle();
+  await c.refresh();
+  await settle();
+  const guard = button(root, 'Confirming…');
+  assert.ok(guard.disabled);
+  assert.ok(!button(root, 'Investigate').disabled);
+  guard.fire('click');
+  await settle();
+  assert.equal(calls.filter((c) => c.path.endsWith('/action')).length, 1);
+  jobs.push({ id: 'id-123', kind: 'investigate-tests', state: 'complete' });
+  await c.refresh();
+  await settle();
+  assert.equal(button(root, 'Confirming…'), undefined);
+});
+
+test('sync waits for a new completion even when the old snapshot was complete', async () => {
+  let lastChecked = '2026-11-01T00:00:00Z';
+  const { c, root, calls, timers, notices } = setup({
+    syncSnapshot: () => ({ state: 'complete', lastChecked }),
+  });
+  await c.refresh();
+  await settle();
+  const sync = button(root, 'Sync reports');
+  sync.fire('click');
+  sync.fire('click');
+  await settle();
+  await [...timers.values()].at(-1)();
+  await settle();
+  assert.ok(sync.disabled);
+  assert.equal(sync.textContent, 'Confirming…');
+  assert.equal(calls.filter((c) => c.path.endsWith('/sync')).length, 1);
+  assert.ok(!notices.some(([msg]) => msg === 'Report sync complete.'));
+  lastChecked = '2026-11-02T00:00:00Z';
+  await [...timers.values()].at(-1)();
+  await settle();
+  assert.ok(!sync.disabled);
+  assert.equal(sync.textContent, 'Sync reports');
 });

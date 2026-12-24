@@ -45,6 +45,9 @@ export function githubError(e) {
   } catch {}
   const err = Error(raw.slice(0, 400) + (detail ? ' [' + detail + ']' : ''));
   err.status = status;
+  err.killed = e.killed;
+  err.signal = e.signal;
+  err.code = e.code;
   return err;
 }
 export async function gh(...args) {

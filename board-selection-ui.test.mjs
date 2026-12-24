@@ -1,3 +1,4 @@
+import { pendingActions } from './public/pending.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -46,6 +47,7 @@ function setup({ stored, pendingValue, response } = {}) {
         });
   };
   const context = {
+    pendingActions,
     JOBS,
     validRepo,
     normalizeRepositorySelection,

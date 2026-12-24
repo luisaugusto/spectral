@@ -1,3 +1,4 @@
+import { pendingActions } from './pending.js';
 // Repository-scoped Test Monitoring. All health classifications and estimates
 // come from the backend; the browser does not infer results from missing data.
 import { validRepo } from './core.mjs';
@@ -714,7 +715,6 @@ export function initTestHealth({
     loadError = '',
     detailError = '',
     jobError = '',
-    pendingAction = false,
     syncMessage = '',
     syncTimer = null,
     autoSync = false,
@@ -897,7 +897,7 @@ export function initTestHealth({
     page = 1;
     testPage = 1;
     loadError = detailError = jobError = '';
-    syncing = pendingAction = false;
+    watchingImport = syncing = false;
     syncMessage = '';
     autoSync = true;
     clearTimeout(syncTimer);
@@ -949,7 +949,7 @@ export function initTestHealth({
     if (repoChanged) {
       branchOptions = [];
       jobs = [];
-      syncing = pendingAction = false;
+      watchingImport = syncing = false;
       syncMessage = '';
       clearTimeout(syncTimer);
       setRepositories(choices);
@@ -977,7 +977,8 @@ export function initTestHealth({
     );
     branchPicker.value = branch;
     sync.disabled = syncing || !repo || repo === 'demo/spectral';
-    sync.textContent = syncing ? 'Syncing reports…' : 'Sync reports';
+    sync.textContent = syncing && !imports.has(repo) ? 'Syncing reports…' : 'Sync reports';
+    imports.bind(sync, repo);
   }
   function renderMessage() {
     message.replaceChildren();
@@ -1032,7 +1033,6 @@ export function initTestHealth({
     if (!summary || !runs) void refresh();
   }
   function jobBlockReason(kind, r, testId, suiteId) {
-    if (pendingAction) return 'Another action is being submitted.';
     if (!r?.runId) return 'The exact workflow run is unavailable.';
     if ((detail?.canAct ?? summary?.canAct) === false)
       return 'Connect NoMac and write access to this repository to start a paid job.';
@@ -1049,16 +1049,32 @@ export function initTestHealth({
     }
     return null;
   }
+  const launches = pendingActions('health', request, notify, () => launches.any(repo) && refreshJobs());
+  let watchingImport = false;
+  const imports = pendingActions('imports', request, notify, () => {
+    if (imports.has(repo) && !syncing) {
+      watchingImport = true;
+      syncing = true;
+      watchSync(repo);
+    } else if (!imports.has(repo) && watchingImport) {
+      resetImport();
+    }
+  });
+  const launchKey = (kind, r, testId, warningId, suiteId) =>
+    JSON.stringify([repo, kind, r.runId, r.attempt ?? 1, testId, warningId, suiteId]);
   function actionControl(label, kind, r, testId, warningId, primary = false, suiteId) {
     const reason = jobBlockReason(kind, r, testId, suiteId),
       box = node('div', 'th-action-control');
     box.append(
-      btn(
-        label,
-        () => void startAction(kind, r, testId, warningId, suiteId),
-        primary ? 'th-primary' : 'th-secondary',
-        !!reason,
-        reason || 'Start a paid agent job with the selected evidence.',
+      launches.bind(
+        btn(
+          label,
+          () => void startAction(kind, r, testId, warningId, suiteId),
+          primary ? 'th-primary' : 'th-secondary',
+          !!reason,
+          reason || 'Start a paid agent job with the selected evidence.',
+        ),
+        launchKey(kind, r, testId, warningId, suiteId),
       ),
     );
     if (reason) box.append(node('small', 'th-muted th-block', reason));
@@ -1066,15 +1082,15 @@ export function initTestHealth({
   }
   async function startAction(kind, r, testId, warningId, suiteId) {
     if (jobBlockReason(kind, r, testId, suiteId)) return;
-    const chosenRepo = repo;
-    pendingAction = true;
-    render();
-    try {
-      const result = await request('/api/test-health/action', {
-        repo: chosenRepo,
-        kind,
-        runId: r.runId,
-        attempt: r.attempt ?? 1,
+    const key = launchKey(kind, r, testId, warningId, suiteId),
+      chosenRepo = repo;
+    const target = { repo, kind, runId: r.runId, attempt: r.attempt ?? 1 };
+    const result = await launches.send(
+      key,
+      { ...target, previous: jobs.map((j) => j.id) },
+      '/api/test-health/action',
+      {
+        ...target,
         scope,
         period,
         lane,
@@ -1082,41 +1098,47 @@ export function initTestHealth({
         ...(testId ? { testId } : {}),
         ...(suiteId ? { suiteId } : {}),
         ...(warningId ? { warningId } : {}),
-      });
-      if (chosenRepo !== repo) return;
-      if (
-        result.run &&
-        typeof result.run === 'object' &&
-        result.run.id &&
-        !jobs.some((j) => j.id === result.run.id)
-      )
-        jobs.push(result.run);
-      notify(kind === 'fix-test' ? 'Optimization job started.' : 'Investigation started.');
-      await refreshJobs();
-    } catch (e) {
-      if (chosenRepo === repo) notify('Could not start job: ' + e.message, true);
-    } finally {
-      if (chosenRepo === repo) {
-        pendingAction = false;
-        render();
-      }
-    }
+      },
+    );
+    if (!result || chosenRepo !== repo) return;
+    notify(kind === 'fix-test' ? 'Optimization job started.' : 'Investigation started.');
+    await refreshJobs();
   }
   const syncState = (x) => x?.sync?.state ?? x?.sync?.status ?? x?.state ?? x?.status;
   const syncPending = (x) =>
     ['queued', 'pending', 'running', 'syncing', 'in_progress'].includes(syncState(x));
+  function resetImport() {
+    clearTimeout(syncTimer);
+    syncTimer = null;
+    watchingImport = syncing = false;
+    syncMessage = '';
+    render();
+  }
+  function syncComplete(x) {
+    if (syncPending(x)) return false;
+    const terminal = ['complete', 'failed'].includes(syncState(x));
+    const tracked = imports.has(repo);
+    const confirmed = imports.reconcile(repo, (item) => terminal && item.previous !== JSON.stringify(x.sync));
+    if (tracked && !confirmed && !imports.has(repo)) resetImport();
+    return terminal && (!tracked || confirmed);
+  }
   function finishSync(x) {
+    watchingImport = false;
+    imports.finish(repo);
     syncing = false;
     clearTimeout(syncTimer);
     syncTimer = null;
     if (['failed', 'error'].includes(syncState(x))) {
-      syncMessage = 'Report sync failed: ' + text(x?.sync?.error ?? x?.error, 'Check connection and retry.');
+      syncMessage =
+        'Report sync failed: ' +
+        text(x?.sync?.error ?? x?.error, 'Import unavailable.') +
+        ' Check the connection and try again.';
       notify(syncMessage, true);
     } else {
       syncMessage = 'Report sync complete.';
       notify(syncMessage);
     }
-    renderControlsAndMessage();
+    render();
   }
   function watchSync(current) {
     clearTimeout(syncTimer);
@@ -1133,10 +1155,10 @@ export function initTestHealth({
         summary = snapshot;
         if (Array.isArray(snapshot.branches)) branchOptions = snapshot.branches;
         render();
-        if (['complete', 'failed'].includes(syncState(snapshot))) {
+        if (syncComplete(snapshot)) {
           finishSync(snapshot);
           await refresh();
-        } else watchSync(current);
+        } else if (syncing) watchSync(current);
       } catch {
         if (current === repo) {
           syncMessage = 'Sync requested; status temporarily unavailable. Retrying…';
@@ -1147,33 +1169,33 @@ export function initTestHealth({
     }, 4000);
   }
   async function syncReports(before) {
-    if (syncing || !repo) return;
+    if (syncing || !repo || imports.has(repo)) return;
     const current = repo;
-    syncing = true;
     syncMessage = 'Importing existing workflow reports. No CI run is being started.';
+    const submission = imports.send(
+      repo,
+      { repo, previous: JSON.stringify(summary?.sync) },
+      '/api/test-health/sync',
+      { repo, limit, ...(typeof before === 'string' ? { before } : {}) },
+      'Syncing…',
+    );
+    watchingImport = syncing = true;
     renderControlsAndMessage();
-    try {
-      const result = await request('/api/test-health/sync', {
-        repo: current,
-        limit,
-        ...(typeof before === 'string' ? { before } : {}),
-      });
-      if (current !== repo) return;
-      if (result?.background === true || syncPending(result)) {
-        syncMessage = 'Report sync queued. Existing run reports will appear as they are imported.';
-        renderControlsAndMessage();
-        watchSync(current);
-      } else {
-        finishSync(result);
-        await refresh();
-      }
-    } catch (e) {
-      if (current === repo) {
-        syncing = false;
-        syncMessage = 'Report sync failed: ' + e.message;
-        notify(syncMessage, true);
-        renderControlsAndMessage();
-      }
+    const result = await submission;
+    if (current !== repo) return;
+    if (!result && !imports.has(repo)) {
+      resetImport();
+      return;
+    }
+    if (!result || result.background === true || syncPending(result)) {
+      syncMessage = result
+        ? 'Report sync queued. Existing run reports will appear as they are imported.'
+        : 'Checking report sync status…';
+      renderControlsAndMessage();
+      watchSync(current);
+    } else {
+      finishSync(result);
+      await refresh();
     }
   }
   function renderControlsAndMessage() {
@@ -1497,12 +1519,15 @@ export function initTestHealth({
         before = oldest?.createdAt || oldest?.startedAt || oldest?.reportedAt;
       if (before && Number.isFinite(Date.parse(before)))
         panel.append(
-          btn(
-            'Import older runs',
-            () => void syncReports(before),
-            'th-secondary',
-            syncing,
-            'Read earlier GitHub Actions reports; no CI job starts',
+          imports.bind(
+            btn(
+              'Import older runs',
+              () => void syncReports(before),
+              'th-secondary',
+              syncing,
+              'Read earlier GitHub Actions reports; no CI job starts',
+            ),
+            repo,
           ),
         );
     }
@@ -1828,12 +1853,22 @@ export function initTestHealth({
       if (ticket !== jobVersion || repo !== current) return;
       jobs = arr(response.jobs);
       jobError = '';
+      launches.reconcile(repo, (item) =>
+        jobs.some((j) =>
+          item.job
+            ? j.id === item.job
+            : !item.previous.includes(j.id) &&
+              j.kind === item.kind &&
+              j.runId === item.runId &&
+              j.attempt === item.attempt,
+        ),
+      );
     } catch (e) {
       if (ticket === jobVersion && repo === current) jobError = 'Job state unavailable: ' + e.message;
     }
     if (ticket === jobVersion && repo === current) {
       renderJobs();
-      if (visible && !pendingAction && previous !== JSON.stringify(jobs)) {
+      if (previous !== JSON.stringify(jobs)) {
         if (selected) renderDetail();
         else {
           overview.replaceChildren();
@@ -1866,7 +1901,7 @@ export function initTestHealth({
       if (results[0].status === 'fulfilled') {
         summary = results[0].value;
         if (Array.isArray(summary.branches)) branchOptions = summary.branches;
-        if (syncing && ['complete', 'failed'].includes(syncState(summary))) finishSync(summary);
+        if (syncing && syncComplete(summary)) finishSync(summary);
         else if (!syncing && syncPending(summary)) {
           syncing = true;
           syncMessage = 'Importing existing workflow reports…';
