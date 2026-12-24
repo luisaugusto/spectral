@@ -24,7 +24,7 @@ test('live workflow count includes pending cleanup and excludes saved reviews an
  assert.equal(workflowCount(jobs,'demo/spectral'),1);
 });
 test('manual queue follows GitHub merge eligibility, not optional check results',()=>{
- const p={queueEnabled:true,mergeable:'MERGEABLE',mergeState:'CLEAN',rollup:'SUCCESS'};
+ const p={state:'OPEN',queued:false,queueEnabled:true,mergeable:'MERGEABLE',mergeState:'CLEAN',rollup:'SUCCESS'};
  assert.equal(canQueue(p),true);
  for(const rollup of ['FAILURE','PENDING']){
   const allowed={...p,rollup,mergeState:'UNSTABLE'};
@@ -207,7 +207,7 @@ test('HTTP: saved diff is exact, token protected, fail-closed on stale PR, expli
  writeFileSync(bin+'/gh',`#!/bin/sh
  case "$2" in
   graphql) printf '%s\\n' '${JSON.stringify(gh)}' ;;
-  -H) if [ "$4" = user ]; then printf '%s\n' '{"id":12345,"login":"test-user"}'; exit 0; fi; [ "$4" = 'repos/org/testing/branches/main' ] || exit 99; printf '%s\\n' '${JSON.stringify({commit:{sha:head}})}' ;;
+  -H) if [ "$4" = user ]; then printf '%s\n' '{"id":12345,"login":"test-user"}'; exit 0; fi; if [ "$4" = 'repos/org/testing' ]; then printf '%s\n' '{"permissions":{"push":true}}'; exit 0; fi; [ "$4" = 'repos/org/testing/branches/main' ] || exit 99; printf '%s\\n' '${JSON.stringify({commit:{sha:head}})}' ;;
   *) exit 99 ;;
  esac
  `,{mode:0o700});
@@ -246,7 +246,7 @@ test('HTTP: batches require common actions, lock each issue, and share one job a
  try{
  await Promise.race([once(server.stdout,'data'),sleep(1500)]);
  const {token,batchWorkflows}=await (await fetch(origin+'/api/config')).json();
- assert.equal(batchWorkflows,true);
+ assert.equal(batchWorkflows,false);
  const post=(pathname,body,site=origin)=>fetch(origin+pathname,{method:'POST',headers:{'content-type':'application/json',origin:site,'x-spectral-token':token},body:JSON.stringify({repo:'demo/spectral',...body})});
  const batch=(issues,kind)=>post('/api/batch',{issues,kind});
  const board=()=>fetch(origin+'/api/board?repo=demo/spectral').then(r=>r.json());

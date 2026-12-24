@@ -1,19 +1,32 @@
 # Spectral
 
-Spectral is a local-first GitHub issue board for macOS. Track issues, dependencies, pull requests, and agent jobs in one place. Pick the work you want to run; Codex runs on your Mac and works in a disposable NoMac session; Spectral brings the results back to the board.
+Spectral is a local-first developer workspace for macOS, with a multi-repository GitHub project board, agent-assisted implementation and PR repair, and CI test monitoring. Track issues, dependencies, pull requests, agent jobs, test performance and estimated runner costs in one place. Codex runs on your Mac and works in disposable NoMac sessions when you explicitly request a job; Spectral brings the verified results back to the board.
 
-![Spectral’s five-column issue board with sample issues, pull request badges, and a queued pull request](docs/screenshots/issue-board.png)
 
 ## What you can do
 
-- **Work from the board.** Switch repositories, see what’s blocked, and track checks, merge conflicts, and merge queue state per pull request.
-- **Run design or implementation when you choose.** A design job posts proposals to the issue. An implementation job opens a linked PR. Batch related issues into one session and one implementation PR.
-- **Repair from a PR badge.** Combine conflicts, failing checks, and review feedback in one job instead of sending multiple workers to the same branch.
+- **Work from the board.** Add multiple repositories to a single project board. Not Started and In Progress show issues; In Review and In Queue show pull requests, even without a linked issue. Blocked issues are hidden by default, and Recently merged opens a sidebar.
+- **Implement with one action.** An unblocked issue can be implemented directly. The agent determines whether it needs UI design review first. If so, it posts proposals to the issue; after you comment with your choice, click Implement again.
+- **Repair directly from a PR card.** Combine conflicts, failing checks, and review feedback in one job instead of sending multiple workers to the same branch.
+- **Review and publish drafts.** See check status and conflicts directly on PR cards, publish eligible draft PRs for review, and queue or merge only when GitHub permits it. Publishing a draft does not merge or enqueue it.
 - **See what happened.** Inspect job progress and logs, get desktop notifications, and review the exact diff before workflow or Git configuration changes are pushed to a managed repository.
+- **Monitor test performance.** Track coverage, cost per attempt, wall time and runner occupancy; compare suites with matching historical reports, investigate regressions, and drill into exact runs and individual test cases.
+- **Pick up where you left off.** Repository selections survive restarts and the URL preserves the current tab, monitoring filters and selected workflow attempt across refresh and browser navigation.
 
-![The pull request menu on the demo board, combining failed checks, merge conflicts, and review feedback in one action](docs/screenshots/pr-actions.png)
+### Project Management
 
-Both screenshots use the built-in demo repository and contain no live account or issue data.
+![Spectral project board with four columns, issue actions, PR checks, a draft publishing action and queued pull requests](docs/screenshots/project-management.png)
+
+### Test Monitoring
+
+![Spectral test monitoring dashboard with coverage, average runner cost, wall duration, runner occupancy, suite health and individual workflow duration bars](docs/screenshots/test-monitoring.png)
+
+### Workflow run details
+
+![Spectral run details with timing breakdown, job cost, suite health and ranked individual test results](docs/screenshots/test-run-detail.png)
+
+*All screenshots show the actual application using fictional demo issues, PRs, and synthetic workflow test reports. They do not show live repository or billing data.*
+
 
 ## Run the demo
 
@@ -25,19 +38,19 @@ cd spectral
 npm start
 ```
 
-Open [localhost:4317](http://127.0.0.1:4317) and select **demo/spectral** if it isn’t already selected. The demo doesn’t write to GitHub or rent a Mac. On macOS you can also double-click **Open Spectral.command**. Run `npm test` to check the project.
+Open [localhost:4317](http://127.0.0.1:4317) and select **demo/spectral** if it isn’t already selected. The demo doesn’t write to GitHub or rent a Mac. The project board includes sample issues and PRs; the screenshots above also use synthetic test history to demonstrate how imported reports appear. On macOS you can also double-click **Open Spectral.command**. Run `npm test` to check the project.
 
 ## Repository setup
 
-Live use requires Git, GitHub CLI, Codex CLI, and a NoMac account. Implementation and repair jobs capture the affected Simulator state for visible UI changes. New PRs include those screenshots in their descriptions; repairs to existing PRs and design jobs attach them in comments. Use GitHub CLI with `pr create --attach` and `comment --attach` (tested with 2.107.0). If a UI capture is unavailable, the new PR shows that under Visual review. Spectral stamps its new commits with the authenticated GitHub account’s ID-based noreply address; it does not change older commits. Only use synthetic data in captures: screenshots posted to a public repository are public. Captures remain in Spectral job details if an upload cannot be confirmed. New implementation jobs also receive the locally saved screenshots from their issue’s latest completed design, directly as Codex image inputs. This does not require GitHub uploads or send screenshots to the NoMac guest. In a batch, screenshots are matched to their issue; the owner’s latest written decisions take precedence over mockups. A real repository is read-only until explicitly enabled. Set a local startup repository in `.spectral/preferences.json` with `{"defaultRepository":"owner/repo"}`; this changes only the startup selection. The Done column shows up to the ten most recently updated closed issues and links to the full list on GitHub.
+Live use requires Git, GitHub CLI, Codex CLI, and a NoMac account. Implementation and repair jobs capture the affected rendered UI for visible changes when safe and supported, with Simulator used for iOS. New PRs include those screenshots in their descriptions; repairs to existing PRs and design jobs attach them in comments. Use GitHub CLI with `pr create --attach` and `comment --attach` (tested with 2.107.0). If a UI capture is unavailable, the new PR shows that under Visual review. Spectral stamps its new commits with the authenticated GitHub account’s ID-based noreply address; it does not change older commits. Only use synthetic data in captures: screenshots posted to a public repository are public. Captures remain in Spectral job details if an upload cannot be confirmed. New implementation jobs also receive the locally saved screenshots from their issue’s latest completed design, directly as Codex image inputs. This does not require GitHub uploads or send screenshots to the NoMac guest. In a batch, screenshots are matched to their issue; the owner’s latest written decisions take precedence over mockups. Spectral enables repositories where the authenticated GitHub account has push permission. Read-only, archived, disabled, and inaccessible repositories cannot be mutated. Set a local startup repository in `.spectral/preferences.json` with `{"defaultRepository":"owner/repo"}`; this changes only the startup selection. The Recently merged sidebar shows the ten most recent merged pull requests across the selected repositories, ordered by actual merge time. Project Management repository selections are saved in the private workspace file `.spectral/board-repositories.json` (or under `SPECTRAL_DATA`) and restored across page refreshes, browsers and server restarts. Initial migration preserves the existing browser selection, including an empty list. A temporary browser copy retries unsynced selections; a stale tab cannot overwrite a newer unrelated save. This selection neither grants nor revokes write access, which is independently confirmed by GitHub at the server before every action. The **Publish draft PR** button marks an eligible draft ready for review only; it never requests merge, auto-merge or enqueue.
 
 ## Enable real jobs
 Start with a disposable test repository. Don't point Spectral at a repository while another agent is writing to the same issues and branches. Neither the sample nor read-only GitHub browsing needs a NoMac key.
 
 1. `gh auth status` and `codex login status` must show you signed in. Spectral requires ChatGPT sign-in for agent work, not API billing.
 2. In NoMac, use an account without automatically installed NoMac secrets. An Apple signing-enabled account is allowed, but NoMac may make its signing identities available on the remote Mac. Use Spectral only with trusted branches. Workers are instructed to use unsigned Simulator builds and never sign or publish releases. Sign in with the NoMac CLI (`nomac login`) or provide a dedicated key to this shell (never paste it into chat or commit it). For a key, zsh can read it without echo: `read -s "NOMAC_API_KEY?NoMac key: "; export NOMAC_API_KEY; echo`. Spectral supports a NoMac CLI credentials file when its top-level value contains a NoMac key.
-3. Stop the sample server first (Ctrl-C in its terminal, or double-click Stop Spectral.command if it was started for you). Run `SPECTRAL_LIVE_REPOS=owner/test-repo npm start` in this folder. Multiple repo names can be comma-separated. Other repos stay read-only. No background jobs start just because issues changed.
-4. Move an issue from Backlog to Todo, then select **Start Design** or **Implement**. Selecting a live workflow starts it directly and can incur charges (3 hours and $4 maximum requested from NoMac; provider capacity, credit, and usage limits still apply). Spectral has no app-wide concurrency cap; the same issue or PR can have only one job at a time to avoid conflicting writes. Each job has its own NoMac session and spending cap. When NoMac is at capacity, jobs show **Waiting for a Mac** and join the provider queue without paid runtime; if that queue is full they wait locally in order. You can cancel a waiting job from its job details. Restarting Spectral interrupts pending workflows, so wait for them to finish before restarting. For a design revision, comment on the issue and select Start Design again. To accept a direction, comment with your choice and click Implement.
+3. Stop the sample server first (Ctrl-C in its terminal, or double-click Stop Spectral.command if it was started for you). Run `npm start` in this folder. By default all repositories your signed-in GitHub account can write to are eligible. To intentionally restrict access, set `SPECTRAL_LIVE_REPOS=owner/test-repo,owner/another-repo`; use an empty value for read-only mode. No background jobs start just because issues changed.
+4. Choose **Implement** on an unblocked issue. No separate Todo status or selection step is needed. All sessions use NoMac, including non-iOS projects. Selecting a live workflow starts it directly and can incur charges (3 hours and $4 maximum requested from NoMac; provider capacity, credit, and usage limits still apply). Spectral has no app-wide concurrency cap; the same issue or PR can have only one job at a time to avoid conflicting writes. Each job has its own NoMac session and spending cap. When NoMac is at capacity, jobs show **Waiting for a Mac** and join the provider queue without paid runtime; if that queue is full they wait locally in order. You can cancel a waiting job from its job details. Restarting Spectral interrupts pending workflows, so wait for them to finish before restarting. For a design revision, comment on the issue with the requested change and click Implement again. To accept a direction, comment with your choice and click Implement. Spectral does not treat a design proposal on its own as approval.
 5. Review each proposed PR in GitHub before merging. Merge / Merge when Ready / queue entry are operator actions, not available to agent tools. GitHub branch and queue rules remain authoritative. Same-repository PR repairs only.
 
 ## How the pilot works
@@ -55,13 +68,13 @@ If the target branch advances during a PR repair, Spectral keeps the saved candi
 
 ### Notifications
 
-Open **Notifications** to see job outcomes and issue moves for the selected writable repository. Mark the inbox read to clear the badge. Choose **Enable desktop alerts** and allow your browser to notify you; leave Spectral open in a tab for delivery, even in the background. The inbox still records job outcomes while the tab is closed, and checks for the latest issue status when you return. Issue moves are sampled from GitHub, so a quick move through several columns may appear as one change. Desktop alerts show generic summaries without issue titles.
+Open **Notifications** to see job outcomes and issue moves for the selected writable repositories. Mark the inbox read to clear the badge. Choose **Enable desktop alerts** and allow your browser to notify you; leave Spectral open in a tab for delivery, even in the background. The inbox still records job outcomes while the tab is closed, and checks for the latest issue status when you return. Issue moves are sampled from GitHub, so a quick move through several columns may appear as one change. Desktop alerts show generic summaries without issue titles.
 
 ### Addressing PR review feedback
 
-Open a PR’s badge menu. Spectral looks for unresolved GitHub review threads
+Spectral displays actions directly on each open PR card, including a standalone PR without an issue. It looks for unresolved GitHub review threads
 and unaddressed PR feedback from the signed-in GitHub user, Claude, and Codex.
-If there are failing checks or conflicts, the menu combines them with review
+If there are failing checks or conflicts, the card combines them with review
 feedback into a single job. No job starts until you click. Queued PRs are
 read-only, and the existing exact-diff review still applies to CI/Git changes. During an active conflict repair, **Merge when Ready** is available only while GitHub still confirms a conflict. It enables auto-merge without requesting an immediate merge or queue entry. It stays unavailable during comment-only or check-only repair.
 
@@ -76,25 +89,32 @@ threads. For inline PR threads, Spectral posts the receipt once GitHub confirms
 the pushed commit, even if auto-merge queued it, and only resolves verified
 threads while the PR is open and outside the queue.
 
-### Batch similar issues
+### Runner choice
 
-On a writable board, click **Select issues** and check at least two compatible
-cards in the same repo. Spectral only shows actions all selected issues are
-eligible for:
+All implementation and repair sessions use NoMac, including non-iOS repositories. The worker uses stack-appropriate validation; iOS-only Simulator requirements do not apply to other projects. There is no runner toggle.
 
-- **Move selected to Todo** updates status without starting NoMac. If GitHub
-  rejects an individual update, Spectral lists which issues did and didn't move.
-- **Design selected** runs one NoMac session and posts a separate proposal on
-  each issue. It doesn't open a PR.
-- **Implement in one PR** uses one NoMac session, one patch and one PR linked to
-  every issue. Every selected issue must be accounted for and validated; the
-  worker does not publish an incomplete subset. Existing exact-diff review for
-  CI and Git configuration still applies to the combined patch.
+### Project board behavior
 
-The same job appears on every selected card. **View job** opens shared logs and
-**Cancel job** cancels the entire batch. PR-specific repair and merge actions
-are still per PR.
+Each action is scoped to the card's repository and issue or PR, not the selected repository list. GitHub is rechecked before mutation; queue entries are read-only. The issue menu supports Close as Done, Close as Not Planned and Close as Duplicate. The legacy batch endpoint remains for compatibility with prior local clients, but the board no longer exposes a batch-selection workflow.
 
-## Maintaining Spectral
+## Test Monitoring
 
-This repository is maintained directly on `main`. Commit and push Spectral changes to `main` after tests pass. That applies to **Spectral's own source**, not the review and merge controls it applies to other repositories. Local state, logs, job artifacts, and credentials do not belong in Git.
+Select one repository independently of Project Management. **Sync reports** reads existing completed GitHub Actions runs and downloads supported test-report artifacts; it never starts a CI run. Watched repositories are reconciled approximately every five minutes while this local service is running, including after restarts. Filter by workflow lane (Test suites, Fast checks, All workflows), by run source (Merge queue, Default branch, All runs), and by exact branch. Test suites and Merge queue are the defaults; choose another source for repositories that run tests directly on a branch. An attempted queue merge is not proof that the commit reached the default branch.
+
+- **Trends:** daily, weekly, and monthly coverage, average known estimated runner cost per attempt, workflow wall duration, and runner occupancy. Cost charts omit periods without priced runs instead of treating them as zero. Partial estimates only include priced runners; failed and canceled attempts remain visible.
+- **Suite health:** rank costly suites by measured case work and flag genuine timing regressions using comparable historical runs. A suite's work share is not potential savings. Recoverable work is estimated from the difference to the historical median; the 10%-faster estimate for an expensive suite is hypothetical. Neither is guaranteed wall-time or billed-dollar savings, particularly with parallel workers.
+- **Recent workflow runs:** see individual attempt durations in chronological order above the filtered, paginated run table. Approximate timestamps are marked and unavailable duration is not zero. Drill into exact attempts for phase timings, workflow jobs, suite breakdown, ranked individual tests, and baseline rationale.
+- **Investigate / Fix:** explicit paid agent actions only when supported by comparable report evidence and repository write access. Investigating creates an issue with source-backed recommendations; fixing a selected test requires a pinned before/after comparison demonstrating a passing improvement before opening a PR. The existing CI, assertions, coverage gates, and publication safeguards remain in force.
+- **Local polling and webhooks:** the local app can receive a properly signed GitHub workflow-completion webhook through a separately configured HTTPS relay. It does not register a webhook automatically; do not expose the local dashboard publicly. Without a relay, watched repositories remain up to date through polling while Spectral runs.
+
+### Workspace routes
+
+The base URL opens Project Management. Navigation updates the local hash URL so you can refresh, use browser Back or Forward, or bookmark a monitoring screen. Examples:
+
+- [Project Management](http://127.0.0.1:4317/#/project-management)
+- [Test Monitoring](http://127.0.0.1:4317/#/test-monitoring?repo=demo%2Fspectral) with repository and optional source/lane/branch/period/page filters
+- Workflow details use `#/test-monitoring/run/<run-id>/<attempt>?repo=owner%2Frepository`; returning to the overview preserves its selected filters.
+
+URLs contain navigation identifiers only, no access tokens or test contents. The server independently verifies permissions for actions.
+
+Reports are stored locally under `.spectral/test-health/` (or `SPECTRAL_DATA/test-health/`). Do not commit the data directory, private test reports, or logs. See `docs/test-health.md` for supported report formats, historical seed import, comparable cohorts, and webhook setup. Estimated compute costs and workflow elapsed time are separate; unknown cost and coverage stay unknown. The Investigate and Fix actions are explicit NoMac workflows, not automatically triggered by monitoring or webhook events.
