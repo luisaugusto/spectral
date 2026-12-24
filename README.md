@@ -3,6 +3,8 @@
 Spectral is a local-first developer workspace for macOS, with a multi-repository GitHub project board, agent-assisted implementation and PR repair, and CI test monitoring. Track issues, dependencies, pull requests, agent jobs, test performance and estimated runner costs in one place. Codex runs on your Mac and works in disposable NoMac sessions when you explicitly request a job; Spectral brings the verified results back to the board.
 
 
+[Configure optional Claude PR reviews](docs/claude-review.md)
+
 ## What you can do
 
 - **Work from the board.** Add multiple repositories to a single project board. Not Started and In Progress show issues; In Review and In Queue show pull requests, even without a linked issue. Blocked issues are hidden by default, and Recently merged opens a sidebar.

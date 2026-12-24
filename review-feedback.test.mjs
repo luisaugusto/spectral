@@ -169,3 +169,33 @@ test('loadFeedback fetches native bot type and ID for verified CodeQL comments',
  assert.match(query,/author\{login __typename \.\.\. on Bot \{databaseId\}\}/);
  assert.equal(selected.length,1);assert.equal(selected[0].messages[0].author,'github-advanced-security[bot]');
 });
+
+test('Claude discussion feedback requires a successful workflow receipt for the exact PR, comment and body',async()=>{
+ const {createHash}=await import('node:crypto');
+ const header='### Claude review · '+'a'.repeat(40)+'\n\n<!-- claude-run:123 -->\n';
+ const finding={...comment(91,'github-actions[bot]',header+'Check empty arrays.'),user:{login:'github-actions[bot]',type:'Bot'}};
+ const receipt=c=>'Claude receipt 4/'+c.id+'/'+createHash('sha256').update(c.body).digest('hex');
+ const run={event:'pull_request_target',path:'.github/workflows/claude-code-review.yml',repository:{full_name:repo},conclusion:'success'};
+ const load=(c=finding,metadata=run,name=receipt(finding))=>loadFeedback(repo,n,{
+  user:async path=>{
+   if(path==='user')return {login:owner};
+   if(path==='repos/'+repo+'/actions/runs/123')return metadata;
+   if(path==='repos/'+repo+'/actions/runs/123/jobs')return {jobs:[{name,conclusion:'success'}]};
+   throw Error('Unavailable');
+  },
+  rest:async path=>path.includes('/issues/')?[c]:[],
+  request:async()=>({repository:{pullRequest:{reviewThreads:{nodes:[],pageInfo:{}}}}}),
+ });
+ assert.deepEqual(pick([],[finding]),[]);
+ const items=await load();
+ assert.deepEqual(items.map(i=>[i.type,i.id]),[['comment','91']]);
+ assert.match(items[0].messages[0].body,/Check empty arrays/);
+ assert.deepEqual(await load({...finding,id:92}),[]);
+ assert.deepEqual(await load({...finding,body:header+'Edited.'}),[]);
+ assert.deepEqual(await load(finding,run,receipt(finding).replace('4/','5/')),[]);
+ for(const change of [{event:'push'},{path:'other.yml'},{conclusion:'failure'},{repository:{full_name:'other/project'}}]){
+  assert.deepEqual(await load(finding,{...run,...change}),[]);
+ }
+ const clean={...finding,body:header+'No actionable findings.'};
+ assert.deepEqual(await load(clean,run,receipt(clean)),[]);
+});
