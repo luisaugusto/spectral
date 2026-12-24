@@ -73,7 +73,11 @@ Open **Notifications** to see job outcomes and issue moves for the selected writ
 ### Addressing PR review feedback
 
 Spectral displays actions directly on each open PR card, including a standalone PR without an issue. It looks for unresolved GitHub review threads
-and unaddressed PR feedback from the signed-in GitHub user, Claude, and Codex.
+and unaddressed PR feedback from the signed-in GitHub user, Claude, Codex,
+and verified GitHub Advanced Security (CodeQL) inline code-scanning findings.
+Other bot messages and generic CodeQL bot summaries are not treated as repair
+requests. The CodeQL alert remains under GitHub's own scanning lifecycle;
+Spectral does not dismiss security alerts.
 If there are failing checks or conflicts, the card combines them with review
 feedback into a single job. No job starts until you click. Queued PRs are
 read-only, and the existing exact-diff review still applies to CI/Git changes. During an active conflict repair, **Merge when Ready** is available only while GitHub still confirms a conflict. It enables auto-merge without requesting an immediate merge or queue entry. It stays unavailable during comment-only or check-only repair.

@@ -4,6 +4,24 @@ import {api,comment,graph,pages,pr} from './github.mjs';
 import {redactGitHubText} from './github-read.mjs';
 
 const bots=new Set(['claude[bot]','chatgpt-codex-connector[bot]']);
+// GitHub GraphQL reports the CodeQL author's login without the REST [bot]
+// suffix. Match the verified GitHub Advanced Security Bot identity and accept
+// only its native inline CodeQL findings, not unrelated messages or summaries.
+const codeqlBot='github-advanced-security[bot]';
+const verifiedCodeQLBot=c=>c.author?.__typename==='Bot'&&c.author.databaseId===62310815&&
+ ['github-advanced-security',codeqlBot].includes(fold(c.author.login).toLowerCase());
+function codeQLFinding(c,repo,n){
+ if(!verifiedCodeQLBot(c)||!/^## CodeQL\s*\/\s+\S/.test(fold(c.body)))return false;
+ const anchor=safeLink(c.url,repo,n);
+ if(!anchor.startsWith('https://github.com/'+repo+'/pull/'+n+'#discussion_r'))return false;
+ const detail=fold(c.body).match(/\[Show more details\]\((https:\/\/[^\s)]+)\)/i)?.[1];
+ if(!detail)return false;
+ try{
+  const url=new URL(detail),prefix='/'+repo+'/security/code-scanning/';
+  return url.origin==='https://github.com'&&url.pathname.startsWith(prefix)&&
+   /^[1-9]\d*$/.test(url.pathname.slice(prefix.length))&&!url.search&&!url.hash;
+ }catch{return false}
+}
 const botAlias=a=>bots.has(a)?a:bots.has(a+'[bot]')?a+'[bot]':null;
 const marker=/^<!-- spectral-handled:([a-f0-9]{64}) -->$/gm;
 const heading='### Spectral review feedback';
@@ -31,23 +49,25 @@ export function selectFeedback({repo,n,owner,threads,discussion,reviews}){
  const author=c=>fold(c.author?.login||c.user?.login).toLowerCase();
  const trusted=c=>author(c)===owner||!!botAlias(author(c));
  const done=new Set(discussion.filter(c=>author(c)===owner&&fold(c.body).startsWith(heading+'\n')).flatMap(c=>[...c.body.matchAll(marker)].map(m=>m[1])));
- const items=[];
- const add=(type,id,comments,extra={})=>{
-  const eligible=comments.filter(trusted);
+ const items=[],seenKeys=new Set();
+ const add=(type,id,comments,extra={},eligibleComment=trusted)=>{
+  const eligible=comments.filter(eligibleComment);
   if(!eligible.length||eligible.every(c=>noise(c.body)))return;
   const first=eligible.find(c=>!noise(c.body));
   const key=hash([type,id,comments.map(c=>[c.id,author(c),c.updatedAt??c.updated_at??null,c.body])]);
-  if(done.has(key))return;
+  if(done.has(key)||seenKeys.has(key))return;
+  seenKeys.add(key);
   items.push({key,type,id,url:safeLink(first.url||first.html_url,repo,n),...extra,
-   messages:eligible.map(c=>({author:author(c),body:redactGitHubText(signalBody(c.body)).slice(0,4000)}))});
+   messages:eligible.map(c=>({author:verifiedCodeQLBot(c)?codeqlBot:author(c),body:redactGitHubText(signalBody(c.body)).slice(0,4000)}))});
  };
  const botThreads=new Set();
  for(const t of threads){
   if(t.isResolved||!t.comments?.nodes?.length)continue;
   const root=t.comments.nodes[0];
-  if(!trusted(root))continue;
+  const codeql=codeQLFinding(root,repo,n);
+  if(!trusted(root)&&!codeql)continue;
   if(botAlias(author(root)))botThreads.add(botAlias(author(root)));
-  add('thread',t.id,t.comments.nodes,{path:t.path,line:t.line??t.originalLine,outdated:t.isOutdated,canResolve:t.viewerCanResolve&& !t.comments.pageInfo?.hasNextPage});
+  add('thread',t.id,t.comments.nodes,{path:t.path,line:t.line??t.originalLine,outdated:t.isOutdated,canResolve:t.viewerCanResolve&& !t.comments.pageInfo?.hasNextPage},c=>trusted(c)||(codeql&&codeQLFinding(c,repo,n)));
  }
  for(const c of discussion){
   if(!trusted(c)||noise(c.body))continue;
@@ -67,7 +87,7 @@ export async function loadFeedback(repo,n,{request=graph,rest=pages,user=api}={}
  if(!account?.login)throw Error('GitHub did not identify the signed-in reviewer.');
  const threads=[];let cursor;
  do{
-  const result=await request(`query($o:String!,$r:String!,$n:Int!,$cursor:String){repository(owner:$o,name:$r){pullRequest(number:$n){reviewThreads(first:35,after:$cursor){pageInfo{endCursor hasNextPage} nodes{id path line originalLine isResolved isOutdated viewerCanResolve comments(first:35){pageInfo{hasNextPage} nodes{id author{login} body url updatedAt}}}}}}}`,{o,r,n,...(cursor?{cursor}:{})});
+  const result=await request(`query($o:String!,$r:String!,$n:Int!,$cursor:String){repository(owner:$o,name:$r){pullRequest(number:$n){reviewThreads(first:35,after:$cursor){pageInfo{endCursor hasNextPage} nodes{id path line originalLine isResolved isOutdated viewerCanResolve comments(first:35){pageInfo{hasNextPage} nodes{id author{login __typename ... on Bot {databaseId}} body url updatedAt}}}}}}}`,{o,r,n,...(cursor?{cursor}:{})});
   const connection=result?.repository?.pullRequest?.reviewThreads;
   if(!connection)throw Error('GitHub did not return PR review threads.');
   threads.push(...connection.nodes);
