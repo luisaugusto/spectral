@@ -1,4 +1,4 @@
-import {canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,prState as pstatus,repairAction,JOBS,statusName,jobTouches,canImplementIssue,validRepo,normalizeRepositorySelection,canPublishDraft,createWorkspaceRouter} from './core.mjs';
+import {canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,prState as pstatus,repairAction,JOBS,statusName,jobTouches,canImplementIssue,validRepo,normalizeRepositorySelection,canPublishDraft,createWorkspaceRouter,prActionVersion} from './core.mjs';
 import {initTestHealth} from './health-dashboard.js';
 const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e};
 const $=id=>document.getElementById(id), board=$('board'),dialog=$('dialog'),body=$('dialog-body'), dropdown=$('card-actions');
@@ -275,9 +275,12 @@ function prMenu(anchor,r,p){
   feedbackCache.set(cacheKey,{...old,pending:true,next:Date.now()+180000});
   if(stillOpen()){render(menuHeading(r+' · PR #'+p.number));placeMenu()}
   try{
-   const result=await req('/api/pr-feedback',{repo:r,issue:current?.number??null,pr:p.number});
-   feedbackCache.set(cacheKey,{result:{...old?.result,...result},next:Math.max(Date.now()+180000,result.retryAt||0)});
-  }catch(e){feedbackCache.set(cacheKey,{result:old?.result?{...old.result,stale:true}:undefined,error:e.message,next:Date.now()+60000})}
+   const result=await req('/api/pr-feedback',{repo:r,issue:current?.number??null,pr:p.number,prVersion:prActionVersion(p)});
+   feedbackCache.set(cacheKey,{result:{...old?.result,refreshBoard:false,boardStale:false,...result},next:result.stale?(result.retryAt||Date.now()):Date.now()+180000});
+  }catch(e){
+   const refreshBoard=e.message==='Refresh the project board before loading review feedback.';
+   feedbackCache.set(cacheKey,{result:{...old?.result,stale:true,refreshBoard,error:e.message,retryAt:null},error:e.message,next:Date.now()+(refreshBoard?0:60000)});
+  }
   if(stillOpen()){render(menuHeading(r+' · PR #'+p.number));placeMenu();(dropdown.querySelector('button:not(:disabled),a[href]')||dropdown).focus({preventScroll:true})}
   else if(!dialog.open&&!menuOpen())draw();
  };
@@ -286,7 +289,9 @@ function prMenu(anchor,r,p){
  if(p.state!=='OPEN'||p.queued!==false||p.queue){d.append(el('p','hint','No actions while queue state is unverified or PR is queued.'));return}
  const localIssue=related.find(i=>normalize(i.repo||r)===normalize(r)&&b.issues.some(row=>row.number===i.number&&row.state==='open'));
  const i=localIssue?b.issues.find(row=>row.number===localIssue.number):null;
- const actions=el('div','menu');const add=(kind,disabled=false,digest)=>actions.append(btn(names[kind],()=>act(r,kind,i,p,undefined,digest),'',!b.writable||errors.has(r)||disabled));
+ const menuResult=feedbackCache.get(cacheKey)?.result;
+ const requiresBoardRefresh=!!(menuResult?.refreshBoard||menuResult?.boardStale);
+ const actions=el('div','menu');const add=(kind,disabled=false,digest)=>actions.append(btn(names[kind],()=>act(r,kind,i,p,undefined,digest),'',!b.writable||errors.has(r)||requiresBoardRefresh||disabled));
  if(p.auto&&b.supportsDisableAutoMerge)add('disable-auto');
  if(p.draft){
   const held=[...(repoData(r)?.jobs||[])].reverse().find(j=>j.state==='needs-review'&&(j.pr===p.number||linked.some(i=>jobTouches(j,i.number))));
@@ -309,7 +314,10 @@ function prMenu(anchor,r,p){
  if(cached?.pending)actions.append(el('p','hint','Loading review feedback…'));
  if(result?.stale||cached?.error)actions.append(el('p','hint',result?.error||cached.error||'Review feedback stale. Refresh pending.'));
  if(result?.retryAt)actions.append(el('p','hint','Retry after '+new Date(result.retryAt).toLocaleTimeString()));
- if(cached&&!cached.pending&&(cached.error||result?.stale))actions.append(btn('Retry review feedback',refresh,'quiet',!!errors.get(r)||Date.now()<(result?.retryAt||cached.next||0)));
+ if(cached&&!cached.pending&&(cached.error||result?.stale)){
+  if(result?.refreshBoard)actions.append(btn('Refresh project board',()=>{feedbackCache.delete(cacheKey);closeMenu(true);void load()},'quiet'));
+  else actions.append(btn('Retry review feedback',refresh,'quiet',!!errors.get(r)||Date.now()<(result?.retryAt||cached.next||0)));
+ }
 
  }else if(st.repair)add(st.repair,disabled);
  }

@@ -4,7 +4,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {api,pages,gh,board,pr,status,comment,label,deps,disableAutoMerge,enableAutoMergeOnly,publishDraftPR,closeCompletedIssue,githubCooldown} from './github.mjs';
-import {JOBS,validRepo,issueActions,canImplementIssue,statusName,prState,staleJobLabels,canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,canPublishDraft,workflowCount,includesFeedback,repairAction,jobIssues,jobTouches,batchKinds,batchIssueNumbers,commonBatchActions} from './core.mjs';
+import {JOBS,validRepo,issueActions,canImplementIssue,statusName,prState,staleJobLabels,canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,canPublishDraft,workflowCount,includesFeedback,repairAction,jobIssues,jobTouches,batchKinds,batchIssueNumbers,commonBatchActions,prActionVersion} from './core.mjs';
 import {createDashboardCache} from './dashboard-cache.mjs';
 import {publicHttpError} from './http-errors.mjs';
 import {loadFeedback,feedbackDigest} from './review-feedback.mjs';
@@ -102,9 +102,10 @@ async function getBoard(repo,closed,force=false){
  // Action and approval checks always fetch from GitHub directly.
  return board(repo,closed);
 }
+const readBoardSnapshot=(repo,closed=true,force=false)=>cached.read(repo+':'+closed,()=>board(repo,closed),{force:force&&githubCooldown()===0});
 async function boardSnapshot(repo,closed,force){
  if(isDemo(repo))return decorate(await getBoard(repo,closed));
- const result=await cached.read(repo+':'+closed,()=>board(repo,closed),{force:force&&githubCooldown()===0});
+ const result=await readBoardSnapshot(repo,closed,force);
  if(!result.value){const error=Error('GitHub board is unavailable.');error.retryAt=result.retryAt;throw error}
  return {...decorate(result.value),refresh:{stale:result.stale,asOf:result.asOf,retryAt:result.retryAt,error:result.error}};
 }
@@ -433,21 +434,36 @@ const listener=http.createServer(async(req,res)=>{
  if(req.method==='POST'&&u.pathname==='/api/pr-feedback'){
  const input=await body(req),repo=typeof input.repo==='string'?input.repo.toLowerCase():'';
  if(!validRepo(repo)||!Number.isSafeInteger(input.pr)||input.pr<1||(input.issue!=null&&(!Number.isSafeInteger(input.issue)||input.issue<1)))throw Error('Choose a pull request.');
- // A card is display-only: reuse the existing board instead of repeating
- // its expensive GraphQL queries. No cached value authorizes a mutation.
- const b=isDemo(repo)?await getBoard(repo,false):cached.peek(repo+':true')??cached.peek(repo+':false');
- if(!b)throw Error('Refresh the project board before loading review feedback.');
- if(!isDemo(repo)&&(!isLive(repo)||b.canWrite!==true))return out(200,{count:0});
+ // Use the same presentation snapshot as the dashboard. Menu-driven
+ // recovery joins an in-flight refresh or refreshes this repository once
+ // when its snapshot was invalidated; it never queries every open PR.
+ if(input.prVersion!==undefined&&(typeof input.prVersion!=='string'||input.prVersion.length>3000))throw Error('Choose a pull request.');
+ const changed=()=>out(200,{stale:true,refreshBoard:true,retryAt:null,error:'PR or local job status changed. Refresh the project board before choosing an action.'});
+ let b,snapshot;
+ if(isDemo(repo))b=await getBoard(repo,false);
+ else{
+  if(!isLive(repo))return changed();
+  snapshot=await readBoardSnapshot(repo);
+  if(snapshot.stale||!snapshot.value)return out(200,{stale:true,boardStale:true,asOf:snapshot.asOf,retryAt:snapshot.retryAt,error:snapshot.error||'GitHub board is unavailable.'});
+  b=snapshot.value;
+  if(b.canWrite!==true)return changed();
+ }
  const p=b.pullRequests.find(p=>p.number===input.pr&&p.state==='OPEN'&&(input.issue==null||p.linkedIssues.some(row=>sameRepo(row.repo,repo)&&row.number===input.issue)));
- if(!p||p.draft||p.queued||p.queue)return out(200,{count:0});
- if(isDemo(repo))return out(200,{count:p.feedbackCount||0});
- if(p.headRepo?.toLowerCase()!==repo||new URL(p.url).pathname.toLowerCase().split('/pull/')[0]!=='/'+repo)return out(200,{count:0});
+ if(isDemo(repo))return out(200,{count:!p||p.draft||p.queued||p.queue?0:p.feedbackCount||0});
+ if(!p||p.draft||p.queued!==false||p.queue||(input.prVersion!==undefined&&input.prVersion!==prActionVersion(p)))return changed();
+ if(p.headRepo?.toLowerCase()!==repo||new URL(p.url).pathname.toLowerCase().split('/pull/')[0]!=='/'+repo)return changed();
+ const linked=(p.linkedIssues||[]).filter(i=>sameRepo(i.repo,repo));
+ const unavailable=()=>busy(repo,input.issue,p.number)||linked.some(i=>busy(repo,i.number,p.number))||
+  db.jobs.some(j=>sameRepo(j.repo,repo)&&j.state==='needs-review'&&(j.pr===p.number||jobTouches(j,input.issue)||linked.some(i=>jobTouches(j,i.number))));
+ if(unavailable())return changed();
  const result=await feedbackCached.read(repo+':'+p.number,async()=>{
   if(!await hasWrite(repo))throw Error('GitHub did not confirm write access for review feedback.');
   const items=await loadFeedback(repo,p.number);
   return {count:items.length,digest:feedbackDigest(items)};
  },{revision:p.sha+':'+p.updatedAt});
- return out(200,{...result.value,stale:result.stale,asOf:result.asOf,retryAt:result.retryAt,error:result.error});
+ if(unavailable())return changed();
+ if(!cached.isCurrent(repo+':true',snapshot))return out(200,{...result.value,stale:true,boardStale:true,refreshBoard:false,asOf:result.asOf,retryAt:result.retryAt,error:result.error||'Repository changed during review feedback refresh. Retry to load current data.'});
+ return out(200,{...result.value,stale:result.stale,boardStale:false,refreshBoard:false,asOf:result.asOf,retryAt:result.retryAt,error:result.error});
  }
  if(req.method==='POST'&&u.pathname==='/api/notifications'){
  const input=await body(req),repo=typeof input.repo==='string'?input.repo.toLowerCase():'';

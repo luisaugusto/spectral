@@ -30,3 +30,28 @@ test('presentation cache coalesces force requests, refreshes on same-head revisi
  time+=5001;wait=0;assert.equal((await cache.read('repo:10',()=>{throw Error('offline')},{revision:'head:2'})).stale,true);assert.equal(cache.peek('repo:10').count,0);
  const empty=await cache.read('other',()=>{throw Error('rate limited')});assert.equal(empty.stale,true);assert.equal(empty.value,undefined);
 });
+
+test('repo invalidation retains last-known data and never lets an in-flight old snapshot become fresh',async()=>{
+ let now=1000,cooldown=0,calls=0;
+ const cache=createDashboardCache({now:()=>now,cooldown:()=>cooldown});
+ const initial=await cache.read('org/repo:true',()=>({id:'old'}));
+ assert.equal(initial.stale,false);assert.equal(cache.isCurrent('org/repo:true',initial),true);
+ cache.invalidate('org/repo:');
+ assert.equal(cache.peek('org/repo:true').id,'old');assert.equal(cache.isCurrent('org/repo:true',initial),false);
+ let finish;
+ const pending=cache.read('org/repo:true',()=>{calls++;return new Promise(r=>finish=r)});
+ await Promise.resolve();cache.invalidate('org/repo:');
+ const same=cache.read('org/repo:true',()=>assert.fail('must coalesce'));
+ finish({id:'older-inflight'});
+ const a=await pending,b=await same;assert.equal(calls,1);assert.equal(a.stale,true);assert.equal(b.stale,true);assert.equal(a.retryAt,null);
+ const next=await cache.read('org/repo:true',()=>{calls++;return {id:'current'}});
+ assert.equal(calls,2);assert.equal(next.stale,false);assert.equal(cache.isCurrent('org/repo:true',next),true);
+ cache.invalidate('org/repo:');cooldown=6000;
+ const limited=await cache.read('org/repo:true',()=>assert.fail('do not bypass known cooldown'),{force:true});
+ assert.equal(limited.value.id,'current');assert.equal(limited.stale,true);assert.equal(limited.retryAt,7000);
+ cache.invalidate('org/repo:');cooldown=0;
+ assert.equal((await cache.read('org/repo:true',()=>assert.fail('stored deadline must survive invalidation'))).retryAt,7000);
+ now=7001;
+ const refreshed=await cache.read('org/repo:true',()=>({id:'newer'}));
+ assert.equal(refreshed.stale,false);assert.equal(refreshed.value.id,'newer');
+});
