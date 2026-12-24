@@ -2,8 +2,8 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {runInNewContext as vm} from 'node:vm';
-import {JOBS,prState as pstatus,repairAction,canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,statusName,recentDone,closedIssuesUrl,jobIssues,jobTouches,issueActions,commonBatchActions,canImplementIssue,validRepo,normalizeRepositorySelection,canPublishDraft} from './core.mjs';
-const runInNewContext=(src,ctx)=>vm(src,{JOBS,pstatus,repairAction,canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,statusName,recentDone,closedIssuesUrl,jobIssues,jobTouches,issueActions,commonBatchActions,canImplementIssue,validRepo,normalizeRepositorySelection,canPublishDraft,...ctx});
+import {JOBS,prState as pstatus,repairAction,canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,statusName,recentDone,closedIssuesUrl,jobIssues,jobTouches,issueActions,commonBatchActions,canImplementIssue,validRepo,normalizeRepositorySelection,canPublishDraft,prActionVersion} from './core.mjs';
+const runInNewContext=(src,ctx)=>vm(src,{JOBS,pstatus,repairAction,canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,statusName,recentDone,closedIssuesUrl,jobIssues,jobTouches,issueActions,commonBatchActions,canImplementIssue,validRepo,normalizeRepositorySelection,canPublishDraft,prActionVersion,...ctx});
 
 const source=readFileSync(new URL('./public/board.js',import.meta.url),'utf8').replace(/^import[^\n]+\n/gm,'');
 function setup(){
@@ -257,4 +257,48 @@ test('partial review shows reported evidence, does not claim verified findings a
  assert.match(app.panel.textContent,/full exact patch/);
  const button=walk(app.panel).find(n=>n.tag==='button'&&n.textContent==='Approve and publish partial repair');
  assert.ok(button);await button.events.click();assert.equal(calls[1].acknowledgePartial,true);assert.equal(calls[1].digest,'partial-digest');
+});
+
+test('PR menu recovers from board invalidation without an artificial feedback cooldown and keeps stale actions disabled',async()=>{
+ class Node{
+  constructor(tag){this.tag=tag;this.children=[];this.attrs={};this._text='';this.events={};}
+  get textContent(){return this._text+this.children.map(n=>n.textContent).join('')}
+  set textContent(v){this._text=String(v)}
+  get childElementCount(){return this.children.length}
+  addEventListener(name,fn){this.events[name]=fn}
+  setAttribute(k,v){this.attrs[k]=v}
+  append(...children){this.children.push(...children)}
+  replaceChildren(...children){this.children=children}
+  matches(){return this.open===true}
+  querySelector(){return this}
+  focus(){}
+ }
+ const stub=new Node('div'),document={getElementById:()=>stub,createElement:tag=>new Node(tag)},calls=[];
+ const app=runInNewContext(source+`
+ const r='org/project';boards.set(r,{repo:r,writable:true,workerReady:true,auto:true,jobs:[{id:'other',repo:r,state:'running',pr:8,issue:2}],issues:[]});
+ const p={number:11,title:'PR',url:'https://github.com/org/project/pull/11',state:'OPEN',draft:false,queued:false,auto:false,queueEnabled:true,headRepo:r,sha:'head',mergeable:'CONFLICTING',mergeState:'DIRTY',rollup:'FAILURE',linkedIssues:[]};
+ reviewFeedback=true;draw=()=>{};placeMenu=()=>{};
+ closeMenu=()=>{dropdown.open=false;menuAnchor=null};
+ showMenu=(anchor,title,render)=>{menuAnchor=anchor;dropdown.open=true;render(menuHeading(title))};
+ load=async()=>calls.push({path:'board'});
+ let answer;
+ req=async(path,body)=>{calls.push({path,body});return new Promise(r=>answer=r)};
+ ({open:()=>prMenu({},r,p),answer:x=>answer(x),menu:dropdown});
+ `,{document,window:{addEventListener(){}},fetch:()=>new Promise(()=>{}),calls});
+ const walk=n=>[n,...n.children.flatMap(walk)];
+ app.open();assert.equal(calls.length,1);assert.ok(calls[0].body.prVersion);
+ app.answer({stale:true,boardStale:true,retryAt:null,error:'Repository changed; refresh pending.'});
+ await new Promise(r=>setImmediate(r));
+ assert.ok(walk(app.menu).some(n=>n.tag==='button'&&n.textContent==='Fix Checks & Conflicts'&&n.disabled));
+ const retry=walk(app.menu).find(n=>n.tag==='button'&&n.textContent==='Retry review feedback');assert.ok(retry&&!retry.disabled);
+ const retrying=retry.events.click();assert.equal(calls.length,2);
+ app.answer({stale:true,refreshBoard:true,retryAt:null,error:'PR changed. Refresh the project board.'});
+ await retrying;
+ const refreshBoard=walk(app.menu).find(n=>n.tag==='button'&&n.textContent==='Refresh project board');assert.ok(refreshBoard&&!refreshBoard.disabled);
+ assert.ok(walk(app.menu).some(n=>n.tag==='button'&&n.textContent==='Merge when Ready'&&n.disabled));
+ refreshBoard.events.click();assert.equal(calls[2].path,'board');assert.equal(app.menu.open,false);
+ app.open();assert.equal(calls.length,4);
+ app.answer({count:2,digest:'fresh-digest',stale:false,refreshBoard:false,retryAt:null,error:null});
+ await new Promise(r=>setImmediate(r));
+ assert.ok(walk(app.menu).some(n=>n.tag==='button'&&n.textContent==='Fix Checks, Conflicts & Address Comments'&&!n.disabled));
 });

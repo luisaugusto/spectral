@@ -19,6 +19,10 @@ export function prState(p){
  const merge=mergeAllowed(p);
  return {conflict,failed,running,merge,repair:conflict&&failed?'fix-both':conflict?'fix-conflicts':failed?'fix-checks':null};
 }
+// Presentation identity only: a refreshed menu should not use a stale PR
+// head, status, base, queue state or merge eligibility. Live authorization
+// remains the independent server-side precondition for every mutation.
+export const prActionVersion=p=>JSON.stringify([p.number,p.sha,p.updatedAt,p.state,p.draft,p.queued,p.queue?.position,p.queue?.state,p.auto,p.queueEnabled,p.mergeState,p.mergeable,p.review,p.rollup,p.head,p.headRepo,p.base,p.baseSha]);
 export const includesFeedback=kind=>['fix-comments','fix-checks-comments','fix-conflicts-comments','fix-all'].includes(kind);
 export const includesConflicts=kind=>['fix-conflicts','fix-both','fix-conflicts-comments','fix-all'].includes(kind);
 export const includesChecks=kind=>['fix-checks','fix-both','fix-checks-comments','fix-all'].includes(kind);
