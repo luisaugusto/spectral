@@ -30,8 +30,8 @@ const unhealthy={id:'Example/Slow',outcome:'Passed',durationSeconds:140,health:{
 const healthy={id:'Example/Healthy',outcome:'Passed',durationSeconds:22,health:{status:'healthy',reason:'Within baseline',baselineMedianSeconds:25,baselineP95Seconds:31,baselineSamples:8}};
 const unknown={id:'Example/Unknown',outcome:'Skipped',durationSeconds:null,health:{status:'unknown',reason:'No matching cohort',baselineSamples:0}};
 const warnings=['Duration increased across the comparable cohort'];
-function setup({expensiveOnly=false,chartRuns=null}={}){
- const root=new DOMNode('main'),calls=[],notices=[],timers=new Map();let nth=0,synced=false;
+function setup({expensiveOnly=false,chartRuns=null,holdDetail=null}={}){
+ const root=new DOMNode('main'),calls=[],notices=[],routes=[],timers=new Map();let nth=0,synced=false;
  const context={validRepo,document:doc,URLSearchParams,Intl,Date,Math,setInterval:fn=>{timers.set(++nth,fn);return nth},clearInterval:n=>timers.delete(n),setTimeout:fn=>{timers.set(++nth,fn);return nth},clearTimeout:n=>timers.delete(n)};
  const api=runInNewContext(source+'\n({initTestHealth,runLane,trendDelta,duration,currency});',context);
  const expensive={...unhealthy,health:{status:'unhealthy',expensive:true,regression:false,actionable:false,reason:'Top p95 cost',actionReason:'At least one prior comparable run required.',hypotheticalSeconds:14,hypotheticalPercent:10}};
@@ -46,14 +46,15 @@ function setup({expensiveOnly=false,chartRuns=null}={}){
    ],latest:main?null:run,branches:[{name:run.branch,count:2,scope:'queue'}],warnings:main?[]:['Cost estimate only'],alerts:main||expensiveOnly?[]:[{id:'duration-alert',message:warnings[0],runId:101,attempt:2}],slowSuites:main?[]:[{...signal.health,id:'ExampleSuite',caseCount:3,measuredCount:2,sharePct:85,latestSeconds:140}],laneCounts:{suite:2,checks:1,metadata:1,all:4},counts:{runs:main?0:2,reports:main?0:1,costKnown:main?0:2},sync:{state:synced?'complete':'idle',watched:synced},webhook:{configured:false,pending:0,failed:0}};
   }
   if(url.pathname.endsWith('/runs'))return {items:url.searchParams.get('scope')==='main'?[]:chartRuns??(url.searchParams.get('page')==='2'?[missing]:[run]),page:Number(url.searchParams.get('page')),pageSize:chartRuns?chartRuns.length:1,total:url.searchParams.get('scope')==='main'?0:chartRuns?.length??2,hasMore:!chartRuns&&url.searchParams.get('scope')!=='main'&&url.searchParams.get('page')==='1'};
+  if(url.pathname.endsWith('/detail')&&holdDetail)await holdDetail(url);
   if(url.pathname.endsWith('/detail'))return url.searchParams.get('runId')==='101'?{...run,healthAction:{actionable:!expensiveOnly},tests:[unknown,healthy,signal]}:{...missing,tests:[]};
   if(url.pathname.endsWith('/jobs'))return {jobs:[]};
   if(url.pathname.endsWith('/sync')){synced=true;return {status:'running'}}
   if(url.pathname.endsWith('/action'))return {job:'id-123',run:{id:'id-123',state:'running',kind:payload.kind,testId:payload.testId}};
   throw Error('Unexpected '+path);
  };
- const c=api.initTestHealth({request,showJob(){},defaultRepo:'example/project',repoChoices:['example/project','example/other'],notify:(...args)=>notices.push(args),root});
- return {api,c,root,calls,notices,timers};
+ const c=api.initTestHealth({request,showJob(){},defaultRepo:'example/project',repoChoices:['example/project','example/other'],notify:(...args)=>notices.push(args),onRoute:(route,options)=>routes.push({route,options}),root});
+ return {api,c,root,calls,notices,timers,routes};
 }
 test('Test Monitoring defaults to merge queue, filters branch, distinguishes merge queue, renders missing metrics and paginates actual runs',async()=>{
  const {c,root,calls}=setup();await c.refresh();
@@ -100,7 +101,7 @@ test('missing periods and values are not interpreted as zero or a comparison',()
 test('suite lane defaults independently of branch, expenses show a free scenario, and detail has no run investigate without a regression',async()=>{
  const {c,root,calls}=setup({expensiveOnly:true});await c.refresh();
  assert.equal(new URL(calls.find(x=>x.path.includes('/summary')).path,'http://local').searchParams.get('lane'),'suite');
- assert.ok(contains(root,'No paid investigation is required'));assert.ok(contains(root,'If 10% faster: 14s'));
+ assert.ok(contains(root,'No paid investigation is required'));assert.ok(contains(root,'Estimated savings (hypothetical) if 10% faster: 14s'));assert.ok(contains(root,'Share of measured test work (not savings)'));
  assert.ok(contains(root,'hypothetical'));assert.ok(contains(root,'No actionable regression'));assert.ok(contains(root,'At least one prior comparable run required'));
  const investigate=button(root,'Investigate');assert.equal(investigate.disabled,true);
  button(root,'Fast checks').fire('click');await settle();
@@ -162,4 +163,29 @@ test('cost comparison skips unpriced periods without treating them as zero',()=>
  const rows=[{date:'2026-11-01',averageEstimatedCostUsd:2},{date:'2026-11-02',averageEstimatedCostUsd:null},{date:'2026-11-03',averageEstimatedCostUsd:0},{date:'2026-11-04',averageEstimatedCostUsd:null}];
  assert.equal(api.trendDelta(rows,'day',m).label,'-2');
  assert.equal(api.trendDelta(rows,'day',{...m,skipGaps:false}),null);
+});
+
+test('route restoration deep-links to exact run attempt without republishing or resetting the parent filters',async()=>{
+ const {c,root,calls,routes}=setup();
+ const route={tab:'test-monitoring',repo:'example/project',scope:'all',lane:'suite',period:'week',branch:run.branch,page:2,runId:101,attempt:2};
+ c.restoreRoute(route);c.show();await settle();
+ assert.ok(contains(root,'Ranked individual tests'));assert.equal(routes.length,0);
+ const q=new URL(calls.find(x=>x.path.includes('/detail')).path,'http://local').searchParams;
+ assert.equal(q.get('repo'),'example/project');assert.equal(q.get('runId'),'101');assert.equal(q.get('attempt'),'2');assert.equal(q.get('branch'),run.branch);
+ button(root,'← Back to test health').fire('click');await settle();
+ assert.ok(contains(root,'Page 2 of 2'));assert.equal(routes.at(-1).options.back,true);assert.equal(routes.at(-1).route.runId,undefined);
+ assert.equal(routes.at(-1).route.scope,'all');assert.equal(routes.at(-1).route.period,'week');assert.equal(routes.at(-1).route.branch,run.branch);
+ assert.equal(routes.at(-1).route.page,2);
+});
+test('a delayed detail response cannot overwrite the restored overview after browser back',async()=>{
+ let release;
+ const wait=new Promise(resolve=>release=resolve);
+ const {c,root,calls,routes}=setup({holdDetail:()=>wait});
+ c.show();await settle();
+ const base={tab:'test-monitoring',repo:'example/project',scope:'queue',lane:'suite',period:'day',branch:'',page:1};
+ button(root,'Details →').fire('click');await settle();assert.ok(contains(root,'Loading run report'));
+ c.restoreRoute(base);await settle();assert.ok(contains(root,'Recent workflow runs'));
+ release();await settle();assert.ok(contains(root,'Recent workflow runs'));assert.ok(!contains(root,'Ranked individual tests'));
+ assert.equal(routes.length,1);assert.equal(routes[0].route.runId,101);
+ assert.ok(calls.some(x=>x.path.includes('/detail')));
 });

@@ -167,8 +167,8 @@ function timing(r){
 }
 function phaseSummary(r){const p=phaseValues(r).filter(p=>finite(p.durationSeconds??p.seconds??p.duration));return p.slice(0,3).map(x=>labelCase(text(x.name??x.phase??x.label,'Phase'))+' '+duration(x.durationSeconds??x.seconds??x.duration)).join(' · ')||'No phase report';}
 function savingsText(h){
- if(finite(h.estimatedRecoverableSeconds))return 'Potential '+duration(h.estimatedRecoverableSeconds)+' less test work / execution (latest − median). Not billed savings.';
- if(finite(h.hypotheticalSeconds))return 'If '+number(h.hypotheticalPercent??10)+'% faster: '+duration(h.hypotheticalSeconds)+' less test work / execution (hypothetical).';
+ if(finite(h.estimatedRecoverableSeconds))return 'Estimated savings: '+duration(h.estimatedRecoverableSeconds)+' less test work / execution (latest − median). Not billed savings.';
+ if(finite(h.hypotheticalSeconds))return 'Estimated savings (hypothetical) if '+number(h.hypotheticalPercent??10)+'% faster: '+duration(h.hypotheticalSeconds)+' less test work / execution. Not billed savings.';
  return 'No measured savings estimate.';
 }
 function signalLabel(h){return h.regression?'Regressed':h.expensive?'Expensive':labelCase(h.state||h.status)}
@@ -179,8 +179,10 @@ function health(t){
 function jobLabel(j){return j.kind==='investigate-tests'?'Investigate test health':j.kind==='fix-test'?'Optimize slow test':labelCase(j.kind);}
 function jobTarget(j){return text(j.suiteId??j.health?.suiteId??j.testId??j.testHealth?.testId??j.target?.testId,'Repository test health');}
 
-export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notify=()=>{},limit=40,root=document.getElementById('test-monitoring')}){
+export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notify=()=>{},limit=40,onRoute=()=>{},root=document.getElementById('test-monitoring')}){
  let repo=validRepo(defaultRepo)?defaultRepo.toLowerCase():'',choices=[],scope='queue',branch='',lane='suite',branchOptions=[],period='day',page=1,testPage=1,testFilter='all',summary=null,runs=null,jobs=[],detail=null,selected=null,visible=false,version=0,jobVersion=0,loading=false,detailLoading=false,syncing=false,loadError='',detailError='',jobError='',pendingAction=false,syncMessage='',syncTimer=null,autoSync=false,lastRefreshAt=0;
+ const routeState=()=>({tab:'test-monitoring',repo,scope,lane,period,branch,page,...(selected??{})});
+ const publishRoute=options=>onRoute(routeState(),options);
  const heading=node('section','intro th-intro'),intro=append(node('div'),append(node('div','eyebrow'),node('span'),document.createTextNode(' WORKSPACE / TEST MONITORING')),append(node('h1','', 'Test health'),node('span','','.')),node('p','','Find costly tests, catch regressions, and improve your CI.'));
  const picker=node('form','th-repo-form'),input=node('input'),datalist=node('datalist');
  input.type='search';input.id='th-repository';input.placeholder='Select owner/repository';input.setAttribute('list','th-repos');input.setAttribute('aria-label','Test monitoring repository');input.autocomplete='off';input.spellcheck=false;input.required=true;input.value=repo;datalist.id='th-repos';
@@ -190,14 +192,14 @@ export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notif
  const sync=btn('Sync reports',()=>void syncReports(),'th-primary',!repo);
  const controls=append(node('div','th-controls'),picker,sync);heading.append(intro,controls);
  const nav=node('section','th-filters'),scopePicker=node('div','th-segment'),lanePicker=node('div','th-segment'),periodPicker=node('div','th-segment'),scopeBtns={},laneBtns={},periodBtns={};
- const selectScope=next=>{if(scope===next)return;scope=next;branch='';page=1;selected=null;detail=null;summary=null;runs=null;render();void refresh();};
+ const selectScope=next=>{if(scope===next)return;scope=next;branch='';page=1;selected=null;detail=null;summary=null;runs=null;publishRoute();render();void refresh();};
  for(const [k,v] of [['all','All runs'],['main','Default branch'],['queue','Merge queue']]){const b=btn(v,()=>selectScope(k));scopeBtns[k]=b;scopePicker.append(b)}
- const selectLane=next=>{if(lane===next)return;lane=next;page=1;selected=null;detail=null;summary=null;runs=null;render();void refresh()};
+ const selectLane=next=>{if(lane===next)return;lane=next;page=1;selected=null;detail=null;summary=null;runs=null;publishRoute();render();void refresh()};
  for(const [k,v] of [['suite','Test suites'],['checks','Fast checks'],['all','All workflows']]){const b=btn(v,()=>selectLane(k));laneBtns[k]=b;lanePicker.append(b)}
- const selectPeriod=next=>{if(period===next)return;period=next;summary=null;render();void refresh()};
+ const selectPeriod=next=>{if(period===next)return;period=next;summary=null;publishRoute();render();void refresh()};
  for(const [k,v] of [['day','Daily'],['week','Weekly'],['month','Monthly']]){const b=btn(v,()=>selectPeriod(k));periodBtns[k]=b;periodPicker.append(b)}
  scopePicker.setAttribute('aria-label','Run source');lanePicker.setAttribute('aria-label','Workflow lane');periodPicker.setAttribute('aria-label','Trend period');
- const branchPicker=node('select','th-branch-picker');branchPicker.setAttribute('aria-label','Filter by branch');branchPicker.addEventListener('change',()=>{branch=branchPicker.value;page=1;selected=null;detail=null;summary=null;runs=null;render();void refresh()});
+ const branchPicker=node('select','th-branch-picker');branchPicker.setAttribute('aria-label','Filter by branch');branchPicker.addEventListener('change',()=>{branch=branchPicker.value;page=1;selected=null;detail=null;summary=null;runs=null;publishRoute();render();void refresh()});
  nav.append(append(node('div','th-filter-block'),node('span','th-muted','Workflow lane'),lanePicker),append(node('div','th-filter-block'),node('span','th-muted','Run source'),scopePicker),append(node('div','th-filter-block'),node('span','th-muted','Branch'),branchPicker),append(node('div','th-filter-block'),node('span','th-muted','Trend period'),periodPicker));
  const message=node('div','th-live');message.setAttribute('role','status');message.setAttribute('aria-live','polite');
  const overview=node('div','th-overview'),detailPanel=node('div','th-detail'),jobPanel=node('div','th-jobs');
@@ -205,14 +207,27 @@ export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notif
  function setRepositories(next){choices=[...new Set(arr(next).filter(validRepo).map(r=>r.toLowerCase()).concat(repo?[repo]:[]))].sort();datalist.replaceChildren(...choices.map(r=>{const n=node('option');n.value=r;return n}));}
  setRepositories(repoChoices);
  function chooseRepo(next){next=String(next??'').trim().toLowerCase();if(!validRepo(next)){notify('Enter owner/repository.',true);return}
-  input.value=next;if(repo===next){autoSync=true;void refresh();return}repo=next;scope='queue';branch='';lane='suite';branchOptions=[];setRepositories(choices);summary=runs=detail=selected=null;jobs=[];page=1;testPage=1;loadError=detailError=jobError='';syncing=pendingAction=false;syncMessage='';autoSync=true;clearTimeout(syncTimer);render();void refresh();
+  input.value=next;if(repo===next){autoSync=true;void refresh();return}repo=next;scope='queue';branch='';lane='suite';branchOptions=[];setRepositories(choices);summary=runs=detail=selected=null;jobs=[];page=1;testPage=1;loadError=detailError=jobError='';syncing=pendingAction=false;syncMessage='';autoSync=true;clearTimeout(syncTimer);publishRoute();render();void refresh();
  }
  picker.addEventListener('submit',e=>{e.preventDefault();chooseRepo(input.value)});
  input.addEventListener('change',()=>{if(choices.includes(input.value.toLowerCase())&&input.value.toLowerCase()!==repo)chooseRepo(input.value)});
  function url(path,params={}){
   const q=new URLSearchParams({repo,lane,...(branch?{branch}:{}),...params});return '/api/test-health/'+path+'?'+q;
  }
- function refreshControls(){for(const [k,v] of Object.entries(laneBtns))v.setAttribute('aria-pressed',String(lane===k));for(const [k,v] of Object.entries(scopeBtns))v.setAttribute('aria-pressed',String(scope===k));for(const [k,v] of Object.entries(periodBtns))v.setAttribute('aria-pressed',String(period===k));const opts=branchOptions.filter(b=>scope==='all'||b.scope===scope);const option=(value,label)=>{const o=node('option','',label);o.value=value;return o};branchPicker.replaceChildren(option('','All branches'),...opts.map(b=>option(b.name,b.name+(b.count!=null?' ('+b.count+')':''))));branchPicker.value=branch;sync.disabled=syncing||!repo||repo==='demo/spectral';sync.textContent=syncing?'Syncing reports…':'Sync reports';}
+ function restoreRoute(route){
+  const nextRepo=validRepo(route.repo)?route.repo.toLowerCase():repo;
+  const next={tab:'test-monitoring',repo:nextRepo,scope:route.scope,lane:route.lane,period:route.period,branch:route.branch,page:route.page,...(route.runId?{runId:route.runId,attempt:route.attempt}:{})};
+  if(JSON.stringify(next)===JSON.stringify(routeState()))return;
+  const repoChanged=repo!==next.repo;
+  version++;jobVersion++;
+  repo=next.repo;input.value=repo;scope=next.scope;lane=next.lane;period=next.period;branch=next.branch;page=next.page;
+  selected=next.runId?{runId:next.runId,attempt:next.attempt}:null;
+  summary=runs=detail=null;loading=detailLoading=false;testFilter='all';testPage=1;loadError=detailError=jobError='';
+  if(repoChanged){branchOptions=[];jobs=[];syncing=pendingAction=false;syncMessage='';clearTimeout(syncTimer);setRepositories(choices);}
+  else if(syncing)watchSync(repo);
+  render();if(visible){autoSync=true;void refresh()}
+ }
+ function refreshControls(){for(const [k,v] of Object.entries(laneBtns))v.setAttribute('aria-pressed',String(lane===k));for(const [k,v] of Object.entries(scopeBtns))v.setAttribute('aria-pressed',String(scope===k));for(const [k,v] of Object.entries(periodBtns))v.setAttribute('aria-pressed',String(period===k));const opts=branchOptions.filter(b=>scope==='all'||b.scope===scope);const option=(value,label)=>{const o=node('option','',label);o.value=value;return o};branchPicker.replaceChildren(option('','All branches'),...opts.map(b=>option(b.name,b.name+(b.count!=null?' ('+b.count+')':''))),...(branch&&!opts.some(b=>b.name===branch)?[option(branch,branch)]:[]));branchPicker.value=branch;sync.disabled=syncing||!repo||repo==='demo/spectral';sync.textContent=syncing?'Syncing reports…':'Sync reports';}
  function renderMessage(){
   message.replaceChildren();if(loadError)message.append(node('p','th-error',loadError),btn('Retry',()=>void refresh(),'th-secondary'));
   else if(loading)message.append(node('span','th-muted','Loading test health…'));
@@ -221,8 +236,8 @@ export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notif
   if(summary?.sync?.lastChecked&&!syncing)message.append(node('span','th-muted','Last checked '+date(summary.sync.lastChecked)+(summary.sync.watched?' · polling enabled':'')));
   if(syncing||syncMessage)message.append(node('span','th-muted',syncMessage||'Importing existing workflow reports. No CI run is being started.'));
  }
- function oneRun(r){if(!r?.runId)return;loading=false;selected={runId:r.runId,attempt:r.attempt??1};detail=null;testFilter='all';testPage=1;detailError='';render();void loadDetail();}
- function back(){version++;selected=null;detail=null;detailLoading=false;detailError='';render();if(!summary||!runs)void refresh();}
+ function oneRun(r){if(!r?.runId)return;loading=false;selected={runId:r.runId,attempt:r.attempt??1};detail=null;testFilter='all';testPage=1;detailError='';publishRoute();render();void loadDetail();}
+ function back(){version++;selected=null;detail=null;detailLoading=false;detailError='';publishRoute({back:true});render();if(!summary||!runs)void refresh();}
  function jobBlockReason(kind,r,testId,suiteId){
   if(pendingAction)return 'Another action is being submitted.';
   if(!r?.runId)return 'The exact workflow run is unavailable.';
@@ -263,8 +278,9 @@ export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notif
   syncTimer=setTimeout(async()=>{
    if(current!==repo||!syncing)return;
    try{
-    const snapshot=await request(url('summary',{scope,period}));
+    const requestUrl=url('summary',{scope,period}),snapshot=await request(requestUrl);
     if(current!==repo||!syncing)return;
+    if(requestUrl!==url('summary',{scope,period})){watchSync(current);return;}
     summary=snapshot;if(Array.isArray(snapshot.branches))branchOptions=snapshot.branches;render();
     if(['complete','failed'].includes(syncState(snapshot))){finishSync(snapshot);await refresh();}
     else watchSync(current);
@@ -300,7 +316,7 @@ export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notif
   for(const w of warnings)warnPanel.append(node('p','th-muted',typeof w==='string'?w:text(w.message??w.reason,'Report warning')));
   for(const t of slowSuites.slice(0,10)){
    const info=append(node('div'),node('strong','th-test-name',text(t.id,'Unknown suite')),node('p','th-muted',text(t.reason)),node('small','th-muted',number(t.caseCount)+' cases · '+number(t.measuredCount)+' measured · '+duration(t.latestSeconds)+' · '+percentage(t.sharePct)+' of measured test work'),node('small','th-muted th-block','Median '+duration(t.baselineMedianSeconds)+' · p95 '+duration(t.baselineP95Seconds)+' · '+number(t.baselineSamples)+' matching samples'));
-   const row=append(node('div','th-warning'),status('warn',t.changedInventory?'Inventory changed':signalLabel(t)),info,append(node('div','th-regression'),node('strong','',t.regression?signed(t.deltaPct,'%'):percentage(t.sharePct)),node('small','th-muted',savingsText(t))));
+   const row=append(node('div','th-warning'),status('warn',t.changedInventory?'Inventory changed':signalLabel(t)),info,append(node('div','th-regression'),node('strong','',t.regression?signed(t.deltaPct,'%'):percentage(t.sharePct)),node('small','th-muted',t.regression?'Timing change vs historical median':'Share of measured test work (not savings)'),node('small','th-muted th-block',savingsText(t))));
    const source=s.slowRun||s.latest;if(source){row.append(actionControl('Investigate','investigate-tests',source,null,null,false,t.id));row.append(btn('Suite details',()=>oneRun(source),'th-secondary'));}
    warnPanel.append(row);
   }
@@ -324,7 +340,7 @@ export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notif
   }
   panel.append(append(node('div','th-table-scroll'),t));
   const max=finite(runs.total)&&finite(runs.pageSize)&&runs.pageSize>0?Math.ceil(runs.total/runs.pageSize):null;
-  panel.append(append(node('div','th-pagination'),node('span','th-muted','Page '+page+(max?' of '+max:'')+' · '+number(runs.total)+' runs'),append(node('div','th-pagination-buttons'),btn('Previous',()=>{if(page>1){page--;void refresh()}},'th-secondary',page<=1||loading),btn('Next',()=>{if(runs.hasMore){page++;void refresh()}},'th-secondary',!runs.hasMore||loading))));
+  panel.append(append(node('div','th-pagination'),node('span','th-muted','Page '+page+(max?' of '+max:'')+' · '+number(runs.total)+' runs'),append(node('div','th-pagination-buttons'),btn('Previous',()=>{if(page>1){page--;publishRoute();runs=null;void refresh()}},'th-secondary',page<=1||loading),btn('Next',()=>{if(runs.hasMore){page++;publishRoute();runs=null;void refresh()}},'th-secondary',!runs.hasMore||loading))));
   if(!runs.hasMore){const oldest=runs.items.at(-1),before=oldest?.createdAt||oldest?.startedAt||oldest?.reportedAt;if(before&&Number.isFinite(Date.parse(before)))panel.append(btn('Import older runs',()=>void syncReports(before),'th-secondary',syncing,'Read earlier GitHub Actions reports; no CI job starts'))}
   overview.append(panel);
  }
@@ -408,8 +424,8 @@ export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notif
   if(ticket===version&&autoSync){autoSync=false;if(repo!=='demo/spectral'&&summary?.sync?.state==='idle'&&!summary?.sync?.watched)void syncReports();}
  }
  let timer;
- const show=()=>{visible=true;autoSync=true;void refresh();if(!timer)timer=setInterval(()=>{if(visible&&!document.hidden){void refreshJobs();if(!syncing&&!selected&&Date.now()-lastRefreshAt>60000)void refresh()}},12000)};
- const hide=()=>{visible=false;clearInterval(timer);timer=null;};
+ const show=()=>{if(visible)return;visible=true;autoSync=true;void refresh();if(!timer)timer=setInterval(()=>{if(visible&&!document.hidden){void refreshJobs();if(!syncing&&!selected&&Date.now()-lastRefreshAt>60000)void refresh()}},12000)};
+ const hide=()=>{if(!visible)return;visible=false;version++;jobVersion++;loading=detailLoading=false;clearInterval(timer);timer=null;};
  render();
- return {show,hide,refresh,setRepositories,chooseRepo};
+ return {show,hide,refresh,setRepositories,chooseRepo,routeState,restoreRoute};
 }

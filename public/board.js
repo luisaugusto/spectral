@@ -1,4 +1,4 @@
-import {canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,prState as pstatus,repairAction,JOBS,statusName,jobTouches,canImplementIssue,validRepo,normalizeRepositorySelection,canPublishDraft} from './core.mjs';
+import {canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,prState as pstatus,repairAction,JOBS,statusName,jobTouches,canImplementIssue,validRepo,normalizeRepositorySelection,canPublishDraft,createWorkspaceRouter} from './core.mjs';
 import {initTestHealth} from './health-dashboard.js';
 const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e};
 const $=id=>document.getElementById(id), board=$('board'),dialog=$('dialog'),body=$('dialog-body'), dropdown=$('card-actions');
@@ -8,7 +8,7 @@ const jobsLabels={'investigate-tests':'Investigating test health','fix-test':'Op
 const jobStatus=j=>j.stage==='design'&&j.state==='complete'?'Design ready':j.phase==='waiting-for-mac'?'Waiting for a Mac':j.phase==='starting-mac'?'Starting Mac':j.state==='publishing'?'Publishing changes':j.state==='submitting'?'Starting job':jobsLabels[j.kind]||j.kind;
 const activeLabels=Object.values(JOBS);
 let token,reviewFeedback,loading=false,seq=0,refreshPending=false,showBlocked=false;
-let repositories=[],menuAnchor=null,testHealth=null;const availableRepos=new Set();
+let repositories=[],menuAnchor=null,testHealth=null,workspaceRouter=null;const availableRepos=new Set();
 const boards=new Map(), errors=new Map(), submissions=new Map(), feedbackCache=new Map();
 const normalize=r=>r.toLowerCase(), refKey=(r,n)=>normalize(r)+':'+n;
 const repoData=r=>boards.get(normalize(r));
@@ -395,6 +395,18 @@ window.addEventListener('storage',e=>{if(e.key?.startsWith('spectral:'))drawNoti
 $('repos').addEventListener('submit',e=>{e.preventDefault();const next=$('repo').value.trim();if(!validRepo(next)){notice('Enter owner/repository.',true);return}$('repo').value='';setRepos([...repositories,next])});
 $('search').addEventListener('input',draw);$('refresh').addEventListener('click',()=>{notice('');selectionRetryAt=0;void flushSelectionSave();if($('test-monitoring').hidden)void load(true);else void testHealth?.refresh()});
 $('recent-merged').addEventListener('click',()=>toggleMerged($('merged-sidebar').hidden));$('close-merged').addEventListener('click',()=>toggleMerged(false));
-function selectTab(project){$('project-management').hidden=!project;$('test-monitoring').hidden=project;$('project-tab').setAttribute('aria-pressed',String(project));$('test-tab').setAttribute('aria-pressed',String(!project));if(!project){toggleMerged(false);testHealth?.show();}else testHealth?.hide();}
-$('project-tab').addEventListener('click',()=>selectTab(true));$('test-tab').addEventListener('click',()=>selectTab(false));
-(async()=>{try{const c=await req('/api/config');token=c.token;reviewFeedback=c.reviewFeedback;restoreRepoSelection(c);const dl=$('repo-list'),add=s=>{const o=el('option');o.value=s;dl.append(o);availableRepos.add(s)};add('demo/spectral');testHealth=initTestHealth({request:req,showJob:workNote,defaultRepo:c.healthDefault||repositories[0]||c.default,repoChoices:[...availableRepos,...repositories,c.healthDefault].filter(Boolean),notify:notice});if(!$('test-monitoring').hidden)testHealth.show();void pollNotifications();setInterval(pollNotifications,12500);await load();req('/api/repos').then(x=>{x.forEach(add);testHealth?.setRepositories([...availableRepos,...repositories])}).catch(()=>{});setInterval(()=>{if(!dialog.open&&!menuOpen()&&!document.hidden){void flushSelectionSave();if([...feedbackCache.values()].some(x=>!x.pending&&Date.now()-x.at>30000))draw();void load()}},6500)}catch(e){const fallback=normalizeRepositorySelection(readJSON(selectionKey));if(fallback!==null)applyRepoSelection(fallback,{refresh:false});notice(e.message,true)}})();
+function selectTab(project){$('project-management').hidden=!project;$('test-monitoring').hidden=project;$('project-tab').setAttribute('aria-pressed',String(project));$('test-tab').setAttribute('aria-pressed',String(!project));document.title=project?'Spectral · Project board':'Spectral · Test monitoring';if(!project){toggleMerged(false);testHealth?.show();}else testHealth?.hide();}
+function applyWorkspaceRoute(route){
+ if(route.tab==='project-management'){selectTab(true);return}
+ testHealth.restoreRoute(route);
+ // A route without a repository resolves to the current configured default.
+ // Canonicalize it without creating extra history or triggering another fetch.
+ if(!route.repo)workspaceRouter.navigate(testHealth.routeState(),{replace:true,update:false});
+ selectTab(false);
+}
+function openTab(project){
+ if(workspaceRouter){workspaceRouter.navigate(project?{tab:'project-management'}:testHealth.routeState());return}
+ window.location.hash=project?'#/project-management':'#/test-monitoring';
+}
+$('project-tab').addEventListener('click',()=>openTab(true));$('test-tab').addEventListener('click',()=>openTab(false));
+(async()=>{try{const c=await req('/api/config');token=c.token;reviewFeedback=c.reviewFeedback;restoreRepoSelection(c);const dl=$('repo-list'),add=s=>{const o=el('option');o.value=s;dl.append(o);availableRepos.add(s)};add('demo/spectral');testHealth=initTestHealth({request:req,showJob:workNote,defaultRepo:c.healthDefault||repositories[0]||c.default,repoChoices:[...availableRepos,...repositories,c.healthDefault].filter(Boolean),notify:notice,onRoute:(route,options)=>workspaceRouter?.navigate(route,{...options,update:false})});workspaceRouter=createWorkspaceRouter({location:window.location,history:window.history,subscribe:(event,fn)=>window.addEventListener(event,fn),onRoute:applyWorkspaceRoute});workspaceRouter.start();void pollNotifications();setInterval(pollNotifications,12500);await load();req('/api/repos').then(x=>{x.forEach(add);testHealth?.setRepositories([...availableRepos,...repositories])}).catch(()=>{});setInterval(()=>{if(!dialog.open&&!menuOpen()&&!document.hidden){void flushSelectionSave();if([...feedbackCache.values()].some(x=>!x.pending&&Date.now()-x.at>30000))draw();void load()}},6500)}catch(e){const fallback=normalizeRepositorySelection(readJSON(selectionKey));if(fallback!==null)applyRepoSelection(fallback,{refresh:false});notice(e.message,true)}})();

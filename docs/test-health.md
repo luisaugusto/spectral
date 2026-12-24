@@ -63,3 +63,12 @@ unknown estimates are excluded, genuine priced zeroes retained. Empty periods
 are omitted from the cost graph and comparison uses the previous observed
 priced period. Summed known cost remains available in the trend data, but is
 not the average cost chart or an invoice.
+
+### Workspace navigation
+
+The project's board and Test Monitoring have local hash routes. Reload,
+browser Back and Forward, and copied local deep links restore the selected tab,
+repository, workflow lane, run source, branch, trend period, and page. Run
+details preserve exact run ID and attempt; Back to test health restores the
+same parent filters. No route opens the project board. Malformed routes fall
+back safely; routes never contain API tokens or report records.
