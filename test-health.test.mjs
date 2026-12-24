@@ -1,6 +1,7 @@
+import {healthActionSnapshot} from './test-health-service.mjs';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync,readFileSync} from 'node:fs';
+import {mkdtempSync,rmSync,readFileSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {deflateRawSync} from 'node:zlib';
 import {readReportZip,parseReportArchive,parseJUnit,createTestHealthStore,assessTests,assessSuites,costBucket,testHealthCohortKey,classifyRunLane} from './test-health.mjs';
@@ -292,4 +293,24 @@ test('average cost per priced attempt is distinct from summed cost, including ze
  const next=costBucket([{estimatedCostUsd:2,costComplete:true}]);
  assert.equal(first.estimatedCostUsd,4);assert.equal(first.averageEstimatedCostUsd,next.averageEstimatedCostUsd);assert.equal(first.costKnownCount,2);assert.equal(first.costPartialCount,1);
  assert.equal(costBucket([{estimatedCostUsd:0,costComplete:true}]).averageEstimatedCostUsd,0);
+});
+
+test('same workflow label on separate paths cannot supply comparison history',()=>{
+ const history=Array.from({length:6},(_,i)=>({...timingRun(i+1,i),workflowPath:'a.yml'}));
+ const current={...timingRun(7,7,{duration:40}),workflowPath:'b.yml'};
+ assert.notEqual(testHealthCohortKey(current),testHealthCohortKey(history[0]));
+ assert.equal(assessTests(current,history)[0].health.baselineSamples,0);
+ assert.equal(assessSuites(current,history)[0].baselineSamples,0);
+});
+test('older actions use the selected attempt’s comparison window',()=>{
+ const dir=mkdtempSync(tmpdir()+'/older-health-');
+ try{
+  const runs={};
+  for(let i=1;i<=110;i++)runs[repo+'#'+i+'#1']={...timingRun(i,i,{duration:i===7?40:10}),sha,branchScope:'queue'};
+  writeFileSync(dir+'/test-health.json',JSON.stringify({version:1,repositories:{},runs}));
+  const store=createTestHealthStore(dir);
+  assert.equal(store.detail(repo,7,1).tests[0].health.actionable,true);
+  const snapshot=healthActionSnapshot(store,{repo,scope:'queue',period:'day',kind:'fix-test',runId:7,attempt:1,testId:'UITests/C/test'});
+  assert.deepEqual(snapshot.baseline.map(r=>r.runId),[6,5,4,3,2,1]);
+ }finally{rmSync(dir,{recursive:true,force:true})}
 });

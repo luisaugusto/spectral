@@ -259,7 +259,7 @@ export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notif
  async function startAction(kind,r,testId,warningId,suiteId){
   if(jobBlockReason(kind,r,testId,suiteId))return;const chosenRepo=repo;pendingAction=true;render();
   try{const result=await request('/api/test-health/action',{repo:chosenRepo,kind,runId:r.runId,attempt:r.attempt??1,scope,period,lane,...(branch?{branch}:{}),...(testId?{testId}:{}),...(suiteId?{suiteId}:{}),...(warningId?{warningId}:{})});if(chosenRepo!==repo)return;
-   if(result.run&&typeof result.run==='object'&&result.run.id&&!jobs.some(j=>j.id===result.run.id))jobs.unshift(result.run);
+   if(result.run&&typeof result.run==='object'&&result.run.id&&!jobs.some(j=>j.id===result.run.id))jobs.push(result.run);
    notify(kind==='fix-test'?'Optimization job started.':'Investigation started.');
    await refreshJobs();
   }catch(e){if(chosenRepo===repo)notify('Could not start job: '+e.message,true);}
@@ -349,7 +349,7 @@ export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notif
   if(!repo)return;
   const panel=section('Test agent activity','Investigation and optimization jobs are tracked separately from CI.');
   if(jobError)panel.append(node('p','th-muted',jobError));else if(!jobs.length)panel.append(node('p','th-muted','No test agent activity recorded for this repository.'));
-  for(const j of jobs.slice(0,10)){
+  for(const j of jobs.slice().reverse().filter((job,index)=>index<10||active(job))){
    const row=append(node('div','th-job-row'),append(node('div'),node('strong','',jobLabel(j)),node('small','th-muted',jobTarget(j)),node('p','th-muted',text(j.note,''))),status(active(j)?'warn':j.state==='failed'?'bad':'neutral',labelCase(j.phase==='waiting-for-mac'?'Waiting for Mac':j.state)));
    const output=j.openedIssue||j.openedPR;if(output&&validRepo(repo)&&Number.isSafeInteger(output.number)){const a=node('a','th-run-link',j.openedIssue?'Open issue ↗':'Open PR ↗');a.href='https://github.com/'+repo+'/'+(j.openedIssue?'issues/':'pull/')+output.number;a.target='_blank';a.rel='noopener noreferrer';row.append(a)}
    if(j.id&&typeof showJob==='function')row.append(btn(j.state==='needs-review'?'Review changes':'View job',()=>showJob(j),'th-secondary'));panel.append(row);

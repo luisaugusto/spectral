@@ -28,6 +28,7 @@ test('one paired measurement is host-observed, requires staged candidate tree, a
  const calls=[],proofs=[];
  const measurer=createHealthMeasurer({testId,head,now:()=>clock,send:p=>proofs.push(p),
   run:async args=>{calls.push(args);return {exit_code:0,stdout:[head,baseTree,tree].join('\n')+'\n'};},
+  wait:async()=>pass(10,'job-baseline'),
   execute:async(args,timeout)=>{assert.deepEqual(args,argv);assert.equal(timeout,600);clock+=10000;return tree===baseTree?{id:'job-baseline',state:'running'}:pass(7,'job-candidate');},
  });
  await assert.rejects(measurer.start('candidate',argv,600),/baseline first/);
@@ -75,4 +76,29 @@ test('measurement must match exact materialized patch, same command and meaningf
  assert.throws(()=>rejectObviousWeakening('+    throw XCTSkip("skip this slow test")'),/test skip/);
  assert.throws(()=>rejectObviousWeakening('+test.only("fast", ()=>{})'),/test skip/);
  assert.doesNotThrow(()=>rejectObviousWeakening('-    wait()\n+    await condition()'));
+});
+test('selectors and passing output distinguish suites with identical method names',()=>{
+ const other=testId.replace('SessionEditorUITests','ListUITests');
+ assert.throws(()=>validateMeasureArgv(['xcodebuild','test','-only-testing:'+other],testId));
+ assert.equal(selectedPass('ListUITests.testSlow passed (1 second)',testId),null);
+ assert.equal(selectedPass('-[ListUITests testSlow] passed (1 second)',testId),null);
+ assert.equal(selectedPass('SessionEditorUITests.testSlow passed (1 second)',testId).caseSeconds,1);
+ assert.equal(selectedPass('other.Suite.testSlow PASSED','pkg.Suite/testSlow'),null);
+ assert.ok(selectedPass('pkg.Suite.testSlow PASSED','pkg.Suite/testSlow'));
+});
+test('pending elapsed measurements stop at independent completion even with late job requests',async()=>{
+ let clock=0,tree=baseTree;
+ const proofs=[],cmd=['node','--test','--test-name-pattern=sample'];
+ const m=createHealthMeasurer({testId:'sample',head,now:()=>clock,send:p=>proofs.push(p),
+  run:async()=>({exit_code:0,stdout:[head,baseTree,tree].join('\n')}),
+  execute:async()=>({id:'pending',state:'running'}),
+  wait:async()=>{clock+=40000;return {exit_code:0,stdout:'ok sample'}}});
+ for(const phase of ['baseline','candidate']){
+  await m.start(phase,cmd,90);
+  if(phase==='baseline')clock+=80000;
+  await m.observe({id:'pending',exit_code:0,stdout:'ok sample'});
+  tree=candidateTree;
+ }
+ assert.deepEqual(proofs.map(p=>p.wallSeconds),[40,40]);
+ assert.throws(()=>verifyMeasurement(proofs,{...expected,testId:'sample'}),/meaningful/);
 });

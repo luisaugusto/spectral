@@ -417,7 +417,7 @@ const listener=http.createServer(async(req,res)=>{
    if(!Number.isSafeInteger(runId)||runId<1||!Number.isSafeInteger(attempt)||attempt<1)throw Error('Choose a workflow run attempt.');
    const detail=healthStore.detail(repo,runId,attempt);return detail?out(200,{...detail,canAct:!demo&&await hasWrite(repo)&&!!nomacKey()}):out(404,{error:'Test run not found. Sync run history first.'});
   }
-  if(req.method==='GET'&&operation==='jobs')return out(200,{jobs:db.jobs.filter(j=>sameRepo(j.repo,repo)&&healthKinds.has(j.kind)).slice(-30).map(describeJob)});
+  if(req.method==='GET'&&operation==='jobs')return out(200,{jobs:db.jobs.filter(j=>sameRepo(j.repo,repo)&&healthKinds.has(j.kind)).filter((j,i,list)=>i>=list.length-30||['running','publishing','queued','submitting','needs-review'].includes(j.state)).map(describeJob)});
   if(req.method==='POST'&&operation==='sync'){if(demo)throw Error('Choose a real GitHub repository to import reports.');return out(202,await healthService.startSync(repo,{limit:input.limit??30,before:input.before}))}
   if(req.method==='POST'&&operation==='action')return out(200,await startHealthAction(input));
   return out(404,{error:'Test health endpoint not found.'});

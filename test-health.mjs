@@ -438,7 +438,7 @@ function envKey(run){
  // comparable. A preserved Xcode baseline carries verified device/toolchain.
  const env=run.environment||{};
  if(env.mixed||!run.workflow||(!env.xcode&&!env.runnerLabels?.length))return null;
- return JSON.stringify([run.workflow,run.event,run.reportKind,run.coverageScope,run.selectionScope,env.architecture||null,env.modelName||null,
+ return JSON.stringify([run.workflowPath?['path',run.workflowPath]:['name',run.workflow],run.event,run.reportKind,run.coverageScope,run.selectionScope,env.architecture||null,env.modelName||null,
   env.osBuildNumber||null,env.runtime||null,env.xcode||null,env.buildOS||null,env.configuration||null,
   env.workers||null,env.runnerLabels||[]]);
 }
@@ -448,13 +448,17 @@ function percentile(values,q){
  if(q===.5)return (xs[Math.floor((xs.length-1)/2)]+xs[Math.ceil((xs.length-1)/2)])/2;
  return xs[Math.max(0,Math.ceil(q*xs.length)-1)];
 }
-export function assessTests(run,runs,thresholds=DEFAULT_THRESHOLDS){
+function comparisonRuns(run,runs,thresholds){
  const settings={...DEFAULT_THRESHOLDS,...thresholds},key=envKey(run),seen=new Set([run.runId]);
  const baseline=[];
  if(key)for(const previous of [...runs].sort(sortRuns)){
   if(sortRuns(previous,run)<=0||seen.has(previous.runId)||!success(previous)||envKey(previous)!==key)continue;
   seen.add(previous.runId);baseline.push(previous);if(baseline.length>=settings.window)break;
  }
+ return baseline;
+}
+export function assessTests(run,runs,thresholds=DEFAULT_THRESHOLDS,baseline=comparisonRuns(run,runs,thresholds)){
+ const settings={...DEFAULT_THRESHOLDS,...thresholds},key=envKey(run);
  const measurements=new Map(),kindDurations=new Map();
  for(const previous of baseline)for(const t of previous.tests||[]){
   if(t.outcome!=='Passed'||t.executions!==1||finite(t.durationSeconds)===null)continue;
@@ -906,8 +910,8 @@ export function createTestHealthStore(dir,{client=githubActionsClient(),now=()=>
  }
  function detail(repo,id,attempt){
   repo=requireRepo(repo);id=requireId(id,'run');attempt=requireId(attempt,'attempt');
-  const r=state.runs[runKey(repo,id,attempt)];if(!r)return null;const tests=assessTests(r,repoRuns(repo),settings);
-  return {...presentedRun(r),cohortKey:envKey(r),tests,suites:assessSuites(r,repoRuns(repo),settings),healthAction:healthRunAction(r,tests)};
+  const r=state.runs[runKey(repo,id,attempt)];if(!r)return null;const history=repoRuns(repo),baseline=comparisonRuns(r,history,settings),tests=assessTests(r,history,settings,baseline);
+  return {...presentedRun(r),cohortKey:envKey(r),baselineRuns:baseline.map(({runId,attempt})=>({runId,attempt})),tests,suites:assessSuites(r,history,settings),healthAction:healthRunAction(r,tests)};
  }
  return {backfill,ingestRun,importLedgerBaseline,summary,runs,detail};
 }

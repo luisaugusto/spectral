@@ -30,7 +30,7 @@ const unhealthy={id:'Example/Slow',outcome:'Passed',durationSeconds:140,health:{
 const healthy={id:'Example/Healthy',outcome:'Passed',durationSeconds:22,health:{status:'healthy',reason:'Within baseline',baselineMedianSeconds:25,baselineP95Seconds:31,baselineSamples:8}};
 const unknown={id:'Example/Unknown',outcome:'Skipped',durationSeconds:null,health:{status:'unknown',reason:'No matching cohort',baselineSamples:0}};
 const warnings=['Duration increased across the comparable cohort'];
-function setup({expensiveOnly=false,chartRuns=null,holdDetail=null}={}){
+function setup({jobs=[],expensiveOnly=false,chartRuns=null,holdDetail=null}={}){
  const root=new DOMNode('main'),calls=[],notices=[],routes=[],timers=new Map();let nth=0,synced=false;
  const context={validRepo,document:doc,URLSearchParams,Intl,Date,Math,setInterval:fn=>{timers.set(++nth,fn);return nth},clearInterval:n=>timers.delete(n),setTimeout:fn=>{timers.set(++nth,fn);return nth},clearTimeout:n=>timers.delete(n)};
  const api=runInNewContext(source+'\n({initTestHealth,runLane,trendDelta,duration,currency});',context);
@@ -48,7 +48,7 @@ function setup({expensiveOnly=false,chartRuns=null,holdDetail=null}={}){
   if(url.pathname.endsWith('/runs'))return {items:url.searchParams.get('scope')==='main'?[]:chartRuns??(url.searchParams.get('page')==='2'?[missing]:[run]),page:Number(url.searchParams.get('page')),pageSize:chartRuns?chartRuns.length:1,total:url.searchParams.get('scope')==='main'?0:chartRuns?.length??2,hasMore:!chartRuns&&url.searchParams.get('scope')!=='main'&&url.searchParams.get('page')==='1'};
   if(url.pathname.endsWith('/detail')&&holdDetail)await holdDetail(url);
   if(url.pathname.endsWith('/detail'))return url.searchParams.get('runId')==='101'?{...run,healthAction:{actionable:!expensiveOnly},tests:[unknown,healthy,signal]}:{...missing,tests:[]};
-  if(url.pathname.endsWith('/jobs'))return {jobs:[]};
+  if(url.pathname.endsWith('/jobs'))return {jobs:[...jobs]};
   if(url.pathname.endsWith('/sync')){synced=true;return {status:'running'}}
   if(url.pathname.endsWith('/action'))return {job:'id-123',run:{id:'id-123',state:'running',kind:payload.kind,testId:payload.testId}};
   throw Error('Unexpected '+path);
@@ -188,4 +188,12 @@ test('a delayed detail response cannot overwrite the restored overview after bro
  release();await settle();assert.ok(contains(root,'Recent workflow runs'));assert.ok(!contains(root,'Ranked individual tests'));
  assert.equal(routes.length,1);assert.equal(routes[0].route.runId,101);
  assert.ok(calls.some(x=>x.path.includes('/detail')));
+});
+test('recent jobs appear newest first and older actionable jobs remain accessible',async()=>{
+ const jobs=Array.from({length:14},(_,id)=>({id:String(id),state:id===0?'running':id===13?'needs-review':'complete',note:'Activity '+id+'!'}));
+ const {c,root}=setup({jobs});await c.refresh();await settle();
+ assert.ok(button(root,'Review changes'));
+ assert.ok(contains(root,'Activity 0!'));
+ assert.ok(!contains(root,'Activity 1!'));
+ assert.ok(root.textContent.indexOf('Activity 13!')<root.textContent.indexOf('Activity 12!'));
 });

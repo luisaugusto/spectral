@@ -12,6 +12,7 @@ const str={type:'string'}, num={type:'integer'};
 const healthMeasure=process.env.SPECTRAL_HEALTH_TEST_ID&&/^[a-f0-9]{40}$/.test(process.env.SPECTRAL_HEALTH_HEAD||'')?createHealthMeasurer({
  testId:process.env.SPECTRAL_HEALTH_TEST_ID,head:process.env.SPECTRAL_HEALTH_HEAD,
  run:async argv=>waitJob(id,await remote(id,argv,{cwd:checkout,timeout:60})),
+ wait:d=>waitJob(id,d),
  execute:(argv,timeout)=>remote(id,argv,{cwd:checkout,timeout}),
  send:proof=>{if(process.connected)process.send({kind:'healthMeasurement',proof},()=>{})},
 }):null;
