@@ -1,8 +1,16 @@
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {DONE_LIMIT,recentDone} from './core.mjs';
+import {createRateGuard,splitResponse} from './github-rate.mjs';
+const rate=createRateGuard();
+export const githubCooldown=()=>Math.max(rate.delayFor('graphql'),rate.delayFor('rest'));
 const exec=promisify(execFile);
-export async function cmd(bin,args,opt={}){const {stdout}=await exec(bin,args,{maxBuffer:24*1024*1024,timeout:90000,...opt});return stdout}
+export async function cmd(bin,args,opt={}){
+ const resource=bin==='gh'?(args[0]==='api'&&args[1]==='graphql'?'graphql':'rest'):null;
+ if(resource)rate.assertAvailable(resource);
+ try{const {stdout}=await exec(bin,args,{maxBuffer:24*1024*1024,timeout:90000,...opt});return stdout}
+ catch(e){if(resource){const response=splitResponse(e.stdout);rate.observe(resource,{headers:response.headers,error:String(e.stderr||e.message)+' '+response.body});if(rate.delayFor(resource))e.retryAt=Date.now()+rate.delayFor(resource)}throw e}
+}
 export function githubError(e){
  const raw=String(e.stderr||e.message).trim();
  const status=Number(raw.match(/\bHTTP (\d{3})\b/)?.[1])||undefined;
@@ -16,12 +24,23 @@ export function githubError(e){
  const err=Error(raw.slice(0,400)+(detail?' ['+detail+']':''));
  err.status=status;return err;
 }
-export async function gh(...args){try{return await cmd('gh',args)}catch(e){throw githubError(e)}}
-export const api=async(path,...args)=>JSON.parse(await gh('api','-H','X-GitHub-Api-Version: 2026-03-10',path,...args)||'null');
+export async function gh(...args){
+ try{return await cmd('gh',args)}catch(e){
+  if(e.retryAt&&e.status===429)throw e;
+  e.stdout=splitResponse(e.stdout).body;const err=githubError(e);if(e.retryAt)err.retryAt=e.retryAt;throw err;
+ }
+}
+export const api=async(path,...args)=>{
+ const response=splitResponse(await gh('api','-H','X-GitHub-Api-Version: 2026-03-10',path,...args,'--include'));
+ rate.observe('rest',{headers:response.headers});return JSON.parse(response.body||'null');
+};
 export const pages=async path=>(JSON.parse(await gh('api','--paginate','--slurp','-H','X-GitHub-Api-Version: 2026-03-10',path))).flat();
 export async function graph(query,vars={}){
  const args=Object.entries(vars).flatMap(([k,v])=>[typeof v==='number'||v===null?'-F':'-f',k+'='+(v??'null')]);
- const r=JSON.parse(await gh('api','graphql','-f','query='+query,...args));if(r.errors?.length)throw Error(r.errors.map(e=>e.message).join('; '));return r.data;
+ const response=splitResponse(await gh('api','graphql','-f','query='+query,...args,'--include'));
+ const r=JSON.parse(response.body);const error=r.errors?.map(e=>e.message).join('; ')||'';
+ rate.observe('graphql',{headers:response.headers,error});
+ if(error){const e=Error(error);if(rate.delayFor('graphql'))e.retryAt=Date.now()+rate.delayFor('graphql');throw e}return r.data;
 }
 const fields=`id number title url state updatedAt mergedAt repository{nameWithOwner} isDraft mergeable mergeStateStatus reviewDecision headRefName headRefOid baseRefName baseRefOid isInMergeQueue isMergeQueueEnabled mergeQueueEntry{position state} autoMergeRequest{enabledAt} headRepository{nameWithOwner} commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:50){nodes{... on CheckRun{name conclusion status detailsUrl} ... on StatusContext{context state targetUrl}}}}}}}`;
 const issueLinkFields='number title url repository{nameWithOwner}';
