@@ -184,6 +184,15 @@ export async function enableAutoMergeOnly(id,sha,method,request=graph){
  const p=data?.enablePullRequestAutoMerge?.pullRequest;
  if(p?.id!==id||!p.autoMergeRequest?.enabledAt)throw Error('GitHub did not confirm that auto-merge was enabled.');
 }
+// GitHub's ready-for-review mutation does not take an expected head OID.
+// The caller re-reads the PR immediately before the mutation; verify the
+// returned identity and state too and never substitute a merge operation.
+export async function publishDraftPR({id,sha,repo},request=graph){
+ if(typeof id!=='string'||!id||!/^[a-f0-9]{40}$/.test(sha||'')||!/^[\w][\w.-]*\/[\w][\w.-]*$/.test(repo||''))throw Error('Could not verify the draft pull request identity.');
+ const data=await request('mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{id state isDraft headRefOid repository{nameWithOwner} isInMergeQueue mergeQueueEntry{state} autoMergeRequest{enabledAt}}}}',{id});
+ const p=data?.markPullRequestReadyForReview?.pullRequest;
+ if(p?.id!==id||p.state!=='OPEN'||p.isDraft!==false||p.headRefOid!==sha||p.repository?.nameWithOwner?.toLowerCase()!==repo.toLowerCase()||p.isInMergeQueue!==false||p.mergeQueueEntry||p.autoMergeRequest)throw Error('GitHub did not confirm the expected ready-for-review state. Refresh the PR before retrying.');
+}
 export async function disableAutoMerge(id,request=graph){
  if(typeof id!=='string'||!id)throw Error('Could not identify the GitHub pull request.');
  const data=await request(`mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id}){pullRequest{id autoMergeRequest{enabledAt}}}}`,{id});

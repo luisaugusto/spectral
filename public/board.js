@@ -1,9 +1,9 @@
-import {canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,prState as pstatus,repairAction,JOBS,statusName,jobTouches,canImplementIssue,validRepo} from './core.mjs';
+import {canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,prState as pstatus,repairAction,JOBS,statusName,jobTouches,canImplementIssue,validRepo,normalizeRepositorySelection,canPublishDraft} from './core.mjs';
 import {initTestHealth} from './health-dashboard.js';
 const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e};
 const $=id=>document.getElementById(id), board=$('board'),dialog=$('dialog'),body=$('dialog-body'), dropdown=$('card-actions');
 const col=['Not Started','In Progress','In Review','In Queue'], colors=['todo','progress','review','done'];
-const names={implement:'Implement','fix-checks':'Fix Failing Checks','fix-conflicts':'Fix Conflicts','fix-both':'Fix Checks & Conflicts','fix-comments':'Address Review Comments','fix-checks-comments':'Fix Checks & Address Comments','fix-conflicts-comments':'Fix Conflicts & Address Comments','fix-all':'Fix Checks, Conflicts & Address Comments',ready:'Merge when Ready','disable-auto':'Disable auto-merge',merge:'Merge',queue:'Add to Merge Queue','close-done':'Close as Done','not-planned':'Close as Not Planned',duplicate:'Close as Duplicate'};
+const names={'publish-draft':'Publish draft PR',implement:'Implement','fix-checks':'Fix Failing Checks','fix-conflicts':'Fix Conflicts','fix-both':'Fix Checks & Conflicts','fix-comments':'Address Review Comments','fix-checks-comments':'Fix Checks & Address Comments','fix-conflicts-comments':'Fix Conflicts & Address Comments','fix-all':'Fix Checks, Conflicts & Address Comments',ready:'Merge when Ready','disable-auto':'Disable auto-merge',merge:'Merge',queue:'Add to Merge Queue','close-done':'Close as Done','not-planned':'Close as Not Planned',duplicate:'Close as Duplicate'};
 const jobsLabels={'investigate-tests':'Investigating test health','fix-test':'Optimizing test',design:'Design in progress',implement:'Implementing','fix-checks':'Fixing checks','fix-conflicts':'Fixing conflicts','fix-both':'Fixing checks and conflicts','fix-comments':'Addressing review comments','fix-checks-comments':'Fixing checks and addressing comments','fix-conflicts-comments':'Fixing conflicts and addressing comments','fix-all':'Fixing checks, conflicts and addressing comments'};
 const jobStatus=j=>j.stage==='design'&&j.state==='complete'?'Design ready':j.phase==='waiting-for-mac'?'Waiting for a Mac':j.phase==='starting-mac'?'Starting Mac':j.state==='publishing'?'Publishing changes':j.state==='submitting'?'Starting job':jobsLabels[j.kind]||j.kind;
 const activeLabels=Object.values(JOBS);
@@ -170,14 +170,14 @@ function issueMenu(anchor,r,i){
 }
 async function act(r,kind,i,p,duplicate,feedback){
  const b=repoData(r);if(!b?.writable||errors.has(r))return;
- const key=refKey(r,p?'pr-'+p.number:'issue-'+i.number),isJob=Object.hasOwn(JOBS,kind);
- if(isJob&&activeJobs(r).some(j=>jobMatches(j,i,p)))return;
- if(isJob){submissions.set(key,{repo:normalize(r),issue:i?.number??null,pr:p?.number,state:'submitting',kind,note:'Checking latest GitHub status before launch.'});draw()}
+ const key=refKey(r,p?'pr-'+p.number:'issue-'+i.number),isJob=Object.hasOwn(JOBS,kind),isPublish=kind==='publish-draft';
+ if((isJob||isPublish)&&activeJobs(r).some(j=>jobMatches(j,i,p)))return;
+ if(isJob||isPublish){submissions.set(key,{repo:normalize(r),issue:i?.number??null,pr:p?.number,state:'submitting',kind,note:'Checking latest GitHub status before launch.'});draw()}
  closeMenu();if(dialog.open)dialog.close();notice('');
  try{
  const result=await req('/api/action',{repo:r,issue:i?.number??null,kind,pr:p?.number,sha:p?.sha,duplicate,feedback});
  const latest=repoData(r);if(result.run&&latest&&!latest.jobs.some(j=>j.id===result.run.id))latest.jobs.push(result.run);
- submissions.delete(key);draw();if(!isJob&&kind!=='ready')notice(kind==='disable-auto'?'Auto-merge disabled for PR #'+p.number+'.':names[kind]+' requested.');await load(true);
+ submissions.delete(key);draw();if(!isJob&&kind!=='ready')notice(kind==='disable-auto'?'Auto-merge disabled for PR #'+p.number+'.':kind==='publish-draft'?'PR #'+p.number+' is ready for review.':names[kind]+' requested.');await load(true);
  }catch(e){submissions.delete(key);draw();notice(e.message,true)}
 }
 const jobFor=(r,i,p)=>activeJobs(r).find(j=>jobMatches(j,i,p));
@@ -231,7 +231,12 @@ function prCard(r,p,{merged=false}={}){
  const i=localIssue?b.issues.find(row=>row.number===localIssue.number):null;
  const actions=el('div','actions pr-actions');const add=(kind,disabled=false,digest)=>actions.append(btn(names[kind],()=>act(r,kind,i,p,undefined,digest),'small',!b.writable||errors.has(r)||disabled));
  if(p.auto&&b.supportsDisableAutoMerge)add('disable-auto');
- if(!p.draft){
+ if(p.draft){
+  const held=[...(repoData(r)?.jobs||[])].reverse().find(j=>j.state==='needs-review'&&(j.pr===p.number||linked.some(i=>jobTouches(j,i.number))));
+  if(running?.id)actions.append(btn('View job',()=>workNote(running),'small'));
+  else if(held)actions.append(btn('Review changes',()=>reviewNote(held),'small primary'));
+  else actions.append(btn(names['publish-draft'],()=>act(r,'publish-draft',null,p),'small primary',!b.writable||errors.has(r)||!!running||!canPublishDraft(p),'Mark ready for review. GitHub may run PR checks; Spectral will not merge or queue it.'));
+ }else{
  if(running){if(running.id)actions.append(btn('View job',()=>workNote(running),'small'));if(canEnableAutoMergeDuringRepair(p,b.auto,running))add('ready');}
  else if(last?.state==='needs-review')actions.append(btn('Review changes',()=>reviewNote(last),'small primary'));
  else{
@@ -287,7 +292,82 @@ function drawMerged(){if($('merged-sidebar').hidden)return;const cards=$('merged
 function toggleMerged(open){$('merged-sidebar').hidden=!open;$('recent-merged').setAttribute('aria-expanded',String(open));if(open)drawMerged();}
 const readLocal=k=>{try{return localStorage.getItem(k)}catch{return null}};
 const writeLocal=(k,v)=>{try{localStorage.setItem(k,v)}catch{}};
-function setRepos(next){repositories=[...new Set(next.map(normalize).filter(validRepo))];writeLocal('spectral:repositories',JSON.stringify(repositories));testHealth?.setRepositories([...availableRepos,...repositories]);for(const r of boards.keys())if(!repositories.includes(r)){boards.delete(r);errors.delete(r)}draw();drawNotifications();void load(true);void pollNotifications();}
+const selectionKey='spectral:repositories',pendingSelectionKey='spectral:repository-selection-pending';
+let selectionReady=false,selection={repositories:null,revision:0,operationId:null},pendingSelection=null,savingSelection=null,selectionRetryAt=0;
+const selectionID=value=>typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+const readJSON=key=>{try{return JSON.parse(readLocal(key))}catch{return null}};
+function parseSelection(value){
+ if(!value||!Number.isSafeInteger(value.revision)||value.revision<0)return null;
+ if(value.revision===0&&value.repositories===null&&value.operationId===null)return value;
+ const repos=normalizeRepositorySelection(value.repositories);
+ return repos!==null&&value.revision>0&&selectionID(value.operationId)?{repositories:repos,revision:value.revision,operationId:value.operationId}:null;
+}
+function readPendingSelection(){
+ const value=readJSON(pendingSelectionKey),repos=normalizeRepositorySelection(value?.repositories);
+ return repos!==null&&selectionID(value?.operationId)&&Number.isSafeInteger(value.baseRevision)&&value.baseRevision>=0&&(value.predecessor==null||selectionID(value.predecessor))?{...value,repositories:repos}:null;
+}
+function storePending(value){pendingSelection=value;writeLocal(pendingSelectionKey,JSON.stringify(value))}
+function clearPending(value){
+ if(pendingSelection?.operationId===value?.operationId)pendingSelection=null;
+ if(readPendingSelection()?.operationId===value?.operationId)try{localStorage.removeItem(pendingSelectionKey)}catch{}
+}
+function applyRepoSelection(next,{refresh=true}={}){
+ repositories=next;writeLocal(selectionKey,JSON.stringify(next));
+ testHealth?.setRepositories([...availableRepos,...repositories]);
+ for(const r of boards.keys())if(!repositories.includes(r)){boards.delete(r);errors.delete(r)}
+ draw();drawNotifications();if(refresh&&selectionReady){void load(true);void pollNotifications()}
+}
+function queueSelectionSave(next){
+ storePending({repositories:[...next],operationId:crypto.randomUUID(),baseRevision:selection.revision,predecessor:savingSelection?.operationId??null});
+ selectionRetryAt=0;void flushSelectionSave()
+}
+async function flushSelectionSave(){
+ if(!selectionReady||!token||savingSelection||!pendingSelection||Date.now()<selectionRetryAt)return;
+ const request=savingSelection={...pendingSelection};
+ try{
+  // keepalive plus the pending record lets explicit changes survive a reload
+  // before the server response. The revision/predecessor guards reject stale
+  // writes from another tab or out-of-order requests.
+  const response=await fetch('/api/board-repositories',{method:'POST',headers:{'Content-Type':'application/json','X-Spectral-Token':token},body:JSON.stringify(request),keepalive:true});
+  const result=await response.json();
+  if(!response.ok&&response.status!==409)throw Error(result.error||'Could not save repository selections.');
+  const server=parseSelection(result);if(!server)throw Error('Could not verify saved repository selections.');
+  selection=server;
+  if(result.accepted!==true){
+   const latest=pendingSelection;if(latest)clearPending(latest);applyRepoSelection(server.repositories??[]);
+   notice('Repository selections changed in another tab. Loaded the saved workspace selection.',true);
+  }else if(pendingSelection?.operationId===request.operationId)clearPending(request);
+  else if(pendingSelection){storePending({...pendingSelection,baseRevision:server.revision,predecessor:null});}
+  selectionRetryAt=0;
+ }catch(e){
+  selectionRetryAt=Date.now()+6000;notice('Repository selection could not sync to the workspace. The browser copy is retained; retrying on refresh.',true);
+ }finally{
+  savingSelection=null;if(pendingSelection&&selectionRetryAt===0)void flushSelectionSave();
+ }
+}
+function restoreRepoSelection(config){
+ const server=parseSelection(config.boardSelection),cached=normalizeRepositorySelection(readJSON(selectionKey)),pending=readPendingSelection();
+ // If the upgraded server cannot supply its saved selection, retain browser
+ // preferences without sending a speculative mutation.
+ if(!server){applyRepoSelection(cached??[normalize(config.default)],{refresh:false});return}
+ selection=server;selectionReady=true;
+ if(pending){
+  const matches=server.operationId===pending.operationId||(server.repositories!==null&&JSON.stringify(server.repositories)===JSON.stringify(pending.repositories));
+  if(matches)clearPending(pending);
+  else if(pending.baseRevision===server.revision||(server.operationId!==null&&pending.predecessor===server.operationId)){
+   storePending(pending);applyRepoSelection(pending.repositories,{refresh:false});void flushSelectionSave();return;
+  }else clearPending(pending);
+ }
+ if(server.repositories!==null){applyRepoSelection(server.repositories,{refresh:false});return}
+ const initial=cached??[normalize(config.default)];
+ applyRepoSelection(initial,{refresh:false});queueSelectionSave(initial);
+}
+function setRepos(next){
+ if(!selectionReady){notice('Workspace repository selections are still loading. Refresh and try again.',true);return}
+ const normalized=normalizeRepositorySelection(next);
+ if(normalized===null){notice('Choose up to 50 valid repositories.',true);return}
+ applyRepoSelection(normalized);queueSelectionSave(normalized);
+}
 async function load(force=false){
  if(loading&&!force){refreshPending=true;return}const ticket=++seq,selected=[...repositories];let changed=force;loading=true;
  try{const responses=await Promise.allSettled(selected.map(r=>req('/api/board?repo='+encodeURIComponent(r)+'&closed=1'+(force?'&fresh=1':''))));if(ticket!==seq)return;
@@ -311,10 +391,10 @@ async function pollNotifications(){await Promise.all(repositories.map(async curr
 $('notifications').addEventListener('click',()=>{drawNotifications();void pollNotifications()});
 $('notifications-read').addEventListener('click',()=>{for(const r of repositories)writeLocal(notifyKey(r,'read'),feeds.get(r)?.events.at(-1)?.id||0);drawNotifications()});
 $('notifications-desktop').addEventListener('click',async()=>{if(desktopsOn())writeLocal(notifySettings,'off');else if(typeof Notification!=='undefined'){try{if(await Notification.requestPermission()==='granted')writeLocal(notifySettings,'on')}catch{}}drawNotifications()});
-window.addEventListener('storage',e=>{if(e.key?.startsWith('spectral:'))drawNotifications()});window.addEventListener('focus',()=>{void pollNotifications()});
+window.addEventListener('storage',e=>{if(e.key?.startsWith('spectral:'))drawNotifications()});window.addEventListener('focus',()=>{void pollNotifications();selectionRetryAt=0;void flushSelectionSave()});
 $('repos').addEventListener('submit',e=>{e.preventDefault();const next=$('repo').value.trim();if(!validRepo(next)){notice('Enter owner/repository.',true);return}$('repo').value='';setRepos([...repositories,next])});
-$('search').addEventListener('input',draw);$('refresh').addEventListener('click',()=>{notice('');if($('test-monitoring').hidden)void load(true);else void testHealth?.refresh()});
+$('search').addEventListener('input',draw);$('refresh').addEventListener('click',()=>{notice('');selectionRetryAt=0;void flushSelectionSave();if($('test-monitoring').hidden)void load(true);else void testHealth?.refresh()});
 $('recent-merged').addEventListener('click',()=>toggleMerged($('merged-sidebar').hidden));$('close-merged').addEventListener('click',()=>toggleMerged(false));
 function selectTab(project){$('project-management').hidden=!project;$('test-monitoring').hidden=project;$('project-tab').setAttribute('aria-pressed',String(project));$('test-tab').setAttribute('aria-pressed',String(!project));if(!project){toggleMerged(false);testHealth?.show();}else testHealth?.hide();}
 $('project-tab').addEventListener('click',()=>selectTab(true));$('test-tab').addEventListener('click',()=>selectTab(false));
-(async()=>{try{const c=await req('/api/config');token=c.token;reviewFeedback=c.reviewFeedback;let saved;try{saved=JSON.parse(readLocal('spectral:repositories'))}catch{}repositories=Array.isArray(saved)&&saved.every(validRepo)?[...new Set(saved.map(normalize))]:[normalize(c.default)];draw();const dl=$('repo-list'),add=s=>{const o=el('option');o.value=s;dl.append(o);availableRepos.add(s)};add('demo/spectral');testHealth=initTestHealth({request:req,showJob:workNote,defaultRepo:c.healthDefault||repositories[0]||c.default,repoChoices:[...availableRepos,...repositories,c.healthDefault].filter(Boolean),notify:notice});if(!$('test-monitoring').hidden)testHealth.show();void pollNotifications();setInterval(pollNotifications,12500);await load();req('/api/repos').then(x=>{x.forEach(add);testHealth?.setRepositories([...availableRepos,...repositories])}).catch(()=>{});setInterval(()=>{if(!dialog.open&&!menuOpen()&&!document.hidden){if([...feedbackCache.values()].some(x=>!x.pending&&Date.now()-x.at>30000))draw();void load()}},6500)}catch(e){notice(e.message,true)}})();
+(async()=>{try{const c=await req('/api/config');token=c.token;reviewFeedback=c.reviewFeedback;restoreRepoSelection(c);const dl=$('repo-list'),add=s=>{const o=el('option');o.value=s;dl.append(o);availableRepos.add(s)};add('demo/spectral');testHealth=initTestHealth({request:req,showJob:workNote,defaultRepo:c.healthDefault||repositories[0]||c.default,repoChoices:[...availableRepos,...repositories,c.healthDefault].filter(Boolean),notify:notice});if(!$('test-monitoring').hidden)testHealth.show();void pollNotifications();setInterval(pollNotifications,12500);await load();req('/api/repos').then(x=>{x.forEach(add);testHealth?.setRepositories([...availableRepos,...repositories])}).catch(()=>{});setInterval(()=>{if(!dialog.open&&!menuOpen()&&!document.hidden){void flushSelectionSave();if([...feedbackCache.values()].some(x=>!x.pending&&Date.now()-x.at>30000))draw();void load()}},6500)}catch(e){const fallback=normalizeRepositorySelection(readJSON(selectionKey));if(fallback!==null)applyRepoSelection(fallback,{refresh:false});notice(e.message,true)}})();

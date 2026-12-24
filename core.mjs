@@ -49,6 +49,14 @@ export function batchIssueNumbers(values){
  return [...values].sort((a,b)=>a-b);
 }
 export const validRepo=v=>typeof v==='string'&&/^[\w][\w.-]*\/[\w][\w.-]*$/.test(v);
+// Board selections are preferences only. The GitHub authorization checks
+// remain independent of the list, including when the list is empty.
+export function normalizeRepositorySelection(value){
+ if(!Array.isArray(value)||value.length>50||value.some(x=>typeof x!=='string'||x.length>200||!validRepo(x.trim())))return null;
+ return [...new Set(value.map(x=>x.trim().toLowerCase()))];
+}
+export const canPublishDraft=p=>p?.state==='OPEN'&&p.draft===true&&p.queued===false&&!p.queue&&!p.auto;
+
 export const safeOutputPath=p=>typeof p==='string'&&/^\.spectral\/[a-zA-Z0-9_-]+\.(png|jpg|txt|patch)$/.test(p);
 export function validateEdits(entries,{baselineChanges=entries,allowEmpty=false,holdForReview=false}={}){
  if(!entries.length&&!allowEmpty)throw Error('No source changes were returned.');

@@ -3,8 +3,8 @@ import {readFileSync,mkdirSync,writeFileSync,renameSync,existsSync,statSync} fro
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
-import {api,pages,gh,board,pr,status,comment,label,deps,disableAutoMerge,enableAutoMergeOnly,closeCompletedIssue} from './github.mjs';
-import {JOBS,validRepo,issueActions,canImplementIssue,statusName,prState,staleJobLabels,canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,workflowCount,includesFeedback,repairAction,jobIssues,jobTouches,batchKinds,batchIssueNumbers,commonBatchActions} from './core.mjs';
+import {api,pages,gh,board,pr,status,comment,label,deps,disableAutoMerge,enableAutoMergeOnly,publishDraftPR,closeCompletedIssue} from './github.mjs';
+import {JOBS,validRepo,issueActions,canImplementIssue,statusName,prState,staleJobLabels,canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,canPublishDraft,workflowCount,includesFeedback,repairAction,jobIssues,jobTouches,batchKinds,batchIssueNumbers,commonBatchActions} from './core.mjs';
 import {loadFeedback,feedbackDigest} from './review-feedback.mjs';
 import {sample} from './demo.mjs';
 import {publishScreenshots} from './screenshot-delivery.mjs';
@@ -17,6 +17,7 @@ import {recordJobNotification,observeIssueStatuses} from './notifications.mjs';
 import {createTestHealthStore} from './test-health.mjs';
 import {createTestHealthService,healthQuery,healthActionSnapshot} from './test-health-service.mjs';
 import {MAX_WEBHOOK_BYTES} from './test-health-webhook.mjs';
+import {readBoardRepositories,saveBoardRepositories} from './board-repositories.mjs';
 const root=path.dirname(fileURLToPath(import.meta.url)), dir=path.resolve(process.env.SPECTRAL_DATA||path.join(root,'.spectral'));
 mkdirSync(dir,{recursive:true,mode:0o700});
 const file=path.join(dir,'state.json'), liveSetting=process.env.SPECTRAL_LIVE_REPOS, allWritable=liveSetting===undefined||liveSetting.trim()==='*',live=new Set((liveSetting||'').toLowerCase().split(',').map(x=>x.trim()).filter(validRepo));
@@ -224,7 +225,7 @@ async function action(x){
  if(p&&!demo){actual=await pr(repo,pnum);if(actual.state!=='OPEN'||!sha||actual.sha!==sha)throw Error('This PR changed. Refresh and try again.');}
  if(pnum&&(!actual||actual.queued!==false||actual.queue))throw Error('Queued pull requests or PRs with unverified queue state cannot be changed here.');
  if(pnum&&['todo','design','implement','close-done','not-planned','duplicate'].includes(kind))throw Error('Choose an issue action on an issue card.');
- const related=(p?.linkedIssues||[]).filter(row=>sameRepo(row.repo,repo));
+ const related=((kind==='publish-draft'?actual:p)?.linkedIssues||[]).filter(row=>sameRepo(row.repo,repo));
  const working=busy(repo,n,pnum)||related.some(row=>busy(repo,row.number,pnum));
  if(kind!=='disable-auto'&&kind!=='ready'&&working)throw Error('A job is already running on this issue or PR.');
  const repair=working&&kind==='ready'?db.jobs.find(j=>sameRepo(j.repo,repo)&&j.pr===pnum&&j.state==='running'):null;
@@ -246,6 +247,11 @@ async function action(x){
  }else if(kind==='disable-auto'){
  if(!actual||!actual.auto)throw Error('Auto-merge is not enabled on this PR.');
  if(demo)actual.auto=false;else await disableAutoMerge(actual.id);
+ }else if(kind==='publish-draft'){
+ if(!pnum||!canPublishDraft(actual)||!sha||actual.sha!==sha)throw Error('Only an open draft PR with verified queue state and no auto-merge can be published.');
+ if(db.jobs.some(j=>sameRepo(j.repo,repo)&&j.state==='needs-review'&&(j.pr===pnum||jobTouches(j,n)||related.some(row=>jobTouches(j,row.number)))))throw Error('Review or discard the saved changes before publishing this PR.');
+ if(!demo&&(actual.id!==p.id||!actual.id||!actual.repo||!sameRepo(actual.repo,repo)||actual.headRepo!==p.headRepo||actual.head!==p.head||actual.base!==p.base||!actual.headRepo||!actual.head||!actual.base))throw Error('This PR identity changed. Refresh and try again.');
+ if(demo)actual.draft=false;else await publishDraftPR({id:actual.id,sha:actual.sha,repo});
  }else if(['merge','ready','queue'].includes(kind)){
  if(!actual||actual.draft)throw Error('This PR is not ready for review.');
  const s=prState(actual);
@@ -394,7 +400,11 @@ const listener=http.createServer(async(req,res)=>{
  if(req.method==='POST'&&(req.headers.origin!=='http://'+host+':'+port||req.headers['x-spectral-token']!==token||req.headers['content-type']!=='application/json'))return out(403,{error:'Only this local Spectral tab can make changes.'});
  if(req.method==='GET'&&u.pathname==='/core.mjs'){res.writeHead(200,{...headers,'Content-Type':'text/javascript'});res.end(readFileSync(path.join(root,'core.mjs')));return}
  if(req.method==='GET'&&assets[u.pathname]){const [f,m]=assets[u.pathname];res.writeHead(200,{...headers,'Content-Type':m});res.end(readFileSync(path.join(root,'public',f)));return}
- if(req.method==='GET'&&u.pathname==='/api/config')return out(200,{token,default:defaultRepo(),healthDefault:healthService.watchedRepos()[0]||defaultRepo(),nomacLimits:NOMAC_LIMITS,nomacQueueSeconds:NOMAC_QUEUE_SECONDS,jobProgress:true,reviewFeedback:true,commentReceipts:true,batchWorkflows:false});
+ if(req.method==='GET'&&u.pathname==='/api/config')return out(200,{token,default:defaultRepo(),boardSelection:readBoardRepositories(dir),healthDefault:healthService.watchedRepos()[0]||defaultRepo(),nomacLimits:NOMAC_LIMITS,nomacQueueSeconds:NOMAC_QUEUE_SECONDS,jobProgress:true,reviewFeedback:true,commentReceipts:true,batchWorkflows:false});
+ if(req.method==='POST'&&u.pathname==='/api/board-repositories'){
+  const result=saveBoardRepositories(dir,await body(req));
+  return out(result.accepted?200:409,result);
+ }
  if(req.method==='GET'&&u.pathname==='/api/repos'){
  const names=await pages('user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member');return out(200,names.map(r=>r.full_name).filter(validRepo))}
  if(u.pathname.startsWith('/api/test-health/')){
