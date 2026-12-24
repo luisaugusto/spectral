@@ -1241,7 +1241,8 @@ const listener = http.createServer(async (req, res) => {
     }
     return out(404, { error: 'Not found.' });
   } catch (e) {
-    if (!res.headersSent) out(400, { error: fail(e) });
+    console.error('Request handling failed:', e?.stack || e);
+    if (!res.headersSent) out(400, { error: 'Request failed.' });
     else res.destroy();
   }
 });
