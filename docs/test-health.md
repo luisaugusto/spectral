@@ -72,3 +72,40 @@ repository, workflow lane, run source, branch, trend period, and page. Run
 details preserve exact run ID and attempt; Back to test health restores the
 same parent filters. No route opens the project board. Malformed routes fall
 back safely; routes never contain API tokens or report records.
+
+## Spectral's Node tests
+
+Run `npm test` with Node 22 or later. There are no package dependencies to
+install. To reproduce the CI report with Node 24 from the repository root:
+
+```sh
+(
+  export HOME="$(mktemp -d)"
+  export SPECTRAL_DATA="$HOME/fictional-project"
+  mkdir -p test-results
+  npm test -- --test-reporter=spec --test-reporter-destination=stdout \
+    --test-reporter=junit --test-reporter-destination=test-results/junit.xml
+)
+```
+
+**Node tests** runs one Ubuntu job on pull requests, merge groups and pushes
+to main. The fixtures use temporary data and simulated services. No live
+GitHub or NoMac credentials are needed. The test step returns npm's exit
+status. On success or failure, download **node-junit-RUN_ID-attempt-N** from
+the Actions run's Artifacts section within 14 days. Only `junit.xml` is
+uploaded. Cancellation or a crash before the reporter finishes can leave
+no usable report.
+
+The job downloads that attempt's artifact, compares the XML byte for byte
+and checks the importer with a reconstructed ZIP and fictional Actions
+metadata. A successful report is also replayed as synthetic prior history
+in a temporary store. This check never writes to the operator's history.
+
+For a live check, select Spectral in **Test Monitoring**, choose **All runs**
+and **Test suites**, then **Sync reports**. Open the matching run and attempt.
+Compare case IDs (`test/<name>` for top-level Node tests), outcomes and
+seconds against the XML. Suite work sums case times. Compare elapsed time
+against the Actions job window separately. Check a failed attempt for failed
+cases and a downloadable report. Compare successful runs of the same event
+and runner class once history accumulates. Missing baselines and unmeasured
+coverage remain unavailable. This workflow does not collect coverage.

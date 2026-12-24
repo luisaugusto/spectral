@@ -1,0 +1,55 @@
+name: Node tests
+
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      REPORT_NAME: node-junit-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Run Node tests
+        id: tests
+        run: |
+          export HOME="$(mktemp -d)"
+          export SPECTRAL_DATA="$HOME/fictional-project"
+          mkdir -p test-results
+          npm test -- --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=junit --test-reporter-destination=test-results/junit.xml
+      - name: Upload JUnit report
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.REPORT_NAME }}
+          path: test-results/junit.xml
+          if-no-files-found: error
+          retention-days: 14
+      - name: Download this attempt's report
+        id: download
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.REPORT_NAME }}
+          path: downloaded
+      - name: Verify Test Monitoring import
+        if: ${{ !cancelled() && steps.download.outcome == 'success' }}
+        env:
+          NODE_REPORT: downloaded/junit.xml
+          TEST_OUTCOME: ${{ steps.tests.outcome }}
+        run: |
+          cmp test-results/junit.xml "$NODE_REPORT"
+          node --test --test-name-pattern='Node CI report' test-health.test.mjs

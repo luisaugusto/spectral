@@ -314,3 +314,43 @@ test('older actions use the selected attempt’s comparison window',()=>{
   assert.deepEqual(snapshot.baseline.map(r=>r.runId),[6,5,4,3,2,1]);
  }finally{rmSync(dir,{recursive:true,force:true})}
 });
+
+// After upload, replay the downloaded XML through Sync reports with fictional
+// Actions metadata. The download action extracts the ZIP, so rebuild it here.
+if(process.env.NODE_REPORT)test('Node CI report imports into Test Monitoring',async t=>{
+ const dir=mkdtempSync(tmpdir()+'/node-report-');
+ t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const xml=readFileSync(process.env.NODE_REPORT,'utf8');
+ const name=process.env.REPORT_NAME;
+ const attempt=Number(name.match(/-attempt-(\d+)$/)[1]);
+ const conclusion=process.env.TEST_OUTCOME;
+ const client={
+  metadata:async()=>({id:123,full_name:repo,default_branch:'main'}),
+  getRun:async()=>makeRun(2,attempt,{conclusion}),
+  listJobs:async()=>[{...job(12,'ubuntu-latest',1,9),name:'Node tests',conclusion}],
+  listArtifacts:async()=>[artifact(23,name,8)],
+  downloadArtifact:async()=>zip({'junit.xml':xml})
+ };
+ const store=createTestHealthStore(dir,{client,now:()=>Date.UTC(2026,11,24)});
+ await store.ingestRun(repo,2,{attempt});
+ const run=store.detail(repo,2,attempt);
+ assert.equal(run.reportStatus,'available');
+ assert.equal(run.reportKind,'junit');
+ assert.equal(run.durationSeconds,480);
+ assert.equal(run.testResult,conclusion==='success'?'Passed':'Failed');
+ assert.equal(run.tests.length,xml.match(/<testcase\s/g).length);
+ assert.ok(run.suites.some(s=>s.latestSeconds!==null));
+ for(const item of run.tests){
+  assert.match(item.id,/^test\/.+/);
+  assert.ok(Number.isFinite(item.durationSeconds)&&item.durationSeconds>=0);
+  assert.equal(item.health.baselineSamples,0);
+ }
+ // Replay a successful inventory as an older attempt in a separate run.
+ if(conclusion==='success'){
+  const prior={...run,runId:1,startedAt:iso(-20)};
+  for(const item of assessTests(run,[prior])){
+   if(item.outcome==='Passed')assert.equal(item.health.baselineMedianSeconds,item.durationSeconds);
+  }
+  for(const suite of assessSuites(run,[prior]))assert.equal(suite.baselineSamples,1);
+ }
+});
