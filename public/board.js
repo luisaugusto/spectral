@@ -70,8 +70,16 @@ async function reviewNote(j){
  try{
   const review=await req('/api/review',{id:j.id,choice:'show'});
   if(!dialog.open||$('dialog-title').textContent!=='Review changes')return;
-  const {diff,digest,paths,target,repo,refreshed,repair,includesBase,baseDiff}=review;
+  const {diff,digest,paths,target,repo,refreshed,repair,includesBase,baseDiff,partial}=review;
   d.replaceChildren(el('p','dialog-note','Nothing has been pushed. Review the exact changes for '+repo+' → '+target+'.'));
+  if(partial){
+   const warning=el('div','partial-review-warning');
+   warning.append(el('strong','error','Partial repair — not fully verified'),el('p','dialog-note','The agent reported a blocked outcome. Review the saved changes, including the remaining unverified checks and findings. Publishing is optional and will not resolve review feedback or bypass GitHub checks.'));
+   if(partial.summary)warning.append(el('p','','Agent report: '+partial.summary));
+   if(partial.evidence)warning.append(el('p','','Validation / remaining blockers: '+partial.evidence));
+   for(const finding of partial.findings||[])warning.append(el('p','hint',(finding.path?finding.path+' · ':'')+'Reported '+String(finding.reported||'unverified').replaceAll('-',' ')+' (not verified): '+finding.note));
+   d.append(warning);
+  }
   if(refreshed)d.append(el('p','dialog-note','Updated against the latest target branch. Review this diff and approve again. Prior checks ran on the earlier base.'));
   if(refreshed&&repair&&includesBase){
    d.append(el('p','dialog-note','The exact branch update below includes upstream base changes as well as your saved repair. Upstream files are not new repair edits.'));
@@ -81,7 +89,7 @@ async function reviewNote(j){
    }else d.append(el('p','hint','The PR-content-only comparison is unavailable here. The full exact proposed branch update is shown below.'));
   }else if(refreshed&&repair)d.append(el('p','dialog-note','Original repair patch retained exactly. Its merge with the new base was checked without adding unrelated base changes.'));
 
-  d.append(el('p','hint','Needs review: '+paths.join(', ')));
+  if(paths.length)d.append(el('p','hint','Needs review: '+paths.join(', ')));
   if(refreshed&&repair)d.append(el('p','hint','Exact proposed update relative to the current PR head'));
   const patch=el('pre','review-diff',diff);patch.tabIndex=0;patch.setAttribute('aria-label','Proposed Git diff');d.append(patch);
   d.append(el('p','hint','Publishing can start GitHub Actions. Existing auto-merge settings stay in effect.'));
@@ -90,13 +98,13 @@ async function reviewNote(j){
   const run=async choice=>{
    publish.disabled=discard.disabled=true;message.textContent=choice==='approve'?'Publishing approved diff…':'Discarding…';
    try{
-    const x=await req('/api/review',{id:j.id,choice,digest:choice==='approve'?digest:undefined});
+    const x=await req('/api/review',{id:j.id,choice,digest:choice==='approve'?digest:undefined,acknowledgePartial:choice==='approve'&&!!partial});
     if(x.needsReview){await reviewNote(j);return}
     dialog.close();notice(x.note);await load(true);
    }
    catch(e){message.textContent=e.message;publish.disabled=discard.disabled=false;}
   };
-  const publish=btn('Approve and publish',()=>run('approve'),'primary');
+  const publish=btn(partial?'Approve and publish partial repair':'Approve and publish',()=>run('approve'),'primary');
   const discard=btn('Discard saved changes',()=>run('discard'),'quiet');
   m.append(publish,discard);d.append(m,message);
  }catch(e){if(dialog.open&&$('dialog-title').textContent==='Review changes')d.replaceChildren(el('p','error',e.message));}
@@ -241,7 +249,10 @@ function prCard(r,p,{merged=false}={}){
  else if(!merged)card.append(el('p','hint','No linked issue'));
  if(merged||p.queued||p.queue||p.state!=='OPEN')return card;if(p.queued!==false){card.append(el('p','hint','Queue state not verified'));return card}
  if(running?.id)card.append(btn('View job',()=>workNote(running),'small'));
- else if(last?.state==='needs-review')card.append(btn('Review changes',()=>reviewNote(last),'small primary'));
+ else if(last?.state==='needs-review'){
+  if(last.partial)card.append(el('p','error','Partial repair · unverified'));
+  card.append(btn(last.partial?'Review partial changes':'Review changes',()=>reviewNote(last),'small primary'));
+ }else if(last?.partial&&last.state==='complete')card.append(el('p','hint','Partial repair published · check remaining findings'));
  const known=feedbackCache.get(refKey(r,p.number)+':'+p.sha+':'+p.updatedAt)?.result;
  if(known?.count)card.append(el('p','hint',known.count+' last known unaddressed review item'+(known.count===1?'':'s')));
  for(const check of (p.checks||[]).filter(x=>['FAILURE','ERROR','CANCELLED','TIMED_OUT','ACTION_REQUIRED'].includes(x.conclusion||x.state)).slice(0,3)){
@@ -280,11 +291,11 @@ function prMenu(anchor,r,p){
  if(p.draft){
   const held=[...(repoData(r)?.jobs||[])].reverse().find(j=>j.state==='needs-review'&&(j.pr===p.number||linked.some(i=>jobTouches(j,i.number))));
   if(running?.id)actions.append(btn('View job',()=>workNote(running),'small'));
-  else if(held)actions.append(btn('Review changes',()=>reviewNote(held),'small primary'));
+  else if(held)actions.append(btn(held.partial?'Review partial changes':'Review changes',()=>reviewNote(held),'small primary'));
   else actions.append(btn(names['publish-draft'],()=>act(r,'publish-draft',null,p),'small primary',!b.writable||errors.has(r)||!!running||!canPublishDraft(p),'Mark ready for review. GitHub may run PR checks; Spectral will not merge or queue it.'));
  }else{
  if(running){if(running.id)actions.append(btn('View job',()=>workNote(running),'small'));if(canEnableAutoMergeDuringRepair(p,b.auto,running))add('ready');}
- else if(last?.state==='needs-review')actions.append(btn('Review changes',()=>reviewNote(last),'small primary'));
+ else if(last?.state==='needs-review')actions.append(btn(last.partial?'Review partial changes':'Review changes',()=>reviewNote(last),'small primary'));
  else{
  if(canQueue(p))add('queue');else if(!p.queueEnabled&&st.merge)add('merge');else if(canEnableAutoMerge(p,b.auto))add('ready');
  if(last?.state==='failed')actions.append(el('p','error job-progress','Last repair failed: '+last.note));
