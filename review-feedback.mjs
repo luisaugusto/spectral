@@ -15,10 +15,15 @@ const safeLink = (url, repo, n) =>
     ? url
     : 'https://github.com/' + repo + '/pull/' + n;
 const fold = (s) => String(s || '').trim();
-const signalBody = (s) =>
-  fold(s)
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .trim();
+const signalBody = (s) => {
+  let out = fold(s);
+  let prev;
+  do {
+    prev = out;
+    out = out.replace(/<!--[\s\S]*?-->/g, '');
+  } while (out !== prev);
+  return out.trim();
+};
 const noise = (s) => {
   const clean = signalBody(s);
   return (
