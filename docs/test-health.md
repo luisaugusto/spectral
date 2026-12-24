@@ -24,6 +24,8 @@ Trend alerts compare adjacent calendar buckets from the same cohort, with at lea
 
 ### Comparing workflow lanes and estimating test improvements
 
+The initial run source is **Merge queue**, including after a repository change; choose **All runs** or **Default branch** to inspect other sources. The recent-workflow chart displays each attempt on the visible table page in chronological order, using real job-window durations or clearly marked approximate run timestamps. Unknown durations are shown as N/A, not zero. The same lane, source, branch, and pagination filters apply to both the chart and the table.
+
 The default **Test suites** lane requires a parsed test/coverage report, a
 declared result artifact, or evidence an actual test job or step executed.
 Skipped full-suite jobs, words such as TestFlight, and check-only workflows do

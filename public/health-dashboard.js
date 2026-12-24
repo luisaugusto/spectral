@@ -96,6 +96,48 @@ function trendCard(buckets,period,metric){
  if(metric.key==='durationSeconds'&&last)n.append(node('small','th-muted','Median '+duration(last.p50DurationSeconds)+' · p90 '+duration(last.p90DurationSeconds)));
  return n;
 }
+// The chart is explicitly page-aligned: one bar for each listed attempt,
+// oldest to newest, and never substitutes runner occupancy or a zero for unknown.
+const runDate=r=>r.startedAt??r.reportedAt??r.createdAt;
+const hasDuration=r=>finite(r.durationSeconds)&&r.durationSeconds>=0;
+const durationBasisLabel=r=>r.durationBasis==='job-window'?'Measured job window':r.durationBasis==='run-timestamps-approximate'?'Approximate run timestamps':'Unspecified timing basis';
+function runDurationChart(items,page){
+ const figure=node('div','th-run-chart-figure');
+ const sorted=arr(items).map((r,index)=>({r,index,date:Date.parse(runDate(r))})).sort((a,b)=>(Number.isFinite(a.date)?a.date:Infinity)-(Number.isFinite(b.date)?b.date:Infinity)||a.index-b.index).map(x=>x.r);
+ const known=sorted.filter(hasDuration),missing=sorted.length-known.length;
+ figure.append(append(node('div','th-run-chart-heading'),node('strong','','Wall duration by run'),node('small','th-muted','Page '+page+' · '+number(sorted.length)+' attempts · oldest to newest · seconds/minutes')));
+ if(!known.length){figure.append(empty('No wall durations on this page','Timing is unavailable for these '+number(missing)+' workflow attempts. Unknown durations are not zero.'));return figure}
+ const max=Math.max(...known.map(r=>r.durationSeconds),1),steps=[1,2,5,10,15,30,60,120,300,600,900,1800,3600,7200,14400,28800],step=steps.find(x=>x>=max/4)??Math.ceil(max/14400)*3600;
+ const upper=Math.ceil(max/step)*step, w=Math.max(480,68+sorted.length*88),h=255,left=55,right=12,top=24,bottom=57,plotH=h-top-bottom;
+ const width=(w-left-right)/sorted.length, y=v=>top+plotH*(1-v/upper),displayDate=r=>runDate(r)?date(runDate(r)):'Date unavailable';
+ const describe=r=>runTitle(r)+' · '+displayDate(r)+' · '+labelCase(runState(r))+' · '+(hasDuration(r)?duration(r.durationSeconds)+' ('+durationBasisLabel(r)+')':'Wall duration unavailable');
+ const chart=svg('svg',{viewBox:'0 0 '+w+' '+h,role:'img','aria-label':'Wall duration by run, page '+page+', oldest to newest: '+sorted.map(describe).join('; '),class:'th-run-chart',style:'min-width:'+w+'px'});
+ const tickLabel=v=>v>=60?number(v/60)+'m':v+'s';
+ for(let tick=0;tick<=upper;tick+=step){
+  const pos=y(tick);chart.append(svg('line',{x1:left,y1:pos,x2:w-right,y2:pos,class:'th-gridline'}));
+  const l=svg('text',{x:left-8,y:pos+3,'text-anchor':'end',class:'th-axis'});l.textContent=tickLabel(tick);chart.append(l)
+ }
+ sorted.forEach((r,i)=>{
+  const center=left+width*(i+.5),known=hasDuration(r),g=svg('g',{class:'th-run-chart-attempt','data-run-id':String(r.runId),'data-attempt':String(r.attempt??1)}),title=svg('title');title.textContent=describe(r);g.append(title);
+  if(known){
+   const position=y(r.durationSeconds),barWidth=Math.min(42,width*.58),cls=r.durationBasis==='job-window'?'th-run-bar measured':'th-run-bar approximate';
+   // A genuine reported zero is a baseline marker, not a missing value.
+   if(r.durationSeconds===0)g.append(svg('line',{x1:center-barWidth/2,y1:position,x2:center+barWidth/2,y2:position,class:cls+' zero'}));
+   else g.append(svg('rect',{x:center-barWidth/2,y:position,width:barWidth,height:y(0)-position,rx:3,class:cls}));
+   const value=svg('text',{x:center,y:position-7,'text-anchor':'middle',class:'th-run-value'});value.textContent=duration(r.durationSeconds);g.append(value);
+  }else{
+   const unknown=svg('text',{x:center,y:top+plotH/2,'text-anchor':'middle',class:'th-axis th-run-unknown'});unknown.textContent='N/A';g.append(unknown)
+  }
+  const label=svg('text',{x:center,y:h-35,'text-anchor':'middle',class:'th-axis'});label.textContent='#'+String(r.runId);g.append(label);
+  const stamp=svg('text',{x:center,y:h-21,'text-anchor':'middle',class:'th-axis'});stamp.textContent=(runDate(r)&&Number.isFinite(Date.parse(runDate(r)))?new Date(runDate(r)).toLocaleDateString([],{month:'short',day:'numeric'}):'No date')+' · a'+(r.attempt??1);g.append(stamp);
+  chart.append(g)
+ });
+ const scroll=append(node('div','th-run-chart-scroll'),chart);scroll.tabIndex=0;scroll.setAttribute('role','region');scroll.setAttribute('aria-label','Scrollable recent workflow duration chart');figure.append(scroll);
+ const legend=node('div','th-run-chart-legend');
+ for(const [cls,label] of [['measured','Measured job window'],['approximate','Approximate / unspecified timing'],['unknown','Unavailable (N/A)']])legend.append(append(node('span','th-muted'),node('span','th-chart-key '+cls),document.createTextNode(label)));
+ figure.append(legend,node('p','th-muted',number(known.length)+' / '+number(sorted.length)+' attempts have wall duration. Same results as the table on this page; failed and canceled attempts included. Not billed compute time.'));
+ return figure;
+}
 function environment(r){
  const env=r?.environment;
  if(!env)return 'Execution environment not reported';
@@ -137,7 +179,7 @@ function jobLabel(j){return j.kind==='investigate-tests'?'Investigate test healt
 function jobTarget(j){return text(j.testId??j.testHealth?.testId??j.target?.testId,'Repository test health');}
 
 export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notify=()=>{},limit=40,root=document.getElementById('test-monitoring')}){
- let repo=validRepo(defaultRepo)?defaultRepo.toLowerCase():'',choices=[],scope='all',branch='',lane='suite',branchOptions=[],period='day',page=1,testPage=1,testFilter='all',summary=null,runs=null,jobs=[],detail=null,selected=null,visible=false,version=0,jobVersion=0,loading=false,detailLoading=false,syncing=false,loadError='',detailError='',jobError='',pendingAction=false,syncMessage='',syncTimer=null,autoSync=false,lastRefreshAt=0;
+ let repo=validRepo(defaultRepo)?defaultRepo.toLowerCase():'',choices=[],scope='queue',branch='',lane='suite',branchOptions=[],period='day',page=1,testPage=1,testFilter='all',summary=null,runs=null,jobs=[],detail=null,selected=null,visible=false,version=0,jobVersion=0,loading=false,detailLoading=false,syncing=false,loadError='',detailError='',jobError='',pendingAction=false,syncMessage='',syncTimer=null,autoSync=false,lastRefreshAt=0;
  const heading=node('section','intro th-intro'),intro=append(node('div'),append(node('div','eyebrow'),node('span'),document.createTextNode(' WORKSPACE / TEST MONITORING')),append(node('h1','', 'Test health'),node('span','','.')),node('p','','Find costly tests, catch regressions, and improve your CI.'));
  const picker=node('form','th-repo-form'),input=node('input'),datalist=node('datalist');
  input.type='search';input.id='th-repository';input.placeholder='Select owner/repository';input.setAttribute('list','th-repos');input.setAttribute('aria-label','Test monitoring repository');input.autocomplete='off';input.spellcheck=false;input.required=true;input.value=repo;datalist.id='th-repos';
@@ -162,7 +204,7 @@ export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notif
  function setRepositories(next){choices=[...new Set(arr(next).filter(validRepo).map(r=>r.toLowerCase()).concat(repo?[repo]:[]))].sort();datalist.replaceChildren(...choices.map(r=>{const n=node('option');n.value=r;return n}));}
  setRepositories(repoChoices);
  function chooseRepo(next){next=String(next??'').trim().toLowerCase();if(!validRepo(next)){notify('Enter owner/repository.',true);return}
-  input.value=next;if(repo===next){autoSync=true;void refresh();return}repo=next;scope='all';branch='';lane='suite';branchOptions=[];setRepositories(choices);summary=runs=detail=selected=null;jobs=[];page=1;testPage=1;loadError=detailError=jobError='';syncing=pendingAction=false;syncMessage='';autoSync=true;clearTimeout(syncTimer);render();void refresh();
+  input.value=next;if(repo===next){autoSync=true;void refresh();return}repo=next;scope='queue';branch='';lane='suite';branchOptions=[];setRepositories(choices);summary=runs=detail=selected=null;jobs=[];page=1;testPage=1;loadError=detailError=jobError='';syncing=pendingAction=false;syncMessage='';autoSync=true;clearTimeout(syncTimer);render();void refresh();
  }
  picker.addEventListener('submit',e=>{e.preventDefault();chooseRepo(input.value)});
  input.addEventListener('change',()=>{if(choices.includes(input.value.toLowerCase())&&input.value.toLowerCase()!==repo)chooseRepo(input.value)});
@@ -267,6 +309,7 @@ export function initTestHealth({request,showJob,defaultRepo,repoChoices=[],notif
  function renderRuns(){
   const panel=section('Recent workflow runs','Wall duration is not billed compute time. Failed and canceled attempts remain visible.');
   if(!runs||!arr(runs.items).length){if(!loading)panel.append(empty('No runs in this view','Choose another workflow lane, branch source or sync existing workflow runs.'));overview.append(panel);return;}
+  panel.append(runDurationChart(runs.items,page));
   const {table:t,body:b}=table(['Workflow / run','Source','Status','Estimated cost','Coverage','Wall duration','Phase timing','']);
   for(const r of runs.items){
    const row=node('tr'),title=btn(runTitle(r),()=>oneRun(r),'th-link'),id=append(node('div','th-run-title'),title,node('small','th-muted',date(r.startedAt??r.reportedAt??r.createdAt)+(r.startedAt?'':' · report time')));

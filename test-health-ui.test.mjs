@@ -24,13 +24,13 @@ const walk=(n,allowHidden=false)=>n.hidden&&!allowHidden?[]:[n,...n.children.fla
 const button=(root,name)=>walk(root).find(n=>n.tag==='button'&&n.textContent===name);
 const contains=(root,s)=>walk(root).some(n=>n.textContent.includes(s));
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
-const run={lane:'suite',laneReason:'Report imported',repo:'example/project',runId:101,attempt:2,sha:'a'.repeat(40),branch:'gh-readonly-queue/main/x',event:'merge_group',branchScope:'queue',workflow:'PR tests',status:'completed',conclusion:'failure',startedAt:'2026-11-20T12:34:00Z',durationSeconds:2400,runnerMinutes:39,estimatedCostUsd:0.59,costBasis:'NoMac rate estimate',coveragePct:null,selectionScope:'unknown',reportStatus:'imported',environment:{xcode:'27.2',simulator:'iPhone 16 Pro'},phases:[{name:'build',durationSeconds:90,statusCode:0},{name:'UI tests',durationSeconds:2210,statusCode:65}]};
-const missing={...run,runId:100,attempt:1,conclusion:'cancelled',estimatedCostUsd:0.18,reportStatus:'missing',phases:[],reportIssue:'Artifact was not uploaded.'};
+const run={lane:'suite',laneReason:'Report imported',repo:'example/project',runId:101,attempt:2,sha:'a'.repeat(40),branch:'gh-readonly-queue/main/x',event:'merge_group',branchScope:'queue',workflow:'PR tests',status:'completed',conclusion:'failure',startedAt:'2026-11-20T12:34:00Z',durationSeconds:2400,durationBasis:'job-window',runnerMinutes:39,estimatedCostUsd:0.59,costBasis:'NoMac rate estimate',coveragePct:null,selectionScope:'unknown',reportStatus:'imported',environment:{xcode:'27.2',simulator:'iPhone 16 Pro'},phases:[{name:'build',durationSeconds:90,statusCode:0},{name:'UI tests',durationSeconds:2210,statusCode:65}]};
+const missing={...run,runId:100,attempt:1,conclusion:'cancelled',durationSeconds:null,durationBasis:null,estimatedCostUsd:0.18,reportStatus:'missing',phases:[],reportIssue:'Artifact was not uploaded.'};
 const unhealthy={id:'Example/Slow',outcome:'Passed',durationSeconds:140,health:{status:'unhealthy',regression:true,actionable:true,reason:'Above the comparable p95',baselineMedianSeconds:105,baselineP95Seconds:110,baselineSamples:12,deltaPct:33,estimatedRecoverableSeconds:35}};
 const healthy={id:'Example/Healthy',outcome:'Passed',durationSeconds:22,health:{status:'healthy',reason:'Within baseline',baselineMedianSeconds:25,baselineP95Seconds:31,baselineSamples:8}};
 const unknown={id:'Example/Unknown',outcome:'Skipped',durationSeconds:null,health:{status:'unknown',reason:'No matching cohort',baselineSamples:0}};
 const warnings=['Duration increased across the comparable cohort'];
-function setup({expensiveOnly=false}={}){
+function setup({expensiveOnly=false,chartRuns=null}={}){
  const root=new DOMNode('main'),calls=[],notices=[],timers=new Map();let nth=0,synced=false;
  const context={validRepo,document:doc,URLSearchParams,Intl,Date,Math,setInterval:fn=>{timers.set(++nth,fn);return nth},clearInterval:n=>timers.delete(n),setTimeout:fn=>{timers.set(++nth,fn);return nth},clearTimeout:n=>timers.delete(n)};
  const api=runInNewContext(source+'\n({initTestHealth,runLane,trendDelta,duration,currency});',context);
@@ -45,7 +45,7 @@ function setup({expensiveOnly=false}={}){
     {date:'2026-11-20',coveragePct:null,durationSeconds:2400,estimatedCostUsd:0.77}
    ],latest:main?null:run,branches:[{name:run.branch,count:2,scope:'queue'}],warnings:main?[]:['Cost estimate only'],alerts:main||expensiveOnly?[]:[{id:'duration-alert',message:warnings[0],runId:101,attempt:2}],slowTests:main?[]:[{...signal.health,id:signal.id,latestSeconds:140}],laneCounts:{suite:2,checks:1,metadata:1,all:4},counts:{runs:main?0:2,reports:main?0:1,costKnown:main?0:2},sync:{state:synced?'complete':'idle',watched:synced},webhook:{configured:false,pending:0,failed:0}};
   }
-  if(url.pathname.endsWith('/runs'))return {items:url.searchParams.get('scope')==='main'?[]:url.searchParams.get('page')==='2'?[missing]:[run],page:Number(url.searchParams.get('page')),pageSize:1,total:url.searchParams.get('scope')==='main'?0:2,hasMore:url.searchParams.get('scope')==='all'&&url.searchParams.get('page')==='1'};
+  if(url.pathname.endsWith('/runs'))return {items:url.searchParams.get('scope')==='main'?[]:chartRuns??(url.searchParams.get('page')==='2'?[missing]:[run]),page:Number(url.searchParams.get('page')),pageSize:chartRuns?chartRuns.length:1,total:url.searchParams.get('scope')==='main'?0:chartRuns?.length??2,hasMore:!chartRuns&&url.searchParams.get('scope')!=='main'&&url.searchParams.get('page')==='1'};
   if(url.pathname.endsWith('/detail'))return url.searchParams.get('runId')==='101'?{...run,healthAction:{actionable:!expensiveOnly},tests:[unknown,healthy,signal]}:{...missing,tests:[]};
   if(url.pathname.endsWith('/jobs'))return {jobs:[]};
   if(url.pathname.endsWith('/sync')){synced=true;return {status:'running'}}
@@ -55,21 +55,22 @@ function setup({expensiveOnly=false}={}){
  const c=api.initTestHealth({request,showJob(){},defaultRepo:'example/project',repoChoices:['example/project','example/other'],notify:(...args)=>notices.push(args),root});
  return {api,c,root,calls,notices,timers};
 }
-test('Test Monitoring defaults to all, filters branch, distinguishes merge queue, renders missing metrics and paginates actual runs',async()=>{
+test('Test Monitoring defaults to merge queue, filters branch, distinguishes merge queue, renders missing metrics and paginates actual runs',async()=>{
  const {c,root,calls}=setup();await c.refresh();
+ assert.equal(button(root,'Merge queue').attrs['aria-pressed'],'true');assert.equal(new URL(calls.find(x=>x.path.includes('/runs')).path,'http://local').searchParams.get('scope'),'queue');
  assert.ok(contains(root,'HTTPS relay'));assert.ok(calls.every(c=>!c.payload),'initial view starts no paid jobs or sync');
  button(root,'Default branch').fire('click');await settle();assert.ok(contains(root,'No default-branch test runs'));
  button(root,'All runs').fire('click');await settle();
  const branchPicker=walk(root).find(n=>n.tag==='select'&&n.attrs['aria-label']==='Filter by branch');branchPicker.value=run.branch;branchPicker.fire('change');await settle();assert.ok(calls.some(c=>new URL(c.path,'http://local').searchParams.get('branch')===run.branch));
  assert.ok(contains(root,'Merge queue'));assert.ok(contains(root,'No usable coverage report'));assert.ok(contains(root,'$0.59'));assert.ok(contains(root,'40m 0s'));assert.ok(contains(root,'Failure'));assert.ok(contains(root,'Compared')||contains(root,'comparable'));
- button(root,'Next').fire('click');await settle();assert.ok(contains(root,'Cancelled'));assert.ok(contains(root,'$0.18'));assert.ok(contains(root,'Page 2 of 2'));
+ button(root,'Next').fire('click');await settle();assert.ok(contains(root,'Cancelled'));assert.ok(contains(root,'$0.18'));assert.ok(contains(root,'Page 2 of 2'));assert.ok(contains(root,'No wall durations on this page'));
  button(root,'Details →').fire('click');await settle();assert.ok(contains(root,'Artifact was not uploaded.'));assert.ok(contains(root,'No individual test results'));assert.equal(button(root,'Fix'),undefined);
  button(root,'← Back to test health').fire('click');assert.ok(contains(root,'Recent workflow runs'));
 });
 test('ranked detail filters tests and submits exact run attempt, scope and case ID',async()=>{
  const {c,root,calls}=setup();await c.refresh();
  const investigate=button(root,'Investigate');investigate.fire('click');await settle();
- const warningAction=calls.find(c=>c.path.endsWith('/action'));assert.equal(warningAction.payload.warningId,'duration-alert');assert.equal(warningAction.payload.scope,'all');
+ const warningAction=calls.find(c=>c.path.endsWith('/action'));assert.equal(warningAction.payload.warningId,'duration-alert');assert.equal(warningAction.payload.scope,'queue');
  button(root,'Details →').fire('click');await settle();
  assert.ok(contains(root,'Timing breakdown'));assert.ok(contains(root,'UI tests'));assert.ok(contains(root,'Exit 65'));assert.ok(contains(root,'Above the comparable p95'));assert.ok(contains(root,'Within baseline'));assert.ok(contains(root,'No matching cohort'));assert.ok(contains(root,'1 unhealthy'));
  const cases=walk(root).filter(n=>n.attrs.class==='th-test-name'||n.className==='th-test-name').map(n=>n.textContent);
@@ -110,4 +111,39 @@ test('suite lane defaults independently of branch, expenses show a free scenario
  assert.equal(button(root,'Investigate'),undefined);
  assert.equal(button(root,'Fix').disabled,true);assert.ok(contains(root,'At least one prior comparable run required'));
  assert.ok(calls.every(x=>!x.path.endsWith('/action')));
+});
+
+test('changing repositories restores merge queue and suite defaults without restricting manual scope',async()=>{
+ const {c,root,calls}=setup();await c.refresh();
+ button(root,'All runs').fire('click');await settle();button(root,'Fast checks').fire('click');await settle();
+ assert.equal(button(root,'All runs').attrs['aria-pressed'],'true');
+ c.chooseRepo('example/other');await settle();
+ const q=new URL(calls.filter(x=>x.path.includes('/runs')).at(-1).path,'http://local').searchParams;
+ assert.equal(q.get('repo'),'example/other');assert.equal(q.get('scope'),'queue');assert.equal(q.get('lane'),'suite');assert.equal(q.get('page'),'1');
+ assert.equal(button(root,'Merge queue').attrs['aria-pressed'],'true');assert.equal(button(root,'Test suites').attrs['aria-pressed'],'true');
+});
+test('recent duration chart mirrors listed attempts chronologically, distinguishing measured, approximation, true zero and missing',async()=>{
+ const records=[
+  {...run,runId:105,attempt:3,startedAt:'2026-11-23T12:00:00Z',durationSeconds:900,durationBasis:'run-timestamps-approximate'},
+  {...run,runId:102,attempt:1,startedAt:'2026-11-22T12:00:00Z',durationSeconds:0,durationBasis:'job-window'},
+  run,
+  {...missing,runId:101,attempt:1,startedAt:'2026-11-19T12:00:00Z'}
+ ];
+ const {c,root}=setup({chartRuns:records});await c.refresh();
+ const chart=walk(root).find(n=>n.tag==='svg'&&n.attrs.class==='th-run-chart');
+ assert.ok(chart);
+ assert.match(chart.attrs['aria-label'],/attempt 2.*40m 0s \(Measured job window\)/);
+ assert.match(chart.attrs['aria-label'],/attempt 3.*15m 0s \(Approximate run timestamps\)/);
+ const marks=chart.children.filter(n=>n.tag==='g');
+ assert.deepEqual(marks.map(n=>[n.attrs['data-run-id'],n.attrs['data-attempt']]),[['101','1'],['101','2'],['102','1'],['105','3']]);
+ assert.equal(walk(marks[0]).filter(n=>n.tag==='rect'||n.tag==='line').length,0);
+ assert.match(marks[0].textContent,/N\/A/);
+ assert.equal(walk(marks[1]).find(n=>n.attrs.class==='th-run-bar measured').tag,'rect');
+ assert.equal(walk(marks[2]).find(n=>n.attrs.class==='th-run-bar measured zero').tag,'line');
+ assert.equal(walk(marks[3]).find(n=>n.attrs.class==='th-run-bar approximate').tag,'rect');
+ assert.ok(contains(root,'3 / 4 attempts have wall duration'));
+ assert.ok(contains(root,'Same results as the table on this page'));
+ button(root,'Default branch').fire('click');await settle();
+ assert.equal(walk(root).find(n=>n.tag==='svg'&&n.attrs.class==='th-run-chart'),undefined);
+ assert.ok(contains(root,'No runs in this view'));
 });
