@@ -70,10 +70,19 @@ async function reviewNote(j){
  try{
   const review=await req('/api/review',{id:j.id,choice:'show'});
   if(!dialog.open||$('dialog-title').textContent!=='Review changes')return;
-  const {diff,digest,paths,target,repo,refreshed}=review;
+  const {diff,digest,paths,target,repo,refreshed,repair,includesBase,baseDiff}=review;
   d.replaceChildren(el('p','dialog-note','Nothing has been pushed. Review the exact changes for '+repo+' → '+target+'.'));
-  if(refreshed)d.append(el('p','dialog-note','Updated to the latest target branch. Review this diff and approve again. Prior checks ran on the earlier base.'));
+  if(refreshed)d.append(el('p','dialog-note','Updated against the latest target branch. Review this diff and approve again. Prior checks ran on the earlier base.'));
+  if(refreshed&&repair&&includesBase){
+   d.append(el('p','dialog-note','The exact branch update below includes upstream base changes as well as your saved repair. Upstream files are not new repair edits.'));
+   if(baseDiff!==null&&baseDiff!==undefined){
+    const details=el('details','');details.append(el('summary','','PR content relative to the updated base (original PR + repair)'));
+    const scoped=el('pre','review-diff',baseDiff||'No remaining differences from the updated base.');scoped.tabIndex=0;scoped.setAttribute('aria-label','PR content relative to latest base');details.append(scoped);d.append(details);
+   }else d.append(el('p','hint','The PR-content-only comparison is unavailable here. The full exact proposed branch update is shown below.'));
+  }else if(refreshed&&repair)d.append(el('p','dialog-note','Original repair patch retained exactly. Its merge with the new base was checked without adding unrelated base changes.'));
+
   d.append(el('p','hint','Needs review: '+paths.join(', ')));
+  if(refreshed&&repair)d.append(el('p','hint','Exact proposed update relative to the current PR head'));
   const patch=el('pre','review-diff',diff);patch.tabIndex=0;patch.setAttribute('aria-label','Proposed Git diff');d.append(patch);
   d.append(el('p','hint','Publishing can start GitHub Actions. Existing auto-merge settings stay in effect.'));
   const message=el('p','dialog-note','');message.setAttribute('role','status');

@@ -196,3 +196,35 @@ test('PR cards do not fetch feedback until the requested menu opens; loading and
  assert.ok(walk(app.menu).some(n=>n.tag==='button'&&n.textContent==='Fix Checks & Address Comments'&&n.disabled));
  app.render();assert.equal(calls.length,1);
 });
+
+test('refreshed repair review labels base updates separately and renders complete proposal with an explicit approval',async()=>{
+ class Node{
+  constructor(tag){this.tag=tag;this.children=[];this.attrs={};this._text='';this.events={};}
+  get textContent(){return this._text+this.children.map(n=>n.textContent).join('')}
+  set textContent(v){this._text=String(v)}
+  addEventListener(name,fn){this.events[name]=fn}
+  setAttribute(k,v){this.attrs[k]=v}
+  append(...children){this.children.push(...children)}
+  replaceChildren(...children){this.children=children}
+  matches(){return false}
+ }
+ const nodes=new Map(),document={getElementById:id=>{if(!nodes.has(id))nodes.set(id,new Node('div'));return nodes.get(id)},createElement:tag=>new Node(tag)},calls=[];
+ const app=runInNewContext(source+`
+ const panel=document.createElement('div');
+ show=title=>{dialog.open=true;$('dialog-title').textContent=title;return panel};
+ req=async(path,payload)=>{
+  calls.push(payload);
+  return {refreshed:true,repair:true,includesBase:true,baseDiff:'PR scope only',diff:'FULL: includes base update',digest:'new-digest',paths:['.github/workflows/review.yml'],target:'pr',repo:'org/project'};
+ };
+ ({open:()=>reviewNote({id:'saved'}),panel});
+ `,{document,window:{addEventListener(){}},fetch:()=>new Promise(()=>{}),calls});
+ await app.open();
+ const walk=n=>[n,...n.children.flatMap(walk)];
+ assert.deepEqual(calls.map(x=>x.choice),['show']);
+ assert.match(app.panel.textContent,/Upstream files are not new repair edits/);
+ assert.match(app.panel.textContent,/Prior checks ran on the earlier base/);
+ const full=walk(app.panel).find(n=>n.attrs['aria-label']==='Proposed Git diff');
+ const scoped=walk(app.panel).find(n=>n.attrs['aria-label']==='PR content relative to latest base');
+ assert.equal(full.textContent,'FULL: includes base update');assert.equal(scoped.textContent,'PR scope only');
+ assert.ok(walk(app.panel).some(n=>n.tag==='button'&&n.textContent==='Approve and publish'&&!n.disabled));
+});

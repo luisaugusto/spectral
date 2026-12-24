@@ -568,8 +568,18 @@ async function checkedReview(j,dir,signal,identity){
  return {r,git,diff};
 }
 export async function readReview(j,dir){
- const {r,diff}=await checkedReview(j,dir);
- return {diff,digest:r.digest,paths:r.reviewPaths,repo:r.repo,target:r.target,baseRef:r.baseRef,refreshed:!!r.refreshed};
+ const {r,diff,git}=await checkedReview(j,dir);
+ const includesBase=!!r.pull&&!!r.refreshed&&await baseIsIncluded(git,r.base,r.commit)&&!(await baseIsIncluded(git,r.base,r.head));
+ let baseDiff=null;
+ if(includesBase){
+  // This contextual view is optional. An earlier PR may contain a large or
+  // binary diff; it must not prevent inspecting the exact proposed update.
+  try{
+   const candidate=await reviewDiff(git,{head:r.base,commit:r.commit});
+   if(!/^GIT binary patch$/m.test(candidate)&&Buffer.byteLength(candidate)<=2*1024*1024)baseDiff=candidate;
+  }catch{}
+ }
+ return {diff,digest:r.digest,paths:r.reviewPaths,repo:r.repo,target:r.target,baseRef:r.baseRef,refreshed:!!r.refreshed,repair:!!r.pull,includesBase,baseDiff};
 }
 // Reapply a complete, digest-checked implementation diff without a checkout,
 // conflict resolution, repository execution, or any GitHub write. Only a fresh
@@ -598,6 +608,66 @@ export async function refreshImplementationReview(r,diff,git,run,next,{verify=ve
  await git('update-ref','refs/spectral/reviews/'+fresh.digest,fresh.commit);
  return fresh;
 }
+// A saved repair has a different lease from a new implementation: the PR
+// head must not move. Only advance the base, and never run repository code.
+const overlapRepair='New base changes overlap with the saved PR repair. Nothing was pushed; the original diff is still available. A worker must resolve the overlap before approval.';
+async function cleanRepairTree(git,args){
+ let result;
+ try{result=(await git('merge-tree','--write-tree','--no-messages',...args)).trim()}
+ catch(e){if(e.code===1)throw Error(overlapRepair);throw Error('Git could not safely refresh this PR repair. Nothing was pushed; the original diff is still available.')}
+ if(!/^[a-f0-9]{40}$/.test(result))throw Error('Git could not safely refresh this PR repair. Nothing was pushed; the original diff is still available.');
+ return result;
+}
+export async function refreshRepairReview(r,diff,git,next,{verify=async candidate=>{
+ if(candidate.feedback?.length)await verifyFeedback(candidate.repo,candidate.pull,candidate.feedback);
+ await verifyRepairTarget({repo:candidate.repo,number:candidate.pull,head:candidate.head,base:candidate.base,baseRef:candidate.baseRef,headRef:candidate.target,reviewFeedback:!!candidate.feedback?.length});
+}}={}){
+ if(!Number.isSafeInteger(r.pull)||r.pull<1||r.healthEvidence||!Array.isArray(r.reviewPaths)||!r.reviewPaths.length||![r.head,r.base,r.commit,next].every(x=>/^[a-f0-9]{40}$/.test(x||''))||diffDigest(r,diff)!==r.digest)
+  throw Error('The saved PR repair could not be verified. Nothing was pushed; the original diff is still available.');
+ if(await reviewDiff(git,r)!==diff)throw Error('The saved PR repair could not be verified. Nothing was pushed; the original diff is still available.');
+ const parents=(await git('show','-s','--format=%P',r.commit)).trim().split(/ +/);
+ if(parents[0]!==r.head||parents.length>2||(parents.length===2&&parents[1]!==r.base))
+  throw Error('The saved PR repair could not be verified. Nothing was pushed; the original diff is still available.');
+ await git('fetch','--no-tags','https://github.com/'+r.repo+'.git',next);
+ await requireForwardBase(git,r.base,next);
+ // For a linear repair keep its original commit and exact patch. Verify it
+ // remains mergeable against the new base without adding a merge it never had.
+ const mergedTree=await cleanRepairTree(git,[r.commit,next]);
+ let commit=r.commit;
+ if(parents.length===2){
+  // Original repair incorporated the old base. Incorporate ONLY the forward
+  // base delta, keeping old conflict resolutions and original PR head.
+  if(!(await baseIsIncluded(git,r.base,r.commit)))throw Error('The saved PR repair could not be verified. Nothing was pushed; the original diff is still available.');
+  commit=(await git('commit-tree',mergedTree,'-p',r.head,'-p',next,'-m','Spectral: repair PR #'+r.pull)).trim();
+  if(!/^[a-f0-9]{40}$/.test(commit))throw Error('The saved PR repair could not be verified. Nothing was pushed; the original diff is still available.');
+  // Reverse the base delta with the explicit new base as merge base. The
+  // resulting tree must equal the exact original saved candidate, not just
+  // overlap-free paths or a similarity score. This rejects silent loss of
+  // prior conflict resolutions (including an auto-merge that loses intent).
+  const roundTrip=await cleanRepairTree(git,['--merge-base='+next,commit,r.base]);
+  const originalTree=(await git('rev-parse',r.commit+'^{tree}')).trim();
+  if(roundTrip!==originalTree)throw Error(overlapRepair);
+  // Also reverse the repair delta. This must recover the entire new base,
+  // proving that the merge did not silently drop upstream changes either.
+  const baseRoundTrip=await cleanRepairTree(git,['--merge-base='+r.commit,commit,r.base]);
+  const newBaseTree=(await git('rev-parse',next+'^{tree}')).trim();
+  if(baseRoundTrip!==newBaseTree)throw Error(overlapRepair);
+ }
+ await git('read-tree',commit);
+ const reviewPaths=await validateStagedPatch(git,r.head,next,parents.length===2,{holdForReview:true});
+ if(!reviewPaths.length||r.reviewPaths.some(name=>!reviewPaths.includes(name)))throw Error('The refreshed changes no longer require the same review. Nothing was pushed; the original diff is still available.');
+ const fresh={...r,base:next,commit,reviewPaths,refreshed:true,
+  evidence:String(r.evidence||'').split('\n\nTarget branch refreshed from ')[0]+'\n\nTarget branch refreshed from '+r.base.slice(0,7)+' to '+next.slice(0,7)+'. The saved repair was verified against the new base; the previous validation ran on the earlier base. GitHub checks must validate this combination.'};
+ const freshDiff=await reviewDiff(git,fresh);
+ if(!freshDiff||/^GIT binary patch$/m.test(freshDiff))throw Error('The refreshed diff cannot be shown in full. Nothing was pushed.');
+ // Check live head, queue, PR state and base again; a further base advance
+ // can retry, but head movement or stale feedback remains a hard failure.
+ await verify(fresh);
+ fresh.digest=diffDigest(fresh,freshDiff);
+ await git('update-ref','refs/spectral/reviews/'+fresh.digest,fresh.commit);
+ return fresh;
+}
+
 export async function approveReview(j,dir,digest,signal){
  if(!digest||digest!==j.review?.digest)throw Error('Review this exact diff before approving it.');
  const identity=commitIdentity(await api('user'));
@@ -607,12 +677,11 @@ export async function approveReview(j,dir,digest,signal){
   throw Error('This saved commit was prepared with a different GitHub identity. Run the workflow again before publishing. Nothing was pushed.');
  try{return await publishCommit(r,git,signal,path.join(dir,'runs',j.id))}catch(e){
   if(!(e instanceof BaseAdvanced))throw e;
-  if(r.pull)throw Error('The target branch advanced after this PR repair was prepared. Nothing was pushed. The original diff is still available; this repair needs to be updated and reviewed again.');
   const run=path.join(dir,'runs',j.id);
   let next;
   const review=await followRepairBase(round=>{
    if(!round)throw e;
-   return refreshImplementationReview(r,diff,git,run,next);
+   return r.pull?refreshRepairReview(r,diff,git,next):refreshImplementationReview(r,diff,git,run,next);
   },async sha=>{next=sha});
   return {review,note:'The target branch moved. Spectral refreshed the saved diff. Review it and approve again; nothing was pushed.'};
  }
@@ -641,7 +710,7 @@ async function publishCommit({repo,issue,issues,issueOutcomes,pull,head,base,bas
    try{if(await postIssueFeedback({repo,pull,expectedHead:commit,previousHead:head,issue,owner,issueRows,commit}))reporting=' Posted what changed in response to issue comments.'}
    catch(e){reporting=' The patch was pushed, but issue feedback reporting did not complete: '+redactGitHubText(e.message).slice(0,220);}
   }
-  const visual=await publishScreenshots({repo,number:pull,target:'pr',run,shots,commit});
+  const visual=await publishScreenshots({repo,number:pull,target:'pr',run,shots,commit,capturedBeforeRefresh:refreshed});
   return {note:'Pushed repair to PR #'+pull+'.'+visual+reporting+' '+summary,shots};
  }
  let url,visual;
