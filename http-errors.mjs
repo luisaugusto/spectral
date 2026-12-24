@@ -33,6 +33,7 @@ const messages = Object.freeze(
  "Choose one suite to investigate.",
  "Choose owner/repository.",
  "Choose up to 50 valid owner/repository names and a valid selection revision.",
+ "Confirm that the partial repair has unverified checks or findings before publishing.",
  "Conflicting metadata for a verified report.",
  "Connect NoMac before starting a real job.",
  "Connect NoMac before starting a real job. See setup in the README.",

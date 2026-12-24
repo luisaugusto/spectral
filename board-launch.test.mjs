@@ -228,3 +228,33 @@ test('refreshed repair review labels base updates separately and renders complet
  assert.equal(full.textContent,'FULL: includes base update');assert.equal(scoped.textContent,'PR scope only');
  assert.ok(walk(app.panel).some(n=>n.tag==='button'&&n.textContent==='Approve and publish'&&!n.disabled));
 });
+
+test('partial review shows reported evidence, does not claim verified findings and sends explicit partial acknowledgement only upon click',async()=>{
+ class Node{
+  constructor(tag){this.tag=tag;this.children=[];this.attrs={};this._text='';this.events={};}
+  get textContent(){return this._text+this.children.map(n=>n.textContent).join('')}
+  set textContent(v){this._text=String(v)}
+  addEventListener(name,fn){this.events[name]=fn}
+  setAttribute(k,v){this.attrs[k]=v}
+  append(...children){this.children.push(...children)}
+  replaceChildren(...children){this.children=children}
+  matches(){return false}
+ }
+ const nodes=new Map(),document={getElementById:id=>{if(!nodes.has(id))nodes.set(id,new Node('div'));return nodes.get(id)},createElement:tag=>new Node(tag)},calls=[];
+ const app=runInNewContext(source+`
+ const panel=document.createElement('div');
+ show=title=>{dialog.open=true;$('dialog-title').textContent=title;return panel};
+ req=async(path,payload)=>{
+  calls.push(payload);
+  if(payload.choice!=='show')throw Error('Mock publication failure');
+  return {repair:true,partial:{summary:'Some changes staged',evidence:'CodeQL still unverified',findings:[{path:'source.txt',reported:'fixed',note:'Agent claimed a fix'}]},diff:'full exact patch',digest:'partial-digest',paths:[],target:'pr',repo:'org/project'};
+ };
+ ({open:()=>reviewNote({id:'saved'}),panel});
+ `,{document,window:{addEventListener(){}},fetch:()=>new Promise(()=>{}),calls});
+ await app.open();const walk=n=>[n,...n.children.flatMap(walk)];
+ assert.deepEqual(calls.map(x=>x.choice),['show']);assert.match(app.panel.textContent,/Partial repair — not fully verified/);
+ assert.match(app.panel.textContent,/CodeQL still unverified/);assert.match(app.panel.textContent,/Reported fixed \(not verified\)/);
+ assert.match(app.panel.textContent,/full exact patch/);
+ const button=walk(app.panel).find(n=>n.tag==='button'&&n.textContent==='Approve and publish partial repair');
+ assert.ok(button);await button.events.click();assert.equal(calls[1].acknowledgePartial,true);assert.equal(calls[1].digest,'partial-digest');
+});

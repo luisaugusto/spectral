@@ -84,7 +84,7 @@ function publicProgress(j){
  }
  return {
   state:j.state,phase:j.phase??null,kind:j.kind,stage:j.stage??null,runner:j.runner??'nomac',
-  step:fail(j.state==='running'||j.state==='publishing'?j.note:j.state==='needs-review'?'Ready for review':j.state==='complete'?'Completed':j.state==='failed'?'Failed':j.state==='canceled'?'Canceled':j.state),
+  step:fail(j.state==='running'||j.state==='publishing'?j.note:j.state==='needs-review'?(j.review?.partial?'Partial repair ready for review':'Ready for review'):j.state==='complete'?(j.partialPublished?'Partial repair published':'Completed'):j.state==='failed'?'Failed':j.state==='canceled'?'Canceled':j.state),
   stepSince:j.stepSince||j.started||null,
   command:command?{label:command.label,state:command.state,startedAt:command.startedAt,finishedAt:command.finishedAt??null}:null,
   lastOutputAt:p.lastOutputAt??null,patchSavedAt,shots:j.shots||[],
@@ -126,7 +126,7 @@ async function refreshIssueNotifications(repo){
  return entry.promise;
 }
 const flush=repo=>{cached.invalidate(repo+':');feedbackCached.invalidate(repo+':')};
-const describeJob=({issue,issues,pr,kind,state,id,note,shots,started,phase,runner,stage,health,openedIssue,openedPR})=>({issue,issues,pr,kind,state,id,note:fail(note),shots,started,phase,runner,stage,health:health?{testId:health.selectedTest?.id,suiteId:health.selectedSuite?.id,runId:health.run?.runId,attempt:health.run?.attempt}:undefined,openedIssue,openedPR,runId:health?.run?.runId,attempt:health?.run?.attempt,testId:health?.selectedTest?.id,suiteId:health?.selectedSuite?.id});
+const describeJob=({issue,issues,pr,kind,state,id,note,shots,started,phase,runner,stage,health,openedIssue,openedPR,review,partialPublished})=>({issue,issues,pr,kind,state,id,note:fail(note),shots,started,phase,runner,stage,partial:!!review?.partial||!!partialPublished,health:health?{testId:health.selectedTest?.id,suiteId:health.selectedSuite?.id,runId:health.run?.runId,attempt:health.run?.attempt}:undefined,openedIssue,openedPR,runId:health?.run?.runId,attempt:health?.run?.attempt,testId:health?.selectedTest?.id,suiteId:health?.selectedSuite?.id});
 function decorate(b){
  const jobs=db.jobs.filter(j=>sameRepo(j.repo,b.repo));
  return {...b,runningWorkflows:workflowCount(db.jobs,b.repo),supportsDisableAutoMerge:true,writable:isDemo(b.repo)||(isLive(b.repo)&&b.canWrite===true),workerReady:isDemo(b.repo)||!!nomacKey(),
@@ -192,6 +192,9 @@ async function finish(j,ctx,controller){
  }
  }
  j.shots=result?.shots||[];j.state=result?.review?'needs-review':'complete';if(result?.review)j.review=result.review;j.note=result?.note||'Complete. GitHub checks may still be running.';
+ // Save review metadata before removing the remote session, including a
+ // partial repair. On restart recovery can finish cleanup, not lose the diff.
+ if(result?.review)save();
  }catch(e){
  j.state=controller.signal.aborted?'canceled':'failed';rememberFailure(j,e);
  if(demo){if(j.state==='failed')for(const n of jobIssues(j)){const i=db.demo.issues.find(i=>i.number===n);if(!i.labels.some(l=>l.name==='Automation Error'))i.labels.push({name:'Automation Error',color:'D85D68'});}}
@@ -360,7 +363,7 @@ async function startHealthAction(input){
   const controller=new AbortController();db.jobs.push(j);save();active.set(j.id,controller);void finishHealth(j,controller);return {job:j.id,run:describeJob(j)};
  }finally{gates.delete(key)}
 }
-async function reviewAction({id,choice,digest}){
+async function reviewAction({id,choice,digest,acknowledgePartial}){
  const j=db.jobs.find(x=>x.id===id);
  if(!j||!await hasWrite(j.repo)||j.state!=='needs-review'||!j.review||j.session||active.has(id))
   throw Error('No saved review is available, or the NoMac session has not stopped.');
@@ -371,17 +374,18 @@ async function reviewAction({id,choice,digest}){
  if(keys.some(k=>gates.has(k))||(healthKinds.has(j.kind)&&healthBusy(j.repo,j.id))||busy(j.repo,null,j.pr)||jobIssues(j).some(n=>busy(j.repo,n,j.pr)))throw Error('Another action is active for this issue or PR.');
  if(choice==='discard'){j.state='discarded';j.note='Saved changes discarded. Nothing was pushed.';delete j.review;save();return {ok:true,note:j.note}}
  if(typeof digest!=='string'||digest!==j.review.digest)throw Error('Open the saved diff before approving.');
+ if(j.review.partial&&acknowledgePartial!==true)throw Error('Confirm that the partial repair has unverified checks or findings before publishing.');
  for(const k of keys)gates.add(k);
  const controller=new AbortController();active.set(id,controller);
  // Persist the attempt first. If interrupted, never silently replay a push.
  j.state='publishing';j.note='Publishing the approved diff…';save();
  try{
-  const result=await approveReview(j,dir,digest,controller.signal);
+  const result=await approveReview(j,dir,digest,controller.signal,{acknowledgePartial});
   if(result.review){
    j.state='needs-review';j.review=result.review;j.note=result.note;delete j.errorDetail;
    return {ok:true,needsReview:true,note:j.note};
   }
-  j.state='complete';if(result.openedPR)j.openedPR=result.openedPR;j.note=result.note+(result.opened?await markBatchInReview(j):'');delete j.review;delete j.errorDetail;
+  j.state='complete';if(result.partialPublished)j.partialPublished=true;if(result.openedPR)j.openedPR=result.openedPR;j.note=result.note+(result.opened?await markBatchInReview(j):'');delete j.review;delete j.errorDetail;
   return {ok:true,note:j.note};
  }catch(e){j.state=e.branchPublished?'failed':'needs-review';if(e.branchPublished)delete j.review;rememberFailure(j,e);throw e}
  finally{if(j.state!=='needs-review')recordJobNotification(notificationFeed(j.repo),j,'publishing');for(const k of keys)gates.delete(k);active.delete(id);flush(j.repo);save()}
