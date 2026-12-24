@@ -214,7 +214,7 @@ function prCard(r,p,{merged=false}={}){
  if(merged)status.append(el('span','ok','✓ Merged'+(p.mergedAt?' · '+new Date(p.mergedAt).toLocaleDateString():'')));
  else if(p.queued||p.queue)status.append(el('span','pending','◷ In queue'+(p.queue?.position?' · position '+p.queue.position:'')+(p.queue?.state?' · '+p.queue.state.replaceAll('_',' ').toLowerCase():'')));
  else{
- if(p.draft)status.append(el('span','hint','Draft'));
+ if(p.draft)card.setAttribute('aria-label','Draft pull request #'+p.number);
  if(st.conflict)status.append(el('span','conflict','⚡ Merge conflict'));
  if(st.failed)status.append(el('span','error','× Checks failed'));
  if(st.running)status.append(el('span','pending','◷ Checks running'));

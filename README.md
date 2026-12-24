@@ -1,6 +1,6 @@
 # Spectral
 
-Spectral is a local-first multi-repository GitHub project board for macOS. Track issues, dependencies, pull requests, and agent jobs in one place. Pick the work you want to run; Codex runs on your Mac and works in a disposable NoMac session; Spectral brings the results back to the board. Test Monitoring imports existing GitHub Actions test reports and helps identify costly tests.
+Spectral is a local-first developer workspace for macOS, with a multi-repository GitHub project board, agent-assisted implementation and PR repair, and CI test monitoring. Track issues, dependencies, pull requests, agent jobs, test performance and estimated runner costs in one place. Codex runs on your Mac and works in disposable NoMac sessions when you explicitly request a job; Spectral brings the verified results back to the board.
 
 
 ## What you can do
@@ -8,7 +8,24 @@ Spectral is a local-first multi-repository GitHub project board for macOS. Track
 - **Work from the board.** Add multiple repositories to a single project board. Not Started and In Progress show issues; In Review and In Queue show pull requests, even without a linked issue. Blocked issues are hidden by default, and Recently merged opens a sidebar.
 - **Implement with one action.** An unblocked issue can be implemented directly. The agent determines whether it needs UI design review first. If so, it posts proposals to the issue; after you comment with your choice, click Implement again.
 - **Repair directly from a PR card.** Combine conflicts, failing checks, and review feedback in one job instead of sending multiple workers to the same branch.
+- **Review and publish drafts.** See check status and conflicts directly on PR cards, publish eligible draft PRs for review, and queue or merge only when GitHub permits it. Publishing a draft does not merge or enqueue it.
 - **See what happened.** Inspect job progress and logs, get desktop notifications, and review the exact diff before workflow or Git configuration changes are pushed to a managed repository.
+- **Monitor test performance.** Track coverage, cost per attempt, wall time and runner occupancy; compare suites with matching historical reports, investigate regressions, and drill into exact runs and individual test cases.
+- **Pick up where you left off.** Repository selections survive restarts and the URL preserves the current tab, monitoring filters and selected workflow attempt across refresh and browser navigation.
+
+### Project Management
+
+![Spectral project board with four columns, issue actions, PR checks, a draft publishing action and queued pull requests](docs/screenshots/project-management.png)
+
+### Test Monitoring
+
+![Spectral test monitoring dashboard with coverage, average runner cost, wall duration, runner occupancy, suite health and individual workflow duration bars](docs/screenshots/test-monitoring.png)
+
+### Workflow run details
+
+![Spectral run details with timing breakdown, job cost, suite health and ranked individual test results](docs/screenshots/test-run-detail.png)
+
+*All screenshots show the actual application using fictional demo issues, PRs, and synthetic workflow test reports. They do not show live repository or billing data.*
 
 
 ## Run the demo
@@ -21,7 +38,7 @@ cd spectral
 npm start
 ```
 
-Open [localhost:4317](http://127.0.0.1:4317) and select **demo/spectral** if it isn’t already selected. The demo doesn’t write to GitHub or rent a Mac. On macOS you can also double-click **Open Spectral.command**. Run `npm test` to check the project.
+Open [localhost:4317](http://127.0.0.1:4317) and select **demo/spectral** if it isn’t already selected. The demo doesn’t write to GitHub or rent a Mac. The project board includes sample issues and PRs; the screenshots above also use synthetic test history to demonstrate how imported reports appear. On macOS you can also double-click **Open Spectral.command**. Run `npm test` to check the project.
 
 ## Repository setup
 
@@ -82,6 +99,22 @@ Each action is scoped to the card's repository and issue or PR, not the selected
 
 ## Test Monitoring
 
-Select one repository independently of Project Management. **Sync reports** reads existing completed GitHub Actions runs and downloads supported test-report artifacts; it never starts a CI run. Watched repositories are reconciled approximately every five minutes while this local service is running, including after restarts. All runs are shown by default. Filter by exact branch or by default-branch/merge-queue lane (Tabletop Ledger runs its main test suite in the merge queue). An attempted queue merge is not proof that the commit reached the default branch.
+Select one repository independently of Project Management. **Sync reports** reads existing completed GitHub Actions runs and downloads supported test-report artifacts; it never starts a CI run. Watched repositories are reconciled approximately every five minutes while this local service is running, including after restarts. Filter by workflow lane (Test suites, Fast checks, All workflows), by run source (Merge queue, Default branch, All runs), and by exact branch. Test suites and Merge queue are the defaults; choose another source for repositories that run tests directly on a branch. An attempted queue merge is not proof that the commit reached the default branch.
+
+- **Trends:** daily, weekly, and monthly coverage, average known estimated runner cost per attempt, workflow wall duration, and runner occupancy. Cost charts omit periods without priced runs instead of treating them as zero. Partial estimates only include priced runners; failed and canceled attempts remain visible.
+- **Suite health:** rank costly suites by measured case work and flag genuine timing regressions using comparable historical runs. A suite's work share is not potential savings. Recoverable work is estimated from the difference to the historical median; the 10%-faster estimate for an expensive suite is hypothetical. Neither is guaranteed wall-time or billed-dollar savings, particularly with parallel workers.
+- **Recent workflow runs:** see individual attempt durations in chronological order above the filtered, paginated run table. Approximate timestamps are marked and unavailable duration is not zero. Drill into exact attempts for phase timings, workflow jobs, suite breakdown, ranked individual tests, and baseline rationale.
+- **Investigate / Fix:** explicit paid agent actions only when supported by comparable report evidence and repository write access. Investigating creates an issue with source-backed recommendations; fixing a selected test requires a pinned before/after comparison demonstrating a passing improvement before opening a PR. The existing CI, assertions, coverage gates, and publication safeguards remain in force.
+- **Local polling and webhooks:** the local app can receive a properly signed GitHub workflow-completion webhook through a separately configured HTTPS relay. It does not register a webhook automatically; do not expose the local dashboard publicly. Without a relay, watched repositories remain up to date through polling while Spectral runs.
+
+### Workspace routes
+
+The base URL opens Project Management. Navigation updates the local hash URL so you can refresh, use browser Back or Forward, or bookmark a monitoring screen. Examples:
+
+- [Project Management](http://127.0.0.1:4317/#/project-management)
+- [Test Monitoring](http://127.0.0.1:4317/#/test-monitoring?repo=demo%2Fspectral) with repository and optional source/lane/branch/period/page filters
+- Workflow details use `#/test-monitoring/run/<run-id>/<attempt>?repo=owner%2Frepository`; returning to the overview preserves its selected filters.
+
+URLs contain navigation identifiers only, no access tokens or test contents. The server independently verifies permissions for actions.
 
 Reports are stored locally under `.spectral/test-health/` (or `SPECTRAL_DATA/test-health/`). Do not commit the data directory, private test reports, or logs. See `docs/test-health.md` for supported report formats, historical seed import, comparable cohorts, and webhook setup. Estimated compute costs and workflow elapsed time are separate; unknown cost and coverage stay unknown. The Investigate and Fix actions are explicit NoMac workflows, not automatically triggered by monitoring or webhook events.

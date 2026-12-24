@@ -135,3 +135,25 @@ test('combined projection separates issues, open PRs, queue, and blocked issue v
  const a=visibleRows('');showBlocked=true;const b=visibleRows('');({a:a.result.map(x=>x.map(row=>row.r+':'+(row.i||row.p).number)),blocked:a.blocked.length,b:b.result.map(x=>x.length)});`,{document:{getElementById:()=>stub},window:{addEventListener(){}},fetch:()=>new Promise(()=>{})});
  assert.deepEqual(JSON.parse(JSON.stringify(rows)),{a:[['org/a:1','org/b:1'],['org/a:4'],['org/a:100','org/b:100'],['org/a:101']],blocked:1,b:[3,1,2,1]});
 });
+
+test('draft PR status shows checks without redundant visual Draft text and retains the publish-only action',()=>{
+ class Node{
+  constructor(tag){this.tag=tag;this.children=[];this.attrs={};this._text='';}
+  set textContent(value){this._text=String(value)}
+  get textContent(){return this._text+this.children.map(n=>n.textContent).join('')}
+  get childElementCount(){return this.children.length}
+  addEventListener(){}
+  setAttribute(key,value){this.attrs[key]=value}
+  append(...children){this.children.push(...children)}
+ }
+ const stub=new Node('div'),document={getElementById:()=>stub,createElement:tag=>new Node(tag)};
+ const card=runInNewContext(source+`
+ const repo='org/project';boards.set(repo,{repo,writable:true,workerReady:true,jobs:[],issues:[]});
+ prCard(repo,{number:97,title:'Example draft',state:'OPEN',draft:true,queued:false,auto:false,mergeable:'MERGEABLE',mergeState:'CLEAN',rollup:'SUCCESS',linkedIssues:[]});
+ `,{document,window:{addEventListener(){}},fetch:()=>new Promise(()=>{})});
+ const walk=n=>[n,...n.children.flatMap(walk)];
+ assert.equal(card.attrs['aria-label'],'Draft pull request #97');
+ assert.equal(walk(card).find(n=>n.className==='card-status').textContent,'✓ Checks passed');
+ assert.ok(walk(card).some(n=>n.tag==='button'&&n.textContent==='Publish draft PR'&&!n.disabled));
+ assert.ok(!walk(card).some(n=>n.tag==='button'&&['Merge','Merge when Ready','Add to Merge Queue'].includes(n.textContent)));
+});
