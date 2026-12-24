@@ -1,18 +1,19 @@
-import {canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,prState as pstatus,repairAction,JOBS,statusName,recentDone,closedIssuesUrl,jobIssues,jobTouches,issueActions,commonBatchActions} from './core.mjs';
+import {canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,prState as pstatus,repairAction,JOBS,statusName,jobTouches,canImplementIssue,validRepo} from './core.mjs';
 const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e};
 const $=id=>document.getElementById(id), board=$('board'),dialog=$('dialog'),body=$('dialog-body'), dropdown=$('card-actions');
-const col=['Backlog','Todo','In progress','In review','Done'], colors=['','todo','progress','review','done'];
-const names={todo:'Move to Todo',design:'Start Design',implement:'Implement','fix-checks':'Fix Failing Checks','fix-conflicts':'Fix Conflicts','fix-both':'Fix Checks & Conflicts','fix-comments':'Address Review Comments','fix-checks-comments':'Fix Checks & Address Comments','fix-conflicts-comments':'Fix Conflicts & Address Comments','fix-all':'Fix Checks, Conflicts & Address Comments',ready:'Merge when Ready','disable-auto':'Disable auto-merge',merge:'Merge',queue:'Add to Merge Queue','not-planned':'Close as Not Planned',duplicate:'Close as Duplicate'};
+const col=['Not Started','In Progress','In Review','In Queue'], colors=['todo','progress','review','done'];
+const names={implement:'Implement','fix-checks':'Fix Failing Checks','fix-conflicts':'Fix Conflicts','fix-both':'Fix Checks & Conflicts','fix-comments':'Address Review Comments','fix-checks-comments':'Fix Checks & Address Comments','fix-conflicts-comments':'Fix Conflicts & Address Comments','fix-all':'Fix Checks, Conflicts & Address Comments',ready:'Merge when Ready','disable-auto':'Disable auto-merge',merge:'Merge',queue:'Add to Merge Queue','close-done':'Close as Done','not-planned':'Close as Not Planned',duplicate:'Close as Duplicate'};
 const jobsLabels={design:'Design in progress',implement:'Implementing','fix-checks':'Fixing checks','fix-conflicts':'Fixing conflicts','fix-both':'Fixing checks and conflicts','fix-comments':'Addressing review comments','fix-checks-comments':'Fixing checks and addressing comments','fix-conflicts-comments':'Fixing conflicts and addressing comments','fix-all':'Fixing checks, conflicts and addressing comments'};
-const jobStatus=j=>j.phase==='waiting-for-mac'?'Waiting for a Mac':j.phase==='starting-mac'?'Starting Mac':j.state==='publishing'?'Publishing changes':j.state==='submitting'?'Starting job':jobsLabels[j.kind]||j.kind;
+const jobStatus=j=>j.stage==='design'&&j.state==='complete'?'Design ready':j.phase==='waiting-for-mac'?'Waiting for a Mac':j.phase==='starting-mac'?'Starting Mac':j.state==='publishing'?'Publishing changes':j.state==='submitting'?'Starting job':jobsLabels[j.kind]||j.kind;
 const activeLabels=Object.values(JOBS);
-let data,repo,token,reviewFeedback,batchWorkflows,lastPayload,loading=false,seq=0,refreshPending=false;
-let menuAnchor=null, trackedPR=null;
-const submissions=new Map();
-const selectedIssues=new Set();
-let selectionMode=false,batchPending=false;
-const activeJobs=()=>[...submissions.values()].filter(j=>j.repo===data?.repo).concat((data?.jobs||[]).filter(j=>['running','publishing'].includes(j.state)));
-const statusLine=text=>{const e=el('p','busy job-progress',text);e.setAttribute('role','status');return e};
+let token,reviewFeedback,loading=false,seq=0,refreshPending=false,showBlocked=false;
+let repositories=[],menuAnchor=null;
+const boards=new Map(), errors=new Map(), submissions=new Map(), feedbackCache=new Map();
+const normalize=r=>r.toLowerCase(), refKey=(r,n)=>normalize(r)+':'+n;
+const repoData=r=>boards.get(normalize(r));
+const activeJobs=r=>[...submissions.values()].filter(j=>j.repo===normalize(r)).concat((repoData(r)?.jobs||[]).filter(j=>['running','publishing','queued'].includes(j.state)));
+const jobMatches=(j,i,p)=>((i?.number!=null&&jobTouches(j,i.number))||(p?.number!=null&&j.pr===p.number));
+const runnerReady=r=>!!repoData(r)?.workerReady;
 const menuOpen=()=>dropdown.matches(':popover-open');
 function closeMenu(restore=false){
  if(!menuOpen())return;
@@ -38,7 +39,7 @@ function showMenu(anchor,title,render){
  (dropdown.querySelector('button:not(:disabled),a[href],input')||dropdown).focus({preventScroll:true});
 }
 dropdown.addEventListener('beforetoggle',e=>{
- if(e.newState==='closed'&&menuAnchor){menuAnchor.setAttribute('aria-expanded','false');menuAnchor=null;trackedPR=null;}
+ if(e.newState==='closed'&&menuAnchor){menuAnchor.setAttribute('aria-expanded','false');menuAnchor=null;}
 });
 dropdown.addEventListener('keydown',e=>{
  if(e.key==='Escape'){e.preventDefault();closeMenu(true);}
@@ -98,12 +99,12 @@ function progressCard(p){
  const c=p.command;
  row('Last Mac command',c?c.label+' · '+c.state+(c.startedAt?' · '+time(c.startedAt):''):'None recorded');
  row('Last log output seen',p.lastOutputAt?time(p.lastOutputAt):'None observed yet');
- row('Patch saved locally',p.kind==='design'?'Not part of a design job':p.patchSavedAt?'Yes · '+time(p.patchSavedAt):'No');
+ row('Patch saved locally',(p.kind==='design'||p.stage==='design')?'Not part of a design job':p.patchSavedAt?'Yes · '+time(p.patchSavedAt):'No');
  return panel;
 }
 function workNote(j){
  if(j.state==='needs-review'){void reviewNote(j);return}
- const d=show('Workflow · '+(jobsLabels[j.kind]||j.kind));
+ const d=show('Workflow · '+(j.stage==='design'?'Design ready':jobsLabels[j.kind]||j.kind));
  const status=el('div','job-detail'), note=el('p','dialog-note',j.note||j.state);
  const diagnostics=el('div',''), actions=el('div','menu'), images=el('div',''), feedback=el('p','hint','Loading job details…');
  const pollIsCurrent=()=>dialog.open&&status.isConnected;
@@ -115,7 +116,7 @@ function workNote(j){
  const updateShots=shots=>{
   if(JSON.stringify(shots)===shotKey)return;
   shotKey=JSON.stringify(shots);images.replaceChildren();
-  for(const s of shots){const img=el('img','shot');img.alt='Simulator screenshot';img.src='/artifact/'+j.id+'/'+s;images.append(img)}
+  for(const s of shots){const img=el('img','shot');img.alt='UI screenshot';img.src='/artifact/'+j.id+'/'+s;images.append(img)}
  };
  const renderActions=(p)=>{
   actions.replaceChildren();
@@ -151,322 +152,168 @@ function workNote(j){
  void poll();
 }
 
-function badge(p,i,j){
- const st=pstatus(p), d=el('button','badge');d.type='button';const v=el('span','symbols');
- const indicators=[];
- if(p.queued||p.queue)indicators.push(['◷','pending','In merge queue']);
- else if(p.state==='MERGED')indicators.push(['✓','ok','Merged']);
- else if(p.state==='CLOSED')indicators.push(['×','','Closed']);
- else{if(j?.pr===p.number)indicators.push(['◷','busy',jobStatus(j)]);if(st.conflict)indicators.push(['⚡','conflict','Merge conflict']);if(st.failed)indicators.push(['×','error','Checks failed']);if(st.running)indicators.push(['◷','pending','Checks running']);if(p.rollup==='SUCCESS')indicators.push(['✓','ok','Checks passed']);if(p.auto)indicators.push(['↪','ok','Auto-merge enabled']);if(!indicators.length)indicators.push(['◇','','No check result']);}
- for(const [symbol,cl] of indicators)v.append(el('span',cl,symbol+' '));
- d.append(v,document.createTextNode('PR #'+p.number));d.title=indicators.map(x=>x[2]).join(' · ');
- d.dataset.issue=String(i.number);d.dataset.pr=String(p.number);
- d.setAttribute('aria-label','Pull request '+p.number+': '+d.title+'. Open actions');markTrigger(d);
- d.addEventListener('click',()=>prMenu(d,p,i,j));return d;
-}
-function prMenu(anchor,p,i,j){
- const wasOpen=menuOpen()&&menuAnchor===anchor;
- showMenu(anchor,'PR #'+p.number+' · '+p.title,d=>{
- const st=pstatus(p);
- if(p.url)d.append(link('Open on GitHub ↗',p.url,'hint'));
- if(p.queued||p.queue){d.append(el('p','pending','◷ In merge queue'+(p.queue?.position?' · position '+p.queue.position:'')+(p.queue?.state?' · '+p.queue.state.replaceAll('_',' ').toLowerCase():'')));return}
- if(p.state!=='OPEN'){d.append(el('p','hint',p.state==='MERGED'?'Merged':'Closed'));return}
- if(p.auto){
-  d.append(el('p','ok','↪ GitHub auto-merge enabled'));
-  const local=!p.url||new URL(p.url).pathname.toLowerCase().split('/pull/')[0]==='/'+data.repo.toLowerCase();
-  if(data.writable&&local&&data.supportsDisableAutoMerge){
-   const actions=el('div','menu');actions.append(btn(names['disable-auto'],()=>act('disable-auto',i,p)));d.append(actions);
-  }
- }
- if(p.draft){d.append(el('p','hint','Draft pull request'));return}
- if(j){
-  const same=j.pr===p.number;
-  d.append(statusLine(same?'◷ '+jobStatus(j)+'…':'◷ Another job is active on this issue.'));
-  if(j.note)d.append(el('p','hint',j.note));
-  const m=el('div','menu');
-  if(j.id)m.append(btn('View job',()=>workNote(j)));
-  const local=!p.url||new URL(p.url).pathname.toLowerCase().startsWith('/'+data.repo.toLowerCase()+'/pull/');
-  if(data.writable&&local&&canEnableAutoMergeDuringRepair(p,data.auto,j))
-   m.append(btn(names.ready,e=>act('ready',i,p,undefined,e.currentTarget),'',false,'Enable GitHub auto-merge for this conflicted PR'));
-  if(m.childNodes.length)d.append(m);
-  return;
- }
- const previous=[...(data.jobs||[])].reverse().find(x=>x.pr===p.number);
- if(previous?.state==='needs-review'){
-  d.append(el('p','pending','Changes awaiting review'),btn('Review changes',()=>reviewNote(previous),'primary'));
-  return;
- }
- if(previous?.state==='failed')d.append(el('p','error job-progress','Last repair failed: '+previous.note));
- const summary=[st.conflict?'Merge conflicts':null,st.failed?'Checks failed':st.running?'Checks running':p.rollup==='SUCCESS'?'Checks passed':null].filter(Boolean).join(' · ');
- if(summary)d.append(el('p','hint',summary));
- const m=el('div','menu');const add=(k,disabled=false,tip)=>m.append(btn(names[k],e=>act(k,i,p,undefined,e.currentTarget),'',!data.writable||!!j||disabled,tip));
- const external=p.url&&!new URL(p.url).pathname.toLowerCase().startsWith('/'+data.repo.toLowerCase()+'/pull/');
- if(!external){
- if(canQueue(p))add('queue');
- else if(!p.queueEnabled&&st.merge)add('merge');
- else if(canEnableAutoMerge(p,data.auto))add('ready');
- const disabled=!data.workerReady||(p.headRepo&&p.headRepo.toLowerCase()!==data.repo.toLowerCase());
- const tip='Requires a connected NoMac and a same-repository PR branch';
- if(reviewFeedback&&data.writable&&!disabled){
-  const actions=el('div','menu');
-  const waiting=el('p','hint','Looking for review feedback…');
-  actions.append(waiting);m.append(actions);
-  const current=repo;
-  const showRepair=({count=0,digest,error}={})=>{
-   if(!actions.isConnected||menuAnchor!==anchor||repo!==current)return;
-   actions.replaceChildren();
-   if(error)actions.append(el('p','hint','Could not load review feedback.'));
-   if(count)actions.append(el('p','hint',count+' unaddressed review '+(count===1?'item':'items')));
-   const kind=repairAction(p,count);
-   if(kind)actions.append(btn(kind==='fix-comments'?'Address '+count+' Review '+(count===1?'Comment':'Comments'):names[kind],e=>act(kind,i,p,undefined,e.currentTarget,digest),'',false));
-   placeMenu();
-  };
-  req('/api/pr-feedback',{repo:current,issue:i.number,pr:p.number}).then(showRepair,()=>showRepair({error:true}));
- }else if(st.repair)add(st.repair,disabled,tip);
- }
- d.append(m);
- for(const l of (p.checks||[]).filter(x=>['FAILURE','ERROR','CANCELLED','TIMED_OUT','ACTION_REQUIRED'].includes(x.conclusion||x.state)).slice(0,8)){
- const row=el('div','prcheck');row.append(el('span','error','×'),link(l.name||l.context,l.detailsUrl||l.targetUrl));d.append(row);
- }
-});
- if(!wasOpen&&j&&menuOpen())trackedPR={issue:i.number,pr:p.number};
-}
-function issueMenu(anchor,i){
- showMenu(anchor,'Issue #'+i.number,d=>{
+function issueMenu(anchor,r,i){
+ const b=repoData(r);
+ showMenu(anchor,r+' · Issue #'+i.number,d=>{
  const m=el('div','menu');if(i.url)m.append(link('Open issue on GitHub ↗',i.url));
  if(i.state==='open'){
- m.append(btn(names['not-planned'],e=>act('not-planned',i,null,undefined,e.currentTarget),'',!data.writable));
+ const disabled=!b.writable||errors.has(r)||activeJobs(r).some(j=>jobMatches(j,i));
+ for(const kind of ['close-done','not-planned'])m.append(btn(names[kind],()=>act(r,kind,i), '',disabled));
  m.append(btn(names.duplicate,()=>{
- const n=el('input','original');n.type='number';n.min='1';n.placeholder='Original issue number';n.setAttribute('aria-label',n.placeholder);
- const go=btn('Close as Duplicate',()=>{if(n.reportValidity())act('duplicate',i,null,Number(n.value))});
- n.required=true;n.step='1';n.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();go.click()}});
+ const n=el('input','original');n.type='number';n.min='1';n.placeholder='Original issue number';n.setAttribute('aria-label',n.placeholder);n.required=true;n.step='1';
+ const go=btn('Close as Duplicate',()=>{if(n.reportValidity())act(r,'duplicate',i,null,Number(n.value))});
  m.replaceChildren(n,go,btn('Cancel',()=>closeMenu(true),'quiet'));placeMenu();n.focus({preventScroll:true});
- },'',!data.writable));
- }
- d.append(m);
+ },'',disabled));
+ }d.append(m);
  });
 }
-async function act(kind,i,p,duplicate,anchor,feedback){
- if(!data.writable)return;
- const key=repo+':'+i.number+':'+(p?.number||''), isJob=!!jobsLabels[kind];
- if(isJob&&activeJobs().some(j=>jobTouches(j,i.number)||(p&&j.pr===p.number)))return;
- const runningRepo=repo;
- if(isJob){
-  submissions.set(key,{repo,issue:i.number,pr:p?.number,state:'submitting',kind,note:'Checking the latest GitHub status before launch.'});
-  if(p&&(menuOpen()||anchor))trackedPR={issue:i.number,pr:p.number};
-  draw(true);
- }else closeMenu();
- if(dialog.open)dialog.close();notice(isJob||kind==='ready'?'':'Applying '+names[kind].toLowerCase()+'…');
+async function act(r,kind,i,p,duplicate,feedback){
+ const b=repoData(r);if(!b?.writable||errors.has(r))return;
+ const key=refKey(r,p?'pr-'+p.number:'issue-'+i.number),isJob=Object.hasOwn(JOBS,kind);
+ if(isJob&&activeJobs(r).some(j=>jobMatches(j,i,p)))return;
+ if(isJob){submissions.set(key,{repo:normalize(r),issue:i?.number??null,pr:p?.number,state:'submitting',kind,note:'Checking latest GitHub status before launch.'});draw()}
+ closeMenu();if(dialog.open)dialog.close();notice('');
  try{
-  const result=await req('/api/action',{repo:runningRepo,issue:i.number,kind,pr:p?.number,sha:p?.sha,duplicate,feedback});
-  submissions.delete(key);
-  if(repo!==runningRepo)return;
-  if(result.run&&data?.repo===runningRepo&&!data.jobs.some(j=>j.id===result.run.id))data.jobs.push(result.run);
-  if(isJob)draw(true);
-  notice(kind==='disable-auto'?'Auto-merge disabled for PR #'+p.number+'.':'');await load(true);
- }catch(e){
-  submissions.delete(key);
-  if(repo!==runningRepo)return;
-  draw(true);notice(e.message,true);
- }
+ const result=await req('/api/action',{repo:r,issue:i?.number??null,kind,pr:p?.number,sha:p?.sha,duplicate,feedback});
+ const latest=repoData(r);if(result.run&&latest&&!latest.jobs.some(j=>j.id===result.run.id))latest.jobs.push(result.run);
+ submissions.delete(key);draw();if(!isJob&&kind!=='ready')notice(kind==='disable-auto'?'Auto-merge disabled for PR #'+p.number+'.':names[kind]+' requested.');await load(true);
+ }catch(e){submissions.delete(key);draw();notice(e.message,true)}
 }
-function unavailable(i){
- return activeJobs().some(j=>jobTouches(j,i.number))||(data.jobs||[]).some(j=>j.state==='needs-review'&&jobTouches(j,i.number));
+const jobFor=(r,i,p)=>activeJobs(r).find(j=>jobMatches(j,i,p));
+const lastJob=(r,i,p)=>[...(repoData(r)?.jobs||[])].reverse().find(j=>jobMatches(j,i,p));
+function cardTop(r,number,url,extra){
+ const row=el('div','card-top'), left=el('div','card-identity');left.append(el('span','repo-label',r),link(number,url,'number-link'));row.append(left);if(extra)row.append(extra);return row;
 }
-function canSelect(i){
- return data.writable&&i.blockKnown&&!i.blockers.length&&issueActions(i,unavailable(i)).some(kind=>kind==='todo'||data.workerReady);
-}
-function drawBatch(){
- const trigger=$('select-issues'), bar=$('batch-actions');
- trigger.hidden=!batchWorkflows||!data?.writable;
- trigger.setAttribute('aria-pressed',String(selectionMode));
- trigger.textContent=selectionMode?'Exit selection':'Select issues';
- trigger.disabled=batchPending;
- bar.hidden=trigger.hidden||!selectionMode;
- bar.replaceChildren();
- if(bar.hidden)return;
- const items=[...selectedIssues].map(n=>data.issues.find(i=>i.number===n)).filter(Boolean);
- const shared=commonBatchActions(items,unavailable).filter(kind=>kind==='todo'||data.workerReady);
- const count=items.length;
- const title=el('span','batch-count',count+' selected');title.setAttribute('aria-live','polite');bar.append(title);
- if(count<2)bar.append(el('span','hint','Select two or more issues.'));
- else if(!shared.length)bar.append(el('span','hint','These issues don’t share an available action.'));
- if(batchPending)bar.append(el('span','hint','Checking the selected issues…'));
- const labels={todo:'Move selected to Todo',design:'Design selected',implement:'Implement in one PR'};
- for(const kind of shared)bar.append(btn(labels[kind],()=>runBatch(kind,items.map(i=>i.number)),kind==='implement'?'small primary':'small',batchPending));
- if(count)bar.append(btn('Clear selection',()=>{selectedIssues.clear();draw(true)},'small quiet',batchPending));
-}
-async function runBatch(kind,numbers){
- if(batchPending||numbers.length<2)return;
- batchPending=true;closeMenu();drawBatch();
- const runningRepo=repo,key=repo+':batch';
- if(kind!=='todo'){
-  submissions.set(key,{repo,issue:numbers[0],issues:numbers,kind,state:'submitting',note:'Checking every selected issue before starting.'});
-  draw(true);
- }
- try{
-  const result=await req('/api/batch',{repo:runningRepo,issues:numbers,kind});
-  if(repo!==runningRepo)return;
-  if(result.run&&!data.jobs.some(j=>j.id===result.run.id))data.jobs.push(result.run);
-  for(const n of result.moved||result.run?.issues||[])selectedIssues.delete(n);
-  if(result.failed?.length){
-   const moved=result.moved.length?result.moved.map(n=>'#'+n).join(', ')+' moved to Todo. ':'';
-   notice(moved+'Not moved: '+result.failed.map(x=>'#'+x.issue).join(', ')+'. '+result.failed[0].error,true);
-  }else{
-   selectionMode=false;selectedIssues.clear();
-   if(kind==='todo')notice(numbers.length+' issues moved to Todo.');
-  }
-  await load(true);
- }catch(e){if(repo===runningRepo)notice(e.message,true);}
- finally{submissions.delete(key);batchPending=false;draw(true);}
-}
-function card(i){
- const card=el('article','card'), meta=el('div','meta'), statuses=el('div','card-status');
- const menu=markTrigger(btn('⋯',e=>issueMenu(e.currentTarget,i),'compact',false,'Issue actions'));
- menu.setAttribute('aria-label','Actions for issue #'+i.number);
- const number=link('#'+i.number,i.url);
- if(selectionMode&&i.state==='open'&&(canSelect(i)||selectedIssues.has(i.number))){
-  const start=el('div','card-selection'),box=el('input');box.type='checkbox';box.className='select-card';box.dataset.selectIssue=String(i.number);
-  box.checked=selectedIssues.has(i.number);box.disabled=batchPending;
-  box.setAttribute('aria-label','Select issue #'+i.number+': '+i.title);
-  card.classList.toggle('selected-card',box.checked);
-  box.addEventListener('change',()=>{
-   if(box.checked)selectedIssues.add(i.number);else selectedIssues.delete(i.number);
-   card.classList.toggle('selected-card',box.checked);drawBatch();
-  });
-  start.append(box,number);meta.append(start,menu);
- }else meta.append(number,menu);
- const jobs=activeJobs(), running=jobs.find(j=>jobTouches(j,i.number))||jobs.find(j=>i.prs.some(p=>p.number===j.pr));
- const last=[...(data.jobs||[])].reverse().find(j=>jobTouches(j,i.number));
- if(!running&&last?.state==='needs-review')statuses.append(el('span','pending','◷ Review changes'));
- if(!running&&i.labels.some(l=>l.name.toLowerCase()==='automation error'))statuses.append(el('span','error','● Error'));
- if(i.blockers.length)statuses.append(el('span','pending','⊘ Blocked'));
- if(running)statuses.append(el('span','busy','◷ '+jobStatus(running)));
- card.append(meta);
- if(statuses.childElementCount)card.append(statuses);
+function issueCard(r,i){
+ const b=repoData(r),card=el('article','card issue-card'),status=el('div','card-status'),running=jobFor(r,i),last=lastJob(r,i);
+ const menu=markTrigger(btn('⋯',e=>issueMenu(e.currentTarget,r,i),'compact',false,'Issue actions'));menu.setAttribute('aria-label','Actions for '+r+' issue #'+i.number);
+ card.append(cardTop(r,'#'+i.number,i.url,menu));
+ if(!running&&last?.state==='needs-review')status.append(el('span','pending','◷ Review changes'));
+ if(!running&&i.labels.some(l=>l.name.toLowerCase()==='automation error'))status.append(el('span','error','● Error'));
+ if(i.blockers.length)status.append(el('span','pending','⊘ Blocked'));
+ if(running)status.append(el('span','busy','◷ '+jobStatus(running)));
+ if(status.childElementCount)card.append(status);
  card.append(link(i.title,i.url,'issue-link'));
  const tags=el('div','chips');if(i.type)tags.append(el('span','tag type',i.type));i.labels.filter(l=>!running||!['automation error',...activeLabels.map(n=>n.toLowerCase())].includes(l.name.toLowerCase())).forEach(l=>tags.append(el('span','tag',l.name)));if(tags.childElementCount)card.append(tags);
- const columns=el('div','actions');const stage=i.state==='closed'?'Done':i.status?.name||'Backlog';
- if(i.blockers.length){const b=el('div','hint');b.append(document.createTextNode('Waiting on '));i.blockers.forEach((d,n)=>{if(n)b.append(document.createTextNode(', '));b.append(link('#'+d.number,d.url))});card.append(b)}
- if(stage==='Backlog'&&i.blockKnown&&!i.blockers.length)columns.append(btn(names.todo,()=>act('todo',i),'small primary',!data.writable));
- if(stage==='Backlog'&&!i.blockKnown)card.append(el('div','hint','Blockers not verified'));
- if(['Todo','In progress'].includes(stage)&&!i.prs.some(p=>p.state==='OPEN')){
- const off=!data.writable||!data.workerReady||!!running||last?.state==='needs-review'||i.labels.some(l=>activeLabels.includes(l.name));const title=!data.workerReady?'Connect NoMac to start: see Spectral README':'';
- columns.append(markTrigger(btn(names.design,e=>act('design',i,null,undefined,e.currentTarget),'small',off,title)),markTrigger(btn(names.implement,e=>act('implement',i,null,undefined,e.currentTarget),'small primary',off,title)));
+ if(i.blockers.length){const wait=el('div','hint');wait.append(document.createTextNode('Waiting on '));i.blockers.forEach((d,n)=>{if(n)wait.append(document.createTextNode(', '));wait.append(link((d.repo&&d.repo!==r?d.repo+' ':'')+'#'+d.number,d.url))});card.append(wait)}
+ if(!i.blockKnown)card.append(el('div','hint','Blockers not verified'));
+ const actions=el('div','actions');
+ if(canImplementIssue(i,!!running||last?.state==='needs-review'))actions.append(btn('Implement',()=>act(r,'implement',i),'small primary',!b.writable||errors.has(r)||!runnerReady(r),!runnerReady(r)?'Connect NoMac first':undefined));
+ if(running?.id||(!running&&last))actions.append(btn(running?'View job':last.state==='needs-review'?'Review changes':'Last job',()=>workNote(running||last),'small'));
+ if(actions.childElementCount)card.append(actions);if(i.prs.some(p=>p.state==='OPEN')){const refs=el('div','chips');for(const p of i.prs.filter(p=>p.state==='OPEN'))refs.append(link('PR #'+p.number,p.url,'tag'));card.append(refs)}return card;
+}
+// Cards are always keyed by repository + PR number; issue badges are optional.
+function prCard(r,p,{merged=false}={}){
+ const b=repoData(r),card=el('article','card pr-card'),st=pstatus(p);
+ const linked=(p.linkedIssues||[]).filter(i=>normalize(i.repo||r)===normalize(r));
+ const running=jobFor(r,null,p)||activeJobs(r).find(j=>linked.some(i=>jobTouches(j,i.number))),last=lastJob(r,null,p);
+ if(merged){const top=el('div','card-top');top.append(el('span','repo-label',r),link('PR #'+p.number,p.url,'number-link'));card.append(top)}
+ else card.append(cardTop(r,'PR #'+p.number,p.url));
+ const status=el('div','card-status');
+ if(merged)status.append(el('span','ok','✓ Merged'+(p.mergedAt?' · '+new Date(p.mergedAt).toLocaleDateString():'')));
+ else if(p.queued||p.queue)status.append(el('span','pending','◷ In queue'+(p.queue?.position?' · position '+p.queue.position:'')+(p.queue?.state?' · '+p.queue.state.replaceAll('_',' ').toLowerCase():'')));
+ else{
+ if(p.draft)status.append(el('span','hint','Draft'));
+ if(st.conflict)status.append(el('span','conflict','⚡ Merge conflict'));
+ if(st.failed)status.append(el('span','error','× Checks failed'));
+ if(st.running)status.append(el('span','pending','◷ Checks running'));
+ if(p.rollup==='SUCCESS')status.append(el('span','ok','✓ Checks passed'));
+ if(p.auto)status.append(el('span','ok','↪ Auto-merge enabled'));
+ if(running)status.append(el('span','busy','◷ '+jobStatus(running)));
  }
- if(running?.id||(!running&&last))columns.append(btn(running?'View job':last.state==='needs-review'?'Review changes':'Last job',()=>workNote(running||last),'small'));
- if(columns.childElementCount)card.append(columns);
- if(i.prs.length){const p=el('div','prs');for(const x of i.prs)p.append(badge(x,i,jobs.find(j=>j.pr===x.number)||running));card.append(p)}
+ if(status.childElementCount)card.append(status);card.append(link(p.title,p.url,'issue-link'));
+ const related=p.linkedIssues||[];
+ if(related.length){const tags=el('div','chips');for(const i of related){const a=link((i.repo&&normalize(i.repo)!==normalize(r)?i.repo+' ':'')+'#'+i.number,i.url,'tag');a.title=i.title||'Related issue';tags.append(a)}card.append(tags)}
+ else if(!merged)card.append(el('p','hint','No linked issue'));
+ if(merged||p.queued||p.queue||p.state!=='OPEN')return card;if(p.queued!==false){card.append(el('p','hint','Queue state not verified'));return card}
+ const localIssue=related.find(i=>normalize(i.repo||r)===normalize(r)&&b.issues.some(row=>row.number===i.number&&row.state==='open'));
+ const i=localIssue?b.issues.find(row=>row.number===localIssue.number):null;
+ const actions=el('div','actions pr-actions');const add=(kind,disabled=false,digest)=>actions.append(btn(names[kind],()=>act(r,kind,i,p,undefined,digest),'small',!b.writable||errors.has(r)||disabled));
+ if(p.auto&&b.supportsDisableAutoMerge)add('disable-auto');
+ if(!p.draft){
+ if(running){if(running.id)actions.append(btn('View job',()=>workNote(running),'small'));if(canEnableAutoMergeDuringRepair(p,b.auto,running))add('ready');}
+ else if(last?.state==='needs-review')actions.append(btn('Review changes',()=>reviewNote(last),'small primary'));
+ else{
+ if(canQueue(p))add('queue');else if(!p.queueEnabled&&st.merge)add('merge');else if(canEnableAutoMerge(p,b.auto))add('ready');
+ if(last?.state==='failed')card.append(el('p','error job-progress','Last repair failed: '+last.note));
+ const disabled=!runnerReady(r)||(p.headRepo&&normalize(p.headRepo)!==normalize(r));
+ const cacheKey=refKey(r,p.number)+':'+p.sha;
+ const cached=feedbackCache.get(cacheKey);
+ if(reviewFeedback&&b.writable&&!disabled){
+ const shouldFetch=!cached||(!cached.pending&&Date.now()-cached.at>30000);
+ if(cached?.result&&!shouldFetch&&!cached.pending){const {count=0,digest}=cached.result;const kind=repairAction(p,count);if(kind)add(kind,false,digest);if(count)card.append(el('p','hint',count+' unaddressed review item'+(count===1?'':'s')))}
+ else if(st.repair)add(st.repair,!!cached?.pending||shouldFetch);if(cached?.error&&!shouldFetch)card.append(el('p','hint','Could not load review feedback.'));
+ if(shouldFetch){feedbackCache.set(cacheKey,{pending:true,at:Date.now()});req('/api/pr-feedback',{repo:r,issue:i?.number??null,pr:p.number}).then(result=>{feedbackCache.set(cacheKey,{result,at:Date.now()});if(!dialog.open&&!menuOpen())draw()},()=>{feedbackCache.set(cacheKey,{at:Date.now(),error:true});if(!dialog.open&&!menuOpen())draw()})}
+
+ }else if(st.repair)add(st.repair,disabled);
+ }
+ }
+ if(actions.childElementCount)card.append(actions);
+ for(const check of (p.checks||[]).filter(x=>['FAILURE','ERROR','CANCELLED','TIMED_OUT','ACTION_REQUIRED'].includes(x.conclusion||x.state)).slice(0,3)){
+ const row=el('div','prcheck');row.append(el('span','error','×'),link(check.name||check.context,check.detailsUrl||check.targetUrl));card.append(row)}
  return card;
 }
-function draw(keepOpen=false){
- if(!data)return;
- const track=keepOpen?trackedPR:null;
- closeMenu();
- const focusIssue=document.activeElement?.dataset?.selectIssue;
- const q=$('search').value.trim().toLowerCase(), scroll=board.scrollLeft;
- board.replaceChildren();$('mode').textContent=repo==='demo/spectral'?'Demo · no changes online':data.writable?(data.workerReady?'Live enabled':'Writes enabled · NoMac not connected'):'GitHub · read only';
- const running=data.runningWorkflows;
- $('subtitle').textContent=repo==='demo/spectral'?'Try the issue and PR workflows with sample data. No GitHub changes or NoMac charges.':data.issues.filter(i=>statusName(i)!=='Done').length+' open GitHub issues · '+data.repo+
-  (data.writable&&Number.isSafeInteger(running)?' · '+running+' active workflow'+(running===1?'':'s'):'');
- for(const [n,s] of col.entries()){
- const sect=el('section','column'), head=el('div','col-top');
- const candidates=s==='Done'?recentDone(data.issues):data.issues.filter(i=>statusName(i)===s);
- const matches=candidates.filter(i=>!q||[i.title,i.number,i.type,...i.labels.map(l=>l.name),...i.prs.map(p=>'PR #'+p.number)].join(' ').toLowerCase().includes(q));
- head.append(el('span','dot '+colors[n]),el('span','',s),el('span','count',String(matches.length)));sect.append(head);
- const stack=el('div','cards');if(matches.length)matches.forEach(i=>stack.append(card(i)));else stack.append(el('div','empty',s==='Done'&&!q?'No closed issues yet':'No matching issues'));
- sect.append(stack);
- if(s==='Done'){const url=closedIssuesUrl(data.repo);if(url)sect.append(link('View all closed issues on GitHub ↗',url,'done-link'));}
+function drawRepoPicker(){
+ const chips=$('repo-chips');chips.replaceChildren();
+ for(const r of repositories){const chip=el('div','repo-chip');const remove=btn('×',()=>setRepos(repositories.filter(n=>n!==r)),'compact',false,'Remove '+r);remove.setAttribute('aria-label','Remove '+r);chip.append(el('span','',r),remove);chips.append(chip)}
+}
+function visibleRows(q){
+ const result=[[],[],[],[]],blocked=[];
+ const matches=(r,item,details=[])=>!q||[r,item.title,item.number,...details].join(' ').toLowerCase().includes(q);
+ for(const r of repositories){const b=repoData(r);if(!b)continue;
+ for(const i of b.issues){if(i.state!=='open')continue;const hasVisiblePR=i.prs.some(p=>p.state==='OPEN'&&repositories.some(target=>(repoData(target)?.pullRequests||[]).some(row=>row.state==='OPEN'&&(p.url?row.url===p.url:target===r&&row.number===p.number))));if(hasVisiblePR)continue;
+ if(!matches(r,i,[i.type,...i.labels.map(l=>l.name)]))continue;
+ const active=jobFor(r,i), isBlocked=i.blockers.length>0, inProgress=!!active||(!isBlocked&&(['In progress','In review'].includes(statusName(i))||i.prs.some(p=>p.state==='OPEN')));
+ if(!active&&isBlocked){blocked.push({r,i});if(!showBlocked)continue}
+ result[inProgress?1:0].push({r,i});}
+ for(const p of b.pullRequests||[]){if(p.state!=='OPEN'||!matches(r,p,(p.linkedIssues||[]).map(i=>i.title+' #'+i.number)))continue;result[p.queued||p.queue?3:2].push({r,p});}
+ }result[3].sort((a,b)=>repositories.indexOf(a.r)-repositories.indexOf(b.r)||(a.p.queue?.position??Infinity)-(b.p.queue?.position??Infinity));return {result,blocked};
+}
+function draw(){
+ closeMenu();const q=$('search').value.trim().toLowerCase(),scroll=board.scrollLeft;
+ const {result,blocked}=visibleRows(q);const visibleKeys=new Set(result[2].map(({r,p})=>refKey(r,p.number)+':'+p.sha));for(const k of feedbackCache.keys())if(!visibleKeys.has(k))feedbackCache.delete(k);board.replaceChildren();drawRepoPicker();
+ const counts=repositories.map(repoData).filter(Boolean);$('mode').textContent=repositories.length===1&&repositories[0]==='demo/spectral'?'Demo · no changes online':counts.some(b=>b.writable&&b.repo!=='demo/spectral')?'Live workspace':'GitHub · read only';
+ $('subtitle').textContent=repositories.length+' repositories · '+counts.reduce((n,b)=>n+b.issues.filter(i=>i.state==='open').length,0)+' open issues · '+result[2].length+' in review · '+result[3].length+' in queue';
+ const problems=$('repo-errors');problems.replaceChildren();for(const [r,e] of errors)problems.append(el('p','error',r+': '+e));
+ for(const [idx,name] of col.entries()){
+ const sect=el('section','column'+(idx===2?' pr-boundary':'')),head=el('div','col-top');head.append(el('span','dot '+colors[idx]),el('span','',name),el('span','count',String(result[idx].length)));sect.append(head);
+ const stack=el('div','cards');if(result[idx].length)for(const {r,i,p} of result[idx])stack.append(i?issueCard(r,i):prCard(r,p));else stack.append(el('div','empty',loading?'Loading repositories…':'No matching '+(idx<2?'issues':'pull requests')));sect.append(stack);
+ if(idx===0&&blocked.length)sect.append(btn((showBlocked?'Hide':'Show')+' '+blocked.length+' blocked issue'+(blocked.length===1?'':'s'),()=>{showBlocked=!showBlocked;draw()},'blocked-toggle'));
  board.append(sect);
- }board.scrollLeft=scroll;drawBatch();
- if(focusIssue&&/^\d+$/.test(focusIssue))board.querySelector('[data-select-issue="'+focusIssue+'"]')?.focus({preventScroll:true});
- if(track){
-  const i=data.issues.find(i=>i.number===track.issue), p=i?.prs.find(p=>p.number===track.pr);
-  const anchor=p&&board.querySelector('[data-issue="'+i.number+'"][data-pr="'+p.number+'"]');
-  if(anchor)prMenu(anchor,p,i,activeJobs().find(j=>j.pr===p.number)||activeJobs().find(j=>jobTouches(j,i.number)));
- }
+ }board.scrollLeft=scroll;drawMerged();
 }
-async function load(force=false){
- if(loading&&!force){refreshPending=true;return}
- const c=++seq,current=repo;loading=true;
- try{const x=await req('/api/board?repo='+encodeURIComponent(current)+'&closed=1'+(force?'&fresh=1':''));if(c===seq){const next=JSON.stringify(x);data=x;if(force||next!==lastPayload){lastPayload=next;draw(true)}}}catch(e){if(c===seq){notice(e.message,true);if(data?.repo!==current){data=null;board.replaceChildren()}}}finally{if(c===seq){loading=false;if(refreshPending){refreshPending=false;void load()}}}
-}
-let notifyRepo,notifyFeed={events:[]},notifyPending,notifyError=false;
-const notifySettings='spectral:desktop-notifications';
+function drawMerged(){if($('merged-sidebar').hidden)return;const cards=$('merged-cards');cards.replaceChildren();const recent=repositories.flatMap(r=>(repoData(r)?.mergedPullRequests||[]).map(p=>({r,p}))).sort((a,b)=>(Date.parse(b.p.mergedAt)||0)-(Date.parse(a.p.mergedAt)||0)).slice(0,10);if(!recent.length)cards.append(el('div','empty','No recently merged pull requests'));else for(const {r,p} of recent)cards.append(prCard(r,p,{merged:true}));}
+function toggleMerged(open){$('merged-sidebar').hidden=!open;$('recent-merged').setAttribute('aria-expanded',String(open));if(open)drawMerged();}
 const readLocal=k=>{try{return localStorage.getItem(k)}catch{return null}};
 const writeLocal=(k,v)=>{try{localStorage.setItem(k,v)}catch{}};
+function setRepos(next){repositories=[...new Set(next.map(normalize).filter(validRepo))];writeLocal('spectral:repositories',JSON.stringify(repositories));for(const r of boards.keys())if(!repositories.includes(r)){boards.delete(r);errors.delete(r)}draw();drawNotifications();void load(true);void pollNotifications();}
+async function load(force=false){
+ if(loading&&!force){refreshPending=true;return}const ticket=++seq,selected=[...repositories];let changed=force;loading=true;
+ try{const responses=await Promise.allSettled(selected.map(r=>req('/api/board?repo='+encodeURIComponent(r)+'&closed=1'+(force?'&fresh=1':''))));if(ticket!==seq)return;
+ responses.forEach((value,n)=>{const r=selected[n];if(value.status==='fulfilled'){if(JSON.stringify(boards.get(r))!==JSON.stringify(value.value)||errors.has(r))changed=true;boards.set(r,value.value);errors.delete(r)}else{if(errors.get(r)!==value.reason.message)changed=true;errors.set(r,value.reason.message)}});
+ }finally{if(ticket===seq){loading=false;if(changed&&!dialog.open&&!menuOpen())draw();if(refreshPending){refreshPending=false;void load()}}}
+}
+const notifySettings='spectral:desktop-notifications', feeds=new Map(), notifyPending=new Set();
 const notifyKey=(r,type)=>'spectral:notifications:'+r+':'+type;
 const readCursor=(r,type)=>Number(readLocal(notifyKey(r,type)))||0;
 const desktopsOn=()=>typeof Notification!=='undefined'&&Notification.permission==='granted'&&readLocal(notifySettings)==='on';
 function drawNotifications(){
- const list=$('notification-list'), n=$('notification-count'), msg=$('notification-message'), desktop=$('notifications-desktop');
- const mine=notifyRepo===repo, events=mine?notifyFeed.events:[];
- const read=readCursor(repo,'read'), unread=events.filter(e=>e.id>read).length;
- n.textContent=unread>99?'99+':String(unread);n.hidden=!unread;
- $('notifications').setAttribute('aria-label',unread?'Notifications, '+unread+' unread':'Notifications');
- $('notifications-read').disabled=!unread;
- const unsupported=typeof Notification==='undefined'||!window.isSecureContext;
- desktop.disabled=unsupported||notifyFeed.supported===false||repo==='demo/spectral'||(!unsupported&&Notification.permission==='denied');
- desktop.textContent=unsupported?'Desktop alerts unavailable in this browser':Notification.permission==='denied'?'Desktop alerts blocked by browser':desktopsOn()?'Disable desktop alerts':'Enable desktop alerts';
- msg.textContent=notifyError?'Could not check for notifications. Trying again soon.':
-  !mine?'Checking for updates…':notifyFeed.supported===false?'Notifications are available for writable repositories.':
-  !notifyFeed.issueSync?'Could not refresh GitHub issue changes. Job updates are still shown.':
-  !events.length?'No new activity yet.':'';
- msg.hidden=!msg.textContent;
- list.replaceChildren();
- for(const e of [...events].reverse()){
-  const li=el('li',e.id>read?'unread':'');
-  const title=e.kind==='issue'?'Issue #'+e.issue+' moved to '+e.to:e.title+' · '+(e.issues?.length>1?e.issues.length+' issues':e.pr?'PR #'+e.pr:'Issue #'+e.issue);
-  li.append(el('strong','',title),el('span','hint',e.kind==='issue'?e.from+' → '+e.to:(jobsLabels[e.workflow]||e.workflow||'Spectral workflow')));
-  const row=el('div','notification-row');
-  row.append(el('time','hint',new Date(e.at).toLocaleString()));
-  const job=e.job&&data?.jobs?.find(j=>j.id===e.job);
-  if(job)row.append(btn('View job',()=>{$('notification-panel').hidePopover();workNote(job)},'quiet'));
-  else if(repo!=='demo/spectral')row.append(link('Open on GitHub','https://github.com/'+repo+'/'+(e.pr?'pull/'+e.pr:'issues/'+e.issue)));
-  li.append(row);list.append(li);
- }
+ const list=$('notification-list'),n=$('notification-count'),msg=$('notification-message'),desktop=$('notifications-desktop');
+ const events=repositories.flatMap(r=>(feeds.get(r)?.events||[]).map(e=>({...e,repo:r}))).sort((a,b)=>Date.parse(b.at)-Date.parse(a.at));
+ const unread=events.filter(e=>e.id>readCursor(e.repo,'read')).length;n.textContent=unread>99?'99+':String(unread);n.hidden=!unread;$('notifications').setAttribute('aria-label',unread?'Notifications, '+unread+' unread':'Notifications');$('notifications-read').disabled=!unread;
+ const unsupported=typeof Notification==='undefined'||!window.isSecureContext;desktop.disabled=unsupported||!repositories.some(r=>r!=='demo/spectral')||Notification.permission==='denied';desktop.textContent=unsupported?'Desktop alerts unavailable in this browser':Notification.permission==='denied'?'Desktop alerts blocked by browser':desktopsOn()?'Disable desktop alerts':'Enable desktop alerts';
+ msg.textContent=!events.length?'No new activity yet.':'';msg.hidden=!!events.length;list.replaceChildren();
+ for(const e of events){const li=el('li',e.id>readCursor(e.repo,'read')?'unread':'');const title=e.kind==='issue'?'Issue #'+e.issue+' moved to '+e.to:e.title+' · '+(e.pr?'PR #'+e.pr:'Issue #'+e.issue);li.append(el('strong','',title),el('span','hint',e.repo));const row=el('div','notification-row');row.append(el('time','hint',new Date(e.at).toLocaleString()));const job=e.job&&repoData(e.repo)?.jobs?.find(j=>j.id===e.job);if(job)row.append(btn('View job',()=>{$('notification-panel').hidePopover();workNote(job)},'quiet'));else if(e.repo!=='demo/spectral')row.append(link('Open on GitHub','https://github.com/'+e.repo+'/'+(e.pr?'pull/'+e.pr:'issues/'+e.issue)));li.append(row);list.append(li)}
 }
-function desktopAlert(event,current){
- try {
-  const n=new Notification('Spectral', {body:event.kind==='issue'?'An issue moved to a different status.':event.title+'.',tag:'spectral:'+current+':'+event.id});
-  n.onclick=()=>{window.focus();const panel=$('notification-panel');if(!panel.matches(':popover-open'))panel.showPopover();n.close();};
- }catch{} // The inbox remains usable when the OS or browser suppresses alerts.
-}
-async function pollNotifications(){
- if(!repo||notifyPending===repo)return;
- const current=repo;notifyPending=current;
- try{
-  const fresh=await req('/api/notifications',{repo:current});
-  if(repo!==current)return;
-  notifyRepo=current;notifyFeed=fresh;notifyError=false;
-  const max=fresh.events.at(-1)?.id;
-  if(max!==undefined&&current!=='demo/spectral'){
-   const raw=readLocal(notifyKey(current,'delivered'));
-   const previous=Number(raw)||0;
-   // Claim delivery before notifying, so another open tab sees the new cursor.
-   if(raw===null||max>previous){
-    writeLocal(notifyKey(current,'delivered'),max);
-    if(raw!==null&&desktopsOn())for(const e of fresh.events.filter(e=>e.id>previous))desktopAlert(e,current);
-   }
-  }
- }catch{if(repo===current)notifyError=true;}
- finally{if(notifyPending===current)notifyPending=null;if(repo===current)drawNotifications();}
-}
+function desktopAlert(event,current){try{const n=new Notification('Spectral',{body:event.kind==='issue'?'An issue moved to a different status.':event.title+'.',tag:'spectral:'+current+':'+event.id});n.onclick=()=>{window.focus();const panel=$('notification-panel');if(!panel.matches(':popover-open'))panel.showPopover();n.close()}}catch{}}
+async function pollNotifications(){await Promise.all(repositories.map(async current=>{if(notifyPending.has(current))return;notifyPending.add(current);try{const fresh=await req('/api/notifications',{repo:current});if(!repositories.includes(current))return;feeds.set(current,fresh);const max=fresh.events.at(-1)?.id;if(max!==undefined&&current!=='demo/spectral'){const raw=readLocal(notifyKey(current,'delivered')),previous=Number(raw)||0;if(raw===null||max>previous){writeLocal(notifyKey(current,'delivered'),max);if(raw!==null&&desktopsOn())for(const e of fresh.events.filter(e=>e.id>previous))desktopAlert(e,current)}}}catch{}finally{notifyPending.delete(current)}}));drawNotifications()}
 $('notifications').addEventListener('click',()=>{drawNotifications();void pollNotifications()});
-$('notifications-read').addEventListener('click',()=>{
- if(notifyRepo===repo)writeLocal(notifyKey(repo,'read'),notifyFeed.events.at(-1)?.id||0);
- drawNotifications();
-});
-$('notifications-desktop').addEventListener('click',async()=>{
- if(desktopsOn())writeLocal(notifySettings,'off');
- else if(typeof Notification!=='undefined'){
-  try{if(await Notification.requestPermission()==='granted')writeLocal(notifySettings,'on');}catch{}
- }
- drawNotifications();
-});
-window.addEventListener('storage',e=>{if(e.key?.startsWith('spectral:'))drawNotifications()});
-window.addEventListener('focus',()=>{void pollNotifications()});
-$('repos').addEventListener('submit',e=>{e.preventDefault();const next=$('repo').value.trim().toLowerCase();if(next!==repo){selectedIssues.clear();selectionMode=false;}repo=next;notifyError=false;drawNotifications();void pollNotifications();dialog.close();notice('Loading repository…');load(true).then(()=>{if(data?.repo.toLowerCase()===repo.toLowerCase())notice('')})});
-$('select-issues').addEventListener('click',()=>{selectionMode=!selectionMode;if(!selectionMode)selectedIssues.clear();draw(true)});
-$('search').addEventListener('input',()=>draw());$('refresh').addEventListener('click',()=>{notice('');load(true)});
-(async()=>{try{const c=await req('/api/config');token=c.token;reviewFeedback=c.reviewFeedback;batchWorkflows=c.batchWorkflows;repo=c.default;$('repo').value=repo;const dl=$('repo-list');const add=s=>{const o=el('option');o.value=s;dl.append(o)};add('demo/spectral');void pollNotifications();setInterval(pollNotifications,12500);await load();req('/api/repos').then(x=>x.forEach(add)).catch(()=>{});setInterval(()=>{if(!dialog.open&&(!menuOpen()||trackedPR)&&!document.hidden)load()},6500)}catch(e){notice(e.message,true)}})();
+$('notifications-read').addEventListener('click',()=>{for(const r of repositories)writeLocal(notifyKey(r,'read'),feeds.get(r)?.events.at(-1)?.id||0);drawNotifications()});
+$('notifications-desktop').addEventListener('click',async()=>{if(desktopsOn())writeLocal(notifySettings,'off');else if(typeof Notification!=='undefined'){try{if(await Notification.requestPermission()==='granted')writeLocal(notifySettings,'on')}catch{}}drawNotifications()});
+window.addEventListener('storage',e=>{if(e.key?.startsWith('spectral:'))drawNotifications()});window.addEventListener('focus',()=>{void pollNotifications()});
+$('repos').addEventListener('submit',e=>{e.preventDefault();const next=$('repo').value.trim();if(!validRepo(next)){notice('Enter owner/repository.',true);return}$('repo').value='';setRepos([...repositories,next])});
+$('search').addEventListener('input',draw);$('refresh').addEventListener('click',()=>{notice('');void load(true)});
+$('recent-merged').addEventListener('click',()=>toggleMerged($('merged-sidebar').hidden));$('close-merged').addEventListener('click',()=>toggleMerged(false));
+function selectTab(project){$('project-management').hidden=!project;$('test-monitoring').hidden=project;$('project-tab').setAttribute('aria-pressed',String(project));$('test-tab').setAttribute('aria-pressed',String(!project));if(!project)toggleMerged(false);}
+$('project-tab').addEventListener('click',()=>selectTab(true));$('test-tab').addEventListener('click',()=>selectTab(false));
+(async()=>{try{const c=await req('/api/config');token=c.token;reviewFeedback=c.reviewFeedback;let saved;try{saved=JSON.parse(readLocal('spectral:repositories'))}catch{}repositories=Array.isArray(saved)&&saved.every(validRepo)?[...new Set(saved.map(normalize))]:[normalize(c.default)];draw();const dl=$('repo-list'),add=s=>{const o=el('option');o.value=s;dl.append(o)};add('demo/spectral');void pollNotifications();setInterval(pollNotifications,12500);await load();req('/api/repos').then(x=>x.forEach(add)).catch(()=>{});setInterval(()=>{if(!dialog.open&&!menuOpen()&&!document.hidden){if([...feedbackCache.values()].some(x=>!x.pending&&Date.now()-x.at>30000))draw();void load()}},6500)}catch(e){notice(e.message,true)}})();

@@ -11,7 +11,7 @@ export const staleJobLabels=(labels,kind)=>labels.map(l=>l.name).filter(name=>tr
 
 // GitHub reports UNSTABLE when a non-passing status does not block merging.
 // Check the merge state, not the rollup of optional and required checks combined.
-const mergeAllowed=p=>!p.draft&&p.mergeable==='MERGEABLE'&&
+const mergeAllowed=p=>p?.state==='OPEN'&&!p.draft&&p.mergeable==='MERGEABLE'&&
  ['CLEAN','HAS_HOOKS','UNSTABLE'].includes(p.mergeState)&&!['REVIEW_REQUIRED','CHANGES_REQUESTED'].includes(p.review);
 
 export function prState(p){
@@ -33,7 +33,10 @@ export function issueActions(i,busy){
  if(['Todo','In progress'].includes(statusName(i))&&!i.prs.some(p=>p.state==='OPEN')&&!i.labels.some(l=>Object.values(JOBS).includes(l.name)))return ['design','implement'];
  return [];
 }
-export const jobIssues=j=>j.issues?.length?j.issues:[j.issue];
+export const canImplementIssue=(i,busy=false)=>!busy&&i?.state==='open'&&
+ ['Backlog','Todo','In progress','In review'].includes(statusName(i))&&i.blockKnown===true&&Array.isArray(i.blockers)&&!i.blockers.length&&
+ !(i.prs||[]).some(p=>p.state==='OPEN')&&!(i.labels||[]).some(l=>Object.values(JOBS).includes(l.name));
+export const jobIssues=j=>[...new Set((j.issues?.length?j.issues:[j.issue]).filter(n=>Number.isSafeInteger(n)&&n>0))];
 export const jobTouches=(j,n)=>jobIssues(j).includes(n);
 export const batchKinds=['todo','design','implement'];
 export function commonBatchActions(items,isBusy=()=>false){
@@ -58,14 +61,14 @@ export function validateEdits(entries,{baselineChanges=entries,allowEmpty=false,
 }
 
 export const canEnableAutoMerge=(p,repoAllowsAuto)=>!!repoAllowsAuto&&p?.state==='OPEN'&&
- !p.draft&&!p.auto&&!p.queued&&!p.queue&&!mergeAllowed(p);
+ !p.draft&&!p.auto&&p.queued===false&&!p.queue&&!mergeAllowed(p);
 
 // Optional failing checks and review comments do not guarantee a merge block.
 export const canEnableAutoMergeDuringRepair=(p,repoAllowsAuto,job)=>
  job?.state==='running'&&job.pr===p?.number&&includesConflicts(job.kind)&&
  p?.queued===false&&p.mergeable==='CONFLICTING'&&canEnableAutoMerge(p,repoAllowsAuto);
 
-export const canQueue=p=>!!p?.queueEnabled&&!p.queued&&!p.queue&&!p.auto&&!p.draft&&
+export const canQueue=p=>p?.queueEnabled===true&&p.queued===false&&!p.queue&&!p.auto&&!p.draft&&
  mergeAllowed(p);
 
 export function workflowCount(jobs,repo){

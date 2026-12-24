@@ -4,7 +4,7 @@ import {safeOutputPath} from './core.mjs';
 import {createCommandTracker} from './job-progress.mjs';
 import {githubTools,githubReader} from './github-read.mjs';
 const id=process.env.SPECTRAL_NOMAC_SESSION;
-const github=process.env.SPECTRAL_JOB_REPO?githubReader({repo:process.env.SPECTRAL_JOB_REPO,issue:Number(process.env.SPECTRAL_JOB_ISSUE),pull:Number(process.env.SPECTRAL_JOB_PR)||null}):null;
+const github=process.env.SPECTRAL_JOB_REPO?githubReader({repo:process.env.SPECTRAL_JOB_REPO,issue:Number(process.env.SPECTRAL_JOB_ISSUE)||null,pull:Number(process.env.SPECTRAL_JOB_PR)||null}):null;
 const checkout=/^\/tmp\/spectral-checkout(?:-[1-3])?$/.test(process.env.SPECTRAL_JOB_CHECKOUT||'')?process.env.SPECTRAL_JOB_CHECKOUT:'/tmp/spectral-checkout';
 const progress=createCommandTracker(event=>{if(process.connected)process.send(event,()=>{})});
 const str={type:'string'}, num={type:'integer'};

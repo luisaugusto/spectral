@@ -30,11 +30,11 @@ export async function publishScreenshots({repo,number,target,run,shots,commit,ca
  const files=requested.filter(name=>typeof name==='string'&&filename.test(name)).map(name=>path.resolve(run,name)).filter(isLocalPng);
  if(!files.length)return fallback;
  const revision=/^[a-f0-9]{40}$/.test(commit||'')?' for commit `'+commit+'`':'';
- const body='### Spectral Simulator screenshots\n\nCaptured with synthetic data'+revision+'.';
+ const body='### Spectral UI screenshots\n\nCaptured with synthetic data'+revision+'.';
  try{
   await cli(target,'comment',String(number),'-R',repo,'--body',body,
    ...files.flatMap(file=>['--attach',file+'#'+path.basename(file,'.png').replace(/[-_]+/g,' ')]));
-  return ' Posted '+files.length+' Simulator screenshot'+(files.length===1?'':'s')+' to GitHub.'+(files.length<requested.length?' Some captures could not be attached.':'');
+  return ' Posted '+files.length+' UI screenshot'+(files.length===1?'':'s')+' to GitHub.'+(files.length<requested.length?' Some captures could not be attached.':'');
  }catch{return fallback}
 }
 
@@ -47,8 +47,8 @@ export async function createImplementationPR({repo,target,baseRef,title,body,hea
   .map(name=>path.resolve(run,name)).filter(isLocalPng);
  const wantsVisual=visualChanged||captures.length>0;
  const missing=refreshed&&captures.length?'Screenshots were captured before the target branch update and remain in the job details.':
-  'No verified Simulator screenshots are available for this revision. See the Spectral job details.';
- const section=files.length?'Simulator screenshots from this revision, using synthetic data.'+
+  'No verified UI screenshots are available for this revision. See the Spectral job details.';
+ const section=files.length?'UI screenshots from this revision, using synthetic data.'+
   (files.length<captures.length?' Some captures could not be included; see the job details.':''):missing;
  const description=wantsVisual?body+'\n\n### Visual review\n\n'+section:body;
  const args=['pr','create','-R',repo,'--head',target,'--base',baseRef,'--title',title,'--body',description,
@@ -56,7 +56,7 @@ export async function createImplementationPR({repo,target,baseRef,title,body,hea
  try{
   const url=(await cli(...args)).trim();
   publishedPRNumber(repo,url);
-  return {url,visual:files.length?' Added Simulator screenshots to the PR description.':wantsVisual?' '+missing:''};
+  return {url,visual:files.length?' Added UI screenshots to the PR description.':wantsVisual?' '+missing:''};
  }catch(e){
   const filter=new URLSearchParams({head:repo.split('/')[0]+':'+target,base:baseRef,state:'all'});
   let matches;

@@ -18,6 +18,11 @@ test('a new implementation gets the latest completed design from the same issue 
  assert.deepEqual(findDesignReferences(implementation(),[...designs,design(6,{shots:[]})]),[]);
 });
 
+test('completed automatic design stages supply references without treating implementation PRs as designs',()=>{
+ const rows=[design(1),design(3,{kind:'implement',stage:'design',shots:['new-design.png']}),design(4,{kind:'implement',stage:'implement',shots:['unrelated.png']})];
+ assert.deepEqual(findDesignReferences(implementation(),rows),[{issue:164,designId:jobId(3),name:'new-design.png'}]);
+});
+
 test('a batched design only offers an issue the images explicitly labeled for it',()=>{
  const impl=implementation({issues:[164,173]});
  const b=design(1,{issues:[173,164],shots:['issue-164-a.png','issue-173-dialog.png','issue-164-b.png','issue-173-settings.png','unassigned.png']});

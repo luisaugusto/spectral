@@ -2,8 +2,8 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {runInNewContext as vm} from 'node:vm';
-import {JOBS,prState as pstatus,repairAction,canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,statusName,recentDone,closedIssuesUrl,jobIssues,jobTouches,issueActions,commonBatchActions} from './core.mjs';
-const runInNewContext=(src,ctx)=>vm(src,{JOBS,pstatus,repairAction,canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,statusName,recentDone,closedIssuesUrl,jobIssues,jobTouches,issueActions,commonBatchActions,...ctx});
+import {JOBS,prState as pstatus,repairAction,canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,statusName,recentDone,closedIssuesUrl,jobIssues,jobTouches,issueActions,commonBatchActions,canImplementIssue,validRepo} from './core.mjs';
+const runInNewContext=(src,ctx)=>vm(src,{JOBS,pstatus,repairAction,canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,statusName,recentDone,closedIssuesUrl,jobIssues,jobTouches,issueActions,commonBatchActions,canImplementIssue,validRepo,...ctx});
 
 const source=readFileSync(new URL('./public/board.js',import.meta.url),'utf8').replace(/^import[^\n]+\n/,'');
 function setup(){
@@ -14,7 +14,7 @@ function setup(){
   fetch:()=>new Promise(()=>{}),calls,notices,
  };
  const invoke=runInNewContext(source+`
- repo='org/project';data={repo,writable:true,jobs:[]};
+ repositories=['org/project','other/project'];boards.set('org/project',{repo:'org/project',writable:true,jobs:[],workerReady:true});boards.set('other/project',{repo:'other/project',writable:true,jobs:[],workerReady:true});
  draw=()=>{};load=async()=>{};
  notice=(msg,bad)=>notices.push({msg,bad});
  req=async (path,body)=>{
@@ -22,7 +22,7 @@ function setup(){
   if(body.kind==='fix-conflicts')throw Error('NoMac unavailable');
   return {run:{id:'new-job-'+body.issue,state:'running',issue:body.issue,pr:body.pr}};
  };
- (kind,issue,pr,feedback)=>act(kind,{number:issue},pr?{number:pr,sha:'expected'}:null,undefined,null,feedback);
+ (kind,issue,pr,feedback,r='org/project')=>act(r,kind,issue==null?null:{number:issue},pr?{number:pr,sha:'expected'}:null,undefined,feedback);
  `,context);
  return {invoke,calls,notices};
 }
@@ -37,11 +37,15 @@ test('all live workflow buttons dispatch directly and show no launch banner',asy
  assert.equal(calls[5].body.feedback,'feedback-snapshot');
  await invoke('fix-both',5,15);
  assert.equal(calls.length,jobs.length,'does not launch another repair on an active issue');
+ await invoke('fix-both',5,15,undefined,'other/project');
+ assert.equal(calls.at(-1).body.repo,'other/project','same issue number in another repository is independent');
+ await invoke('fix-comments',null,81,'feedback');
+ assert.equal(calls.at(-1).body.issue,null);assert.equal(calls.at(-1).body.pr,81);
 });
 test('merge, queue, and close actions send on the first click without confirmation',async()=>{
  const {invoke,calls}=setup();
- const actions=['merge','queue','not-planned','duplicate','disable-auto'];
- for(const kind of actions)await invoke(kind,1,['not-planned','duplicate'].includes(kind)?undefined:10);
+ const actions=['merge','queue','not-planned','duplicate','disable-auto','close-done'];
+ for(const kind of actions)await invoke(kind,1,['not-planned','duplicate','close-done'].includes(kind)?undefined:10);
  assert.deepEqual(calls.map(c=>c.body.kind),actions);
  assert.equal(calls[0].body.sha,'expected');
  assert.doesNotMatch(source,/confirmInline|Confirm discard/);
@@ -66,7 +70,7 @@ test('desktop alerts are opt-in, generic and not repeated by the next poll',asyn
   events:[{id:1,kind:'issue',to:'Sensitive title'}],
  };
  const app=runInNewContext(source+`
- repo='org/project';drawNotifications=()=>{};
+ repositories=['org/project'];drawNotifications=()=>{};
  req=async()=>({events,issueSync:true,supported:true});
  ({pollNotifications,enable:()=>writeLocal(notifySettings,'on')});
  `,context);
@@ -108,7 +112,7 @@ test('toasts dismiss or expire without hiding errors on a timer',()=>{
 });
 
 
-test('Done is capped at ten by update timestamp, not issue number or input order',()=>{
+test('Legacy closed issue helper is capped at ten by update timestamp, not issue number or input order',()=>{
  const oldest={number:999,state:'closed',updatedAt:'2025-01-01'};
  const closed=Array.from({length:12},(_,i)=>({number:100-i,state:'closed',updatedAt:'2026-12-'+String(i+1).padStart(2,'0')}));
  const open={number:1500,state:'open',updatedAt:'2026-12-30'};
@@ -118,4 +122,16 @@ test('Done is capped at ten by update timestamp, not issue number or input order
  assert.equal(url.searchParams.get('q'),'is:issue is:closed sort:updated-desc');
  assert.equal(closedIssuesUrl('demo/spectral'),null);
  assert.doesNotMatch(readFileSync(new URL('./public/index.html',import.meta.url),'utf8'),/Include closed|id="closed"/);
+});
+
+test('combined projection separates issues, open PRs, queue, and blocked issue visibility',()=>{
+ const stub={addEventListener(){}};
+ const rows=runInNewContext(source+`
+ repositories=['org/a','org/b'];
+ const issue=(number,opts={})=>({number,title:'Shared title',state:'open',status:{name:'Backlog'},type:'Task',labels:[],blockers:[],prs:[],...opts});
+ const pull=(number,opts={})=>({number,title:'Proposed change',state:'OPEN',linkedIssues:[],...opts});
+ boards.set('org/a',{issues:[issue(1),issue(2,{blockers:[{number:1}]}),issue(3,{prs:[pull(100)]}),issue(4,{status:{name:'In progress'}})],pullRequests:[pull(100),pull(101,{queued:true})],jobs:[]});
+ boards.set('org/b',{issues:[issue(1)],pullRequests:[pull(100)],jobs:[]});
+ const a=visibleRows('');showBlocked=true;const b=visibleRows('');({a:a.result.map(x=>x.map(row=>row.r+':'+(row.i||row.p).number)),blocked:a.blocked.length,b:b.result.map(x=>x.length)});`,{document:{getElementById:()=>stub},window:{addEventListener(){}},fetch:()=>new Promise(()=>{})});
+ assert.deepEqual(JSON.parse(JSON.stringify(rows)),{a:[['org/a:1','org/b:1'],['org/a:4'],['org/a:100','org/b:100'],['org/a:101']],blocked:1,b:[3,1,2,1]});
 });

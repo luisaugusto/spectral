@@ -3,8 +3,8 @@ import {readFileSync,mkdirSync,writeFileSync,renameSync,existsSync,statSync} fro
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
-import {api,pages,gh,board,pr,status,comment,label,deps,disableAutoMerge,enableAutoMergeOnly} from './github.mjs';
-import {JOBS,validRepo,issueActions,statusName,prState,staleJobLabels,canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,workflowCount,includesFeedback,repairAction,jobIssues,jobTouches,batchKinds,batchIssueNumbers,commonBatchActions} from './core.mjs';
+import {api,pages,gh,board,pr,status,comment,label,deps,disableAutoMerge,enableAutoMergeOnly,closeCompletedIssue} from './github.mjs';
+import {JOBS,validRepo,issueActions,canImplementIssue,statusName,prState,staleJobLabels,canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,workflowCount,includesFeedback,repairAction,jobIssues,jobTouches,batchKinds,batchIssueNumbers,commonBatchActions} from './core.mjs';
 import {loadFeedback,feedbackDigest} from './review-feedback.mjs';
 import {sample} from './demo.mjs';
 import {publishScreenshots} from './screenshot-delivery.mjs';
@@ -16,19 +16,21 @@ import {NOMAC_LIMITS} from './nomac.mjs';
 import {recordJobNotification,observeIssueStatuses} from './notifications.mjs';
 const root=path.dirname(fileURLToPath(import.meta.url)), dir=path.resolve(process.env.SPECTRAL_DATA||path.join(root,'.spectral'));
 mkdirSync(dir,{recursive:true,mode:0o700});
-const file=path.join(dir,'state.json'), live=new Set((process.env.SPECTRAL_LIVE_REPOS||'').toLowerCase().split(',').map(x=>x.trim()).filter(validRepo));
+const file=path.join(dir,'state.json'), liveSetting=process.env.SPECTRAL_LIVE_REPOS, allWritable=liveSetting===undefined||liveSetting.trim()==='*',live=new Set((liveSetting||'').toLowerCase().split(',').map(x=>x.trim()).filter(validRepo));
 let db=existsSync(file)?JSON.parse(readFileSync(file,'utf8')):{demo:sample(),jobs:[]};
 const token=randomUUID(); const cached=new Map(), active=new Map(), gates=new Set();
 function save(){writeFileSync(file+'.tmp',JSON.stringify(db),{mode:0o600});renameSync(file+'.tmp',file)}
 const demoID='demo/spectral', isDemo=r=>r===demoID;
+function preferences(){try{return JSON.parse(readFileSync(path.join(dir,'preferences.json'),'utf8'))}catch(e){if(e.code!=='ENOENT'&&!(e instanceof SyntaxError))throw e;return {}}}
 function defaultRepo(){
  try{
- const preferred=JSON.parse(readFileSync(path.join(dir,'preferences.json'),'utf8')).defaultRepository;
+ const preferred=preferences().defaultRepository;
  if(validRepo(preferred))return preferred;
  }catch(e){if(e.code!=='ENOENT'&&!(e instanceof SyntaxError))throw e}
  return live.values().next().value||demoID;
 }
-const isLive=r=>live.has(r.toLowerCase());
+const isLive=r=>validRepo(r)&&(allWritable||live.has(r.toLowerCase()));
+const hasWrite=async r=>{if(!isLive(r))return false;try{const meta=await api(`repos/${r}`);return meta?.permissions?.push===true&&meta.archived!==true&&meta.disabled!==true}catch{return false}};
 const sameRepo=(a,b)=>a.toLowerCase()===b.toLowerCase();
 const busy=(r,n,p)=>db.jobs.some(j=>sameRepo(j.repo,r)&&(['running','publishing','queued'].includes(j.state)||j.session||active.has(j.id))&&(jobTouches(j,n)||(p&&j.pr===p)));
 const safeFailure=e=>redactGitHubText(String(e?.message||e)).replace(/(?:https:\/\/[^\s]+\?[^\s]+|(?:nmk_|gh[pousr]_)[A-Za-z0-9_]+|\bses_[A-Za-z0-9_-]{6,}\b)/g,'[redacted]').trim();
@@ -60,14 +62,14 @@ function jobDetail(j){
 function publicProgress(j){
  const p=j.progress||{}, command=p.command;
  let patchSavedAt=null;
- if(!['design'].includes(j.kind)){
+ if(j.kind!=='design'&&j.stage!=='design'){
   try{
    const patch=statSync(path.join(dir,'runs',j.id,'changes.patch'));
    if(patch.isFile())patchSavedAt=p.patchSavedAt||patch.mtime.toISOString();
   }catch{}
  }
  return {
-  state:j.state,phase:j.phase??null,kind:j.kind,
+  state:j.state,phase:j.phase??null,kind:j.kind,stage:j.stage??null,runner:j.runner??'nomac',
   step:fail(j.state==='running'||j.state==='publishing'?j.note:j.state==='needs-review'?'Ready for review':j.state==='complete'?'Completed':j.state==='failed'?'Failed':j.state==='canceled'?'Canceled':j.state),
   stepSince:j.stepSince||j.started||null,
   command:command?{label:command.label,state:command.state,startedAt:command.startedAt,finishedAt:command.finishedAt??null}:null,
@@ -75,7 +77,14 @@ function publicProgress(j){
  };
 }
 async function getBoard(repo,closed,force=false){
- if(isDemo(repo))return db.demo;
+ if(isDemo(repo)){
+ // Legacy demo files stored PRs under issue cards; derive the new board without losing them.
+ const b=db.demo, prs=new Map();
+ for(const p of b.standalonePullRequests||[])prs.set(p.number,{p,linkedIssues:[]});
+ for(const i of b.issues)for(const p of i.prs){if(!prs.has(p.number))prs.set(p.number,{p,linkedIssues:[]});prs.get(p.number).linkedIssues.push({repo,number:i.number,title:i.title,url:i.url})}
+ for(const {p,linkedIssues} of prs.values()){p.repo=repo;p.linkedIssues=linkedIssues}
+ return {...b,pullRequests:[...prs.values()].map(v=>v.p).filter(p=>p.state==='OPEN'),mergedPullRequests:[...prs.values()].map(v=>v.p).filter(p=>p.state==='MERGED').sort((a,b)=>(Date.parse(b.mergedAt)||0)-(Date.parse(a.mergedAt)||0)).slice(0,10)};
+ }
  const k=repo+':'+closed;
  if(force||!cached.has(k)||Date.now()-cached.get(k).time>22000){
  const v={time:Date.now(),promise:board(repo,closed)};cached.set(k,v);
@@ -101,10 +110,10 @@ async function refreshIssueNotifications(repo){
  return entry.promise;
 }
 const flush=repo=>{for(const k of cached.keys())if(k.startsWith(repo+':'))cached.delete(k)};
-const describeJob=({issue,issues,pr,kind,state,id,note,shots,started,phase})=>({issue,issues,pr,kind,state,id,note:fail(note),shots,started,phase});
+const describeJob=({issue,issues,pr,kind,state,id,note,shots,started,phase,runner,stage})=>({issue,issues,pr,kind,state,id,note:fail(note),shots,started,phase,runner,stage});
 function decorate(b){
  const jobs=db.jobs.filter(j=>sameRepo(j.repo,b.repo));
- return {...b,runningWorkflows:workflowCount(db.jobs,b.repo),supportsDisableAutoMerge:true,writable:isDemo(b.repo)||isLive(b.repo),workerReady:isDemo(b.repo)||!!nomacKey(),
+ return {...b,runningWorkflows:workflowCount(db.jobs,b.repo),supportsDisableAutoMerge:true,writable:isDemo(b.repo)||(isLive(b.repo)&&b.canWrite===true),workerReady:isDemo(b.repo)||!!nomacKey(),
   jobs:jobs.filter((j,n)=>n>=jobs.length-40||j.state==='needs-review'||active.has(j.id)).map(describeJob)};
 }
 async function markBatchInReview(j){
@@ -126,13 +135,14 @@ async function finish(j,ctx,controller){
  for(const item of items){const labels=stale(item);item.labels=item.labels.filter(l=>!labels.includes(l.name));}
  save();
  await new Promise((ok,bad)=>{const t=setTimeout(ok,2200);controller.signal.addEventListener('abort',()=>{clearTimeout(t);bad(Error('Canceled'))},{once:true})});
- const i=db.demo.issues.find(i=>i.number===j.issue),p=i.prs.find(p=>p.number===j.pr);
- if(j.kind==='design'){
+ const i=db.demo.issues.find(i=>i.number===j.issue),p=ctx.pr;
+ if(j.kind==='design'||(j.kind==='implement'&&!j.issues&&i?.labels.some(l=>l.name.toLowerCase()==='ui')&&!i.labels.some(l=>l.name.toLowerCase()==='design ready'))){
+  if(j.kind==='implement')j.stage='design';
   for(const item of items){item.labels=item.labels.filter(l=>l.name!=='design ready');item.labels.push({name:'design ready',color:'2D9E87'});}
   result={note:numbers.length>1?'Design proposals ready for '+numbers.map(n=>'#'+n).join(', ')+'.':'Design ready. Suggested approach: show the most recent activity first; group older entries by day.'};
  }else if(j.kind==='implement'){
   const next=numbers.length===1?100+j.issue:Math.max(100,...db.demo.issues.flatMap(x=>x.prs.map(v=>v.number)))+1;
-  const shared={number:next,title:numbers.length===1?'Implement '+i.title:'Implement '+numbers.map(n=>'#'+n).join(', '),state:'OPEN',mergeable:'MERGEABLE',mergeState:'BLOCKED',rollup:'PENDING'};
+  const shared={number:next,title:numbers.length===1?'Implement '+i.title:'Implement '+numbers.map(n=>'#'+n).join(', '),state:'OPEN',queued:false,sha:'example',mergeable:'MERGEABLE',mergeState:'BLOCKED',rollup:'PENDING'};
   for(const item of items){item.status.name='In review';item.prs.push(shared);}
  }else if(p){p.mergeable='MERGEABLE';p.mergeState='BLOCKED';p.rollup='PENDING';if(includesFeedback(j.kind))p.feedbackCount=0}
  }else{
@@ -148,7 +158,7 @@ async function finish(j,ctx,controller){
   const p=j.progress??={};if(updateJobProgress(p,detail))save();
  },designReferences);
  if(result.opened&&numbers.length>1)result.note+=await markBatchInReview(j);
- if(j.kind==='design'){
+ if(j.kind==='design'||result.stage==='design'){
   controller.signal.throwIfAborted();
   const reports=result.designs||[{issue:j.issue,body:result.comment}];
   const sent=[], missed=[];
@@ -162,6 +172,7 @@ async function finish(j,ctx,controller){
    }catch{missed.push(proposal.issue)}
   }
   if(missed.length)throw Error('Design delivery incomplete. Comments posted on '+(sent.map(n=>'#'+n).join(', ')||'no issues')+'; could not finish '+missed.map(n=>'#'+n).join(', ')+'.');
+  j.stage='design';
  }
  }
  j.shots=result?.shots||[];j.state=result?.review?'needs-review':'complete';if(result?.review)j.review=result.review;j.note=result?.note||'Complete. GitHub checks may still be running.';
@@ -170,7 +181,7 @@ async function finish(j,ctx,controller){
  if(demo){if(j.state==='failed')for(const n of jobIssues(j)){const i=db.demo.issues.find(i=>i.number===n);if(!i.labels.some(l=>l.name==='Automation Error'))i.labels.push({name:'Automation Error',color:'D85D68'});}}
  else if(j.state==='failed'){
  const body='### Spectral: '+j.kind+' did not complete\n\n'+j.note+'\n\nOpen the issue in Spectral to review the run and retry. Run ID: `'+j.id+'`.';
- const outcomes=await Promise.allSettled(jobIssues(j).flatMap(n=>[label(j.repo,n,'Automation Error',true),comment(j.repo,n,body)]));
+ const outcomes=await Promise.allSettled(jobIssues(j).length?jobIssues(j).flatMap(n=>[label(j.repo,n,'Automation Error',true),comment(j.repo,n,body)]):j.pr?[comment(j.repo,j.pr,body)]:[]);
  if(outcomes.some(x=>x.status==='rejected'))j.note+=' GitHub error reporting also failed.';
  }
  }finally{
@@ -186,25 +197,25 @@ async function finish(j,ctx,controller){
 }
 async function action(x){
  let {repo,issue:n,kind,pr:pnum,sha,duplicate}=x;
- if(!validRepo(repo)||!Number.isSafeInteger(n)||n<1)throw Error('Choose an issue.');
+ if(!validRepo(repo)||(pnum!==undefined&&(!Number.isSafeInteger(pnum)||pnum<1))||(!pnum&&(!Number.isSafeInteger(n)||n<1))||(n!=null&&(!Number.isSafeInteger(n)||n<1)))throw Error('Choose an issue or pull request.');
  repo=repo.toLowerCase();
- if(!isDemo(repo)&&!isLive(repo))throw Error('This repository is read-only. Enable it explicitly before making changes.');
- const gate=repo+':'+n,pg=repo+':pr:'+pnum;
+ if(!isDemo(repo)&&!await hasWrite(repo))throw Error('This repository is read-only or GitHub did not confirm write access.');
+ const gate=n!=null?repo+':'+n:repo+':pr-only:'+pnum,pg=repo+':pr:'+pnum;
  if(gates.has(gate)||(pnum&&gates.has(pg)))throw Error('Another action is already being checked.');
  gates.add(gate);if(pnum)gates.add(pg);
  try{
  const demo=isDemo(repo); if(demo)await refreshIssueNotifications(repo); const b=await getBoard(repo,false,!demo);
- const i=b.issues.find(i=>i.number===n);
- if(!i||i.state==='closed')throw Error('Issue is no longer open.');
- const working=busy(repo,n,pnum);
- if(kind!=='disable-auto'&&kind!=='ready'&&working)throw Error('A job is already running on this issue or PR.');
- const p=i.prs.find(p=>p.number===pnum&&p.state==='OPEN');
+ const i=n==null?null:b.issues.find(i=>i.number===n&&i.state==='open');
+ if(!pnum&&!i)throw Error('Issue is no longer open.');
+ const p=pnum?b.pullRequests.find(p=>p.number===pnum&&p.state==='OPEN'):null;
+ if(pnum&&(!p||(n!=null&&(!i||!p.linkedIssues.some(row=>row.number===n&&sameRepo(row.repo,repo))))))throw Error('Pull request is no longer open or the issue link changed.');
  let actual=p;
- if(p&&!demo){
- if(new URL(p.url).pathname.toLowerCase().split('/pull/')[0]!=='/'+repo.toLowerCase())throw Error('Open cross-repository pull requests on GitHub.');
- actual=await pr(repo,pnum);if(actual.state!=='OPEN'||!sha||actual.sha!==sha)throw Error('This PR changed. Refresh and try again.');
- }
- if(pnum&&(!actual||actual.queued||actual.queue))throw Error('Queued or unlinked pull requests cannot be changed here.');
+ if(p&&!demo){actual=await pr(repo,pnum);if(actual.state!=='OPEN'||!sha||actual.sha!==sha)throw Error('This PR changed. Refresh and try again.');}
+ if(pnum&&(!actual||actual.queued!==false||actual.queue))throw Error('Queued pull requests or PRs with unverified queue state cannot be changed here.');
+ if(pnum&&['todo','design','implement','close-done','not-planned','duplicate'].includes(kind))throw Error('Choose an issue action on an issue card.');
+ const related=(p?.linkedIssues||[]).filter(row=>sameRepo(row.repo,repo));
+ const working=busy(repo,n,pnum)||related.some(row=>busy(repo,row.number,pnum));
+ if(kind!=='disable-auto'&&kind!=='ready'&&working)throw Error('A job is already running on this issue or PR.');
  const repair=working&&kind==='ready'?db.jobs.find(j=>sameRepo(j.repo,repo)&&j.pr===pnum&&j.state==='running'):null;
  if(kind==='ready'&&working&&!canEnableAutoMergeDuringRepair(actual,b.auto,repair))
   throw Error('A job is already running. Auto-merge is only available during this repair while GitHub confirms a merge conflict.');
@@ -212,14 +223,15 @@ async function action(x){
  if(kind==='todo'){
  if(statusName(i)!=='Backlog'||(demo?i.blockers:await deps(repo,n)).length)throw Error('Resolve blocking issues first.');
  if(demo)i.status.name='Todo';else if((await status(repo,n,'Todo')).status?.name!=='Todo')throw Error('GitHub did not accept the Todo status.');
- }else if(kind==='not-planned'||kind==='duplicate'){
+ }else if(kind==='not-planned'||kind==='duplicate'||kind==='close-done'){
  if(kind==='duplicate'&&(!Number.isSafeInteger(duplicate)||duplicate<1||duplicate===n))throw Error('Enter the original issue number.');
- if(demo){i.state='closed';i.reason=kind;i.updatedAt=new Date().toISOString()}
+ if(demo){i.state='closed';i.reason=kind==='close-done'?'completed':kind;i.updatedAt=new Date().toISOString()}
  else if(kind==='duplicate'){
  const a=await api(`repos/${repo}/issues/${n}`),d=await api(`repos/${repo}/issues/${duplicate}`);
  if(d.pull_request)throw Error('Choose an original issue, not a pull request.');
  await gh('issue','close',String(n),'-R',repo,'--duplicate-of',String(duplicate));
- }else await gh('issue','close',String(n),'-R',repo,'--reason','not planned');
+ }else if(kind==='close-done'){const current=await api(`repos/${repo}/issues/${n}`);if(current.state!=='open'||current.pull_request)throw Error('Issue is no longer open.');await closeCompletedIssue(repo,n);}
+ else await gh('issue','close',String(n),'-R',repo,'--reason','not planned');
  }else if(kind==='disable-auto'){
  if(!actual||!actual.auto)throw Error('Auto-merge is not enabled on this PR.');
  if(demo)actual.auto=false;else await disableAutoMerge(actual.id);
@@ -229,7 +241,7 @@ async function action(x){
  if(kind==='merge'&&(!s.merge||actual.queueEnabled))throw Error('GitHub is not ready to merge this PR directly.');
  if(kind==='ready'&&!canEnableAutoMerge(actual,b.auto))throw Error('Auto-merge is not available right now.');
  if(kind==='queue'&&!canQueue(actual))throw Error('The PR is not eligible for manual queueing. Required checks or other branch rules may still be blocking it, or auto-merge may be enabled.');
- if(demo){if(kind==='merge'){for(const item of b.issues.filter(row=>row.prs.some(p=>p.number===pnum))){item.prs.find(p=>p.number===pnum).state='MERGED';if(!item.prs.some(p=>p.state==='OPEN')){item.state='closed';item.updatedAt=new Date().toISOString()}}}else if(kind==='queue'){actual.queued=true;actual.queue={state:'QUEUED'}}else actual.auto=true}
+ if(demo){if(kind==='merge'){actual.state='MERGED';actual.mergedAt=new Date().toISOString();for(const item of b.issues.filter(row=>row.prs.some(p=>p.number===pnum))){item.prs.find(p=>p.number===pnum).state='MERGED';if(!item.prs.some(p=>p.state==='OPEN')){item.state='closed';item.updatedAt=new Date().toISOString()}}}else if(kind==='queue'){actual.queued=true;actual.queue={state:'QUEUED'}}else actual.auto=true}
  else{
  const meta=actual.queueEnabled?null:await api(`repos/${repo}`);
  const method=actual.queueEnabled?null:meta.allow_squash_merge?'SQUASH':meta.allow_merge_commit?'MERGE':'REBASE';
@@ -241,7 +253,7 @@ async function action(x){
  }
  }
  }else if(Object.hasOwn(JOBS,kind)){
- if(db.jobs.some(j=>sameRepo(j.repo,repo)&&j.state==='needs-review'&&(jobTouches(j,n)||(pnum&&j.pr===pnum))))throw Error('Review or discard the saved changes before starting another job.');
+ if(db.jobs.some(j=>sameRepo(j.repo,repo)&&j.state==='needs-review'&&(jobTouches(j,n)||(pnum&&j.pr===pnum)||related.some(row=>jobTouches(j,row.number)))))throw Error('Review or discard the saved changes before starting another job.');
  let feedback=[];
  if(kind.startsWith('fix-')){
   if(!actual||actual.draft||(!demo&&(actual.queued!==false||actual.headRepo?.toLowerCase()!==repo.toLowerCase())))throw Error('That repair is not available for this PR.');
@@ -252,9 +264,12 @@ async function action(x){
   const count=includesFeedback(kind)?(demo?actual.feedbackCount:feedback.length):0;
   if(repairAction(actual,count)!==kind)throw Error('The PR status changed. Reopen the PR menu and try again.');
  }
- if(!kind.startsWith('fix-')&&!issueActions(i,false).includes(kind))throw Error('That issue action is no longer available.');
+ if(!kind.startsWith('fix-')&&!(kind==='implement'?canImplementIssue(i,false):issueActions(i,false).includes(kind)))throw Error('That issue action is no longer available.');
+ if(!pnum&&!demo&&(await deps(repo,n)).length)throw Error('Resolve blocking issues first.');
+ if(x.runner!=null&&x.runner!=='nomac')throw Error('Spectral supports NoMac sessions only.');
  if(!demo&&!nomacKey())throw Error('Connect NoMac before starting a real job. See setup in the README.');
- const j={repo,issue:n,pr:pnum,kind,id:randomUUID(),state:'running',started:new Date().toISOString(),note:'Starting…'};
+ const runner='nomac';
+ const j={repo,issue:n??null,pr:pnum,kind,runner,id:randomUUID(),state:'running',started:new Date().toISOString(),note:'Starting…'};
  const controller=new AbortController();db.jobs.push(j);save();active.set(j.id,controller);
  if(demo&&!pnum){i.status.name='In progress';observeIssueStatuses(notificationFeed(repo),db.demo.issues);save();}
  void finish(j,{board:b,pr:actual,feedback},controller);
@@ -268,7 +283,7 @@ async function batchAction({repo,issues,kind}){
  if(!validRepo(repo)||!batchKinds.includes(kind))throw Error('Choose a repository and a shared issue action.');
  repo=repo.toLowerCase();
  const demo=isDemo(repo);
- if(!demo&&!isLive(repo))throw Error('This repository is read-only.');
+ if(!demo&&!await hasWrite(repo))throw Error('This repository is read-only or GitHub did not confirm write access.');
  const numbers=batchIssueNumbers(issues),keys=numbers.map(n=>repo+':'+n);
  if(keys.some(k=>gates.has(k)))throw Error('Another action is already being checked for one of these issues.');
  keys.forEach(k=>gates.add(k));
@@ -305,13 +320,13 @@ async function batchAction({repo,issues,kind}){
 }
 async function reviewAction({id,choice,digest}){
  const j=db.jobs.find(x=>x.id===id);
- if(!j||!isLive(j.repo)||j.state!=='needs-review'||!j.review||j.session||active.has(id))
+ if(!j||!await hasWrite(j.repo)||j.state!=='needs-review'||!j.review||j.session||active.has(id))
   throw Error('No saved review is available, or the NoMac session has not stopped.');
  if(choice==='show')return readReview(j,dir);
  if(!['approve','discard'].includes(choice))throw Error('Choose a review action.');
  const workRepo=j.repo.toLowerCase();
  const keys=[...jobIssues(j).map(n=>workRepo+':'+n),...(j.pr?[workRepo+':pr:'+j.pr]:[])];
- if(keys.some(k=>gates.has(k))||jobIssues(j).some(n=>busy(j.repo,n,j.pr)))throw Error('Another action is active for this issue or PR.');
+ if(keys.some(k=>gates.has(k))||busy(j.repo,null,j.pr)||jobIssues(j).some(n=>busy(j.repo,n,j.pr)))throw Error('Another action is active for this issue or PR.');
  if(choice==='discard'){j.state='discarded';j.note='Saved changes discarded. Nothing was pushed.';delete j.review;save();return {ok:true,note:j.note}}
  if(typeof digest!=='string'||digest!==j.review.digest)throw Error('Open the saved diff before approving.');
  for(const k of keys)gates.add(k);
@@ -341,15 +356,15 @@ const listener=http.createServer(async(req,res)=>{
  if(req.method==='POST'&&(req.headers.origin!=='http://'+host+':'+port||req.headers['x-spectral-token']!==token||req.headers['content-type']!=='application/json'))return out(403,{error:'Only this local Spectral tab can make changes.'});
  if(req.method==='GET'&&u.pathname==='/core.mjs'){res.writeHead(200,{...headers,'Content-Type':'text/javascript'});res.end(readFileSync(path.join(root,'core.mjs')));return}
  if(req.method==='GET'&&assets[u.pathname]){const [f,m]=assets[u.pathname];res.writeHead(200,{...headers,'Content-Type':m});res.end(readFileSync(path.join(root,'public',f)));return}
- if(req.method==='GET'&&u.pathname==='/api/config')return out(200,{token,default:defaultRepo(),nomacLimits:NOMAC_LIMITS,nomacQueueSeconds:NOMAC_QUEUE_SECONDS,jobProgress:true,reviewFeedback:true,commentReceipts:true,batchWorkflows:true});
+ if(req.method==='GET'&&u.pathname==='/api/config')return out(200,{token,default:defaultRepo(),nomacLimits:NOMAC_LIMITS,nomacQueueSeconds:NOMAC_QUEUE_SECONDS,jobProgress:true,reviewFeedback:true,commentReceipts:true,batchWorkflows:false});
  if(req.method==='GET'&&u.pathname==='/api/repos'){
  const names=await pages('user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member');return out(200,names.map(r=>r.full_name).filter(validRepo))}
  if(req.method==='POST'&&u.pathname==='/api/pr-feedback'){
  const input=await body(req),repo=typeof input.repo==='string'?input.repo.toLowerCase():'';
- if(!validRepo(repo)||!Number.isSafeInteger(input.pr)||input.pr<1||!Number.isSafeInteger(input.issue)||input.issue<1)throw Error('Choose a linked PR.');
- if(!isDemo(repo)&&!isLive(repo))return out(200,{count:0});
+ if(!validRepo(repo)||!Number.isSafeInteger(input.pr)||input.pr<1||(input.issue!=null&&(!Number.isSafeInteger(input.issue)||input.issue<1)))throw Error('Choose a pull request.');
+ if(!isDemo(repo)&&!await hasWrite(repo))return out(200,{count:0});
  const b=await getBoard(repo,false);
- const p=b.issues.find(i=>i.number===input.issue&&i.state==='open')?.prs.find(p=>p.number===input.pr&&p.state==='OPEN');
+ const p=b.pullRequests.find(p=>p.number===input.pr&&p.state==='OPEN'&&(input.issue==null||p.linkedIssues.some(row=>sameRepo(row.repo,repo)&&row.number===input.issue)));
  if(!p||p.draft||p.queued||p.queue)return out(200,{count:0});
  if(isDemo(repo))return out(200,{count:p.feedbackCount||0});
  if(p.headRepo?.toLowerCase()!==repo||new URL(p.url).pathname.toLowerCase().split('/pull/')[0]!=='/'+repo)return out(200,{count:0});
@@ -360,7 +375,7 @@ const listener=http.createServer(async(req,res)=>{
  const input=await body(req),repo=typeof input.repo==='string'?input.repo.toLowerCase():'';
  if(!validRepo(repo))throw Error('Enter owner/repository.');
  // Notification tracking is limited to the selected local demo or enabled live repositories.
- if(!isDemo(repo)&&!isLive(repo))return out(200,{events:[],supported:false,issueSync:true});
+ if(!isDemo(repo)&&!await hasWrite(repo))return out(200,{events:[],supported:false,issueSync:true});
  const issueSync=(await refreshIssueNotifications(repo))!==false;
  return out(200,{events:notificationFeed(repo).events,supported:true,issueSync});
  }
@@ -369,13 +384,13 @@ const listener=http.createServer(async(req,res)=>{
  return out(200,decorate(await getBoard(repo.toLowerCase(),u.searchParams.get('closed')!=='0',u.searchParams.get('fresh')==='1')))}
  if(req.method==='GET'&&/^\/artifact\/[0-9a-f-]{36}\/[a-zA-Z0-9_-]+\.(png|jpg)$/.test(u.pathname)){
  const [, ,id,f]=u.pathname.split('/');const j=db.jobs.find(j=>j.id===id);
- if(!j?.shots?.includes(f))return out(404,{error:'No screenshot.'});
+ if(!j?.shots?.includes(f)||(!isDemo(j.repo)&&!await hasWrite(j.repo)))return out(404,{error:'No screenshot.'});
  res.writeHead(200,{...headers,'Content-Type':f.endsWith('.png')?'image/png':'image/jpeg'});res.end(readFileSync(path.join(dir,'runs',id,f)));return;
  }
  if(req.method==='POST'&&u.pathname==='/api/job-details'){
  const {id}=await body(req);
- const j=typeof id==='string'&&/^[0-9a-f-]{36}$/.test(id)&&db.jobs.find(j=>j.id===id&&(isDemo(j.repo)||isLive(j.repo)));
- if(!j)return out(404,{error:'No job details.'});
+ const j=typeof id==='string'&&/^[0-9a-f-]{36}$/.test(id)&&db.jobs.find(j=>j.id===id);
+ if(!j||(!isDemo(j.repo)&&!await hasWrite(j.repo)))return out(404,{error:'No job details.'});
  return out(200,{detail:jobDetail(j),progress:publicProgress(j)});
  }
  if(req.method==='POST'&&u.pathname==='/api/review')return out(200,await reviewAction(await body(req)));
@@ -393,9 +408,9 @@ async function recover(){
  const previous=j.state;
  if(j.state==='publishing'){j.state='failed';j.note='Spectral stopped during publishing. Check GitHub before trying again.';delete j.review}
  if(j.state==='running'){j.state='failed';j.note='Spectral restarted during this job. Recheck GitHub before retrying.'}
- if(!isDemo(j.repo)&&isLive(j.repo)){
+ if(!isDemo(j.repo)){
  if(j.session){try{await cleanup(j.session);j.session=null}catch{j.note+=' NoMac stop unconfirmed.'}}
- await Promise.allSettled(jobIssues(j).map(n=>label(j.repo,n,JOBS[j.kind],false)));
+ if(await hasWrite(j.repo))await Promise.allSettled(jobIssues(j).map(n=>label(j.repo,n,JOBS[j.kind],false)));
  }
  recordJobNotification(notificationFeed(j.repo),j,previous);
  save();

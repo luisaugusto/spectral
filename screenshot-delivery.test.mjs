@@ -13,14 +13,14 @@ function fixture(t){
  return {repo:'owner/repo',number:42,target:'pr',run};
 }
 
-test('attaches declared Simulator screenshots to the exact PR via GitHub CLI',async t=>{
+test('attaches declared UI screenshots to the exact PR via GitHub CLI',async t=>{
  const input=fixture(t),calls=[];
  const note=await publishScreenshots({...input,shots:['set-main.png','set-main.png'],commit:'a'.repeat(40)},async (...args)=>calls.push(args));
  assert.equal(calls.length,1);
  assert.deepEqual(calls[0].slice(0,6),['pr','comment','42','-R','owner/repo','--body']);
  assert.match(calls[0][6],/a{40}/);
  assert.deepEqual(calls[0].slice(7),['--attach',path.join(input.run,'set-main.png')+'#set main']);
- assert.match(note,/Posted 1 Simulator screenshot/);
+ assert.match(note,/Posted 1 UI screenshot/);
 });
 
 test('routes batched design screenshots only to their named issue',async t=>{

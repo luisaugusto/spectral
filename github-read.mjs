@@ -44,7 +44,11 @@ export function githubReader({repo,issue,pull},run=cmd){
   calls++;active++;
   const page='per_page=30&page='+(a.page||1);
   try{
-   if(name==='github_issue')return entry(await get('issues/'+(a.number??issue)));
+   if(name==='github_issue'){
+    const n=a.number??issue;
+    if(!Number.isSafeInteger(n)||n<1)throw Error('Specify an issue number for this PR-only job');
+    return entry(await get('issues/'+n));
+   }
    if(name==='github_pull'){
     const n=a.number??pull;if(!n)throw Error('Specify a pull request number');
     return entry(await get('pulls/'+n));
@@ -70,7 +74,7 @@ export function githubReader({repo,issue,pull},run=cmd){
    return {start,total:log.length,next:start+16000<log.length?start+16000:null,log:log.slice(start,start+16000)};
   }catch(e){
    // Do not return raw CLI errors, process environment, or command lines.
-   if(/^Could not verify|^Use the job ID|^Specify a pull/.test(e.message))throw e;
+   if(/^Could not verify|^Use the job ID|^Specify a pull|^Specify an issue/.test(e.message))throw e;
    throw Error('GitHub could not provide this data. Check the ID, permissions, or log retention.');
   }finally{active--}
  };
