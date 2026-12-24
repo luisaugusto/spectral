@@ -1,12 +1,10 @@
 // Read-only GitHub Actions test report ingestion and local, deterministic analytics.
-import {execFile} from 'node:child_process';
-import {promisify} from 'node:util';
+import {cmd} from './github.mjs';
 import {createHash,randomUUID} from 'node:crypto';
 import {inflateRawSync} from 'node:zlib';
 import {existsSync,mkdirSync,readFileSync,renameSync,writeFileSync} from 'node:fs';
 import path from 'node:path';
 
-const exec=promisify(execFile);
 const MAX_ZIP=30*1024*1024,MAX_FILE=16*1024*1024,MAX_UNPACK=64*1024*1024;
 const MAX_ENTRIES=2000,MAX_TESTS=50000,MAX_ARTIFACTS=20,MAX_RUNS=1000,MAX_REPO_CASES=500000;
 const validRepo=repo=>typeof repo==='string'&&/^[\w][\w.-]*\/[\w][\w.-]*$/.test(repo);
@@ -317,7 +315,7 @@ export function parseReportArchive(bytes,meta={}){
 // Default GitHub client: all access is read-only, authenticated by the user's
 // existing gh CLI. Bounded responses; no untrusted shell interpolation.
 async function ghRead(args,signal,binary=false){
- const {stdout}=await exec('gh',['api','--hostname','github.com','--method','GET','-H','X-GitHub-Api-Version: 2022-11-28',...args],
+ const stdout=await cmd('gh',['api','--hostname','github.com','--method','GET','-H','X-GitHub-Api-Version: 2022-11-28',...args],
   {encoding:binary?'buffer':'utf8',maxBuffer:binary?MAX_ZIP:8*1024*1024,timeout:60000,signal});
  return binary?stdout:JSON.parse(stdout);
 }

@@ -147,13 +147,52 @@ test('draft PR status shows checks without redundant visual Draft text and retai
   append(...children){this.children.push(...children)}
  }
  const stub=new Node('div'),document={getElementById:()=>stub,createElement:tag=>new Node(tag)};
- const card=runInNewContext(source+`
+ const {card,menu}=runInNewContext(source+`
  const repo='org/project';boards.set(repo,{repo,writable:true,workerReady:true,jobs:[],issues:[]});
- prCard(repo,{number:97,title:'Example draft',state:'OPEN',draft:true,queued:false,auto:false,mergeable:'MERGEABLE',mergeState:'CLEAN',rollup:'SUCCESS',linkedIssues:[]});
+ const p={number:97,title:'Example draft',state:'OPEN',draft:true,queued:false,auto:false,mergeable:'MERGEABLE',mergeState:'CLEAN',rollup:'SUCCESS',linkedIssues:[]};
+ const card=prCard(repo,p),menu=document.createElement('div');
+ showMenu=(anchor,title,render)=>render(menu);document.getElementById().matches=()=>false;
+ prMenu({},repo,p);({card,menu});
  `,{document,window:{addEventListener(){}},fetch:()=>new Promise(()=>{})});
  const walk=n=>[n,...n.children.flatMap(walk)];
  assert.equal(card.attrs['aria-label'],'Draft pull request #97');
  assert.equal(walk(card).find(n=>n.className==='card-status').textContent,'✓ Checks passed');
- assert.ok(walk(card).some(n=>n.tag==='button'&&n.textContent==='Publish draft PR'&&!n.disabled));
- assert.ok(!walk(card).some(n=>n.tag==='button'&&['Merge','Merge when Ready','Add to Merge Queue'].includes(n.textContent)));
+ assert.ok(!walk(card).some(n=>n.tag==='button'&&n.textContent==='Publish draft PR'));
+ assert.ok(walk(menu).some(n=>n.tag==='button'&&n.textContent==='Publish draft PR'&&!n.disabled));
+ assert.ok(!walk(menu).some(n=>n.tag==='button'&&['Merge','Merge when Ready','Add to Merge Queue'].includes(n.textContent)));
+});
+
+test('PR cards do not fetch feedback until the requested menu opens; loading and stale review data cannot start a repair',async()=>{
+ class Node{
+  constructor(tag){this.tag=tag;this.children=[];this.attrs={};this._text='';}
+  set textContent(value){this._text=String(value)}
+  get textContent(){return this._text+this.children.map(n=>n.textContent).join('')}
+  get childElementCount(){return this.children.length}
+  addEventListener(){}
+  setAttribute(key,value){this.attrs[key]=value}
+  append(...children){this.children.push(...children)}
+  replaceChildren(...children){this.children=children}
+  matches(){return this.open===true}
+  querySelector(){return this}
+  focus(){}
+ }
+ const stub=new Node('div'),document={getElementById:()=>stub,createElement:tag=>new Node(tag)},calls=[];
+ const app=runInNewContext(source+`
+ const repo='org/project';boards.set(repo,{repo,writable:true,workerReady:true,jobs:[],issues:[]});
+ const p=n=>({number:n,title:'PR',url:'https://github.com/org/project/pull/'+n,state:'OPEN',draft:false,queued:false,auto:false,headRepo:repo,sha:'head',mergeable:'MERGEABLE',mergeState:'BLOCKED',rollup:'FAILURE',linkedIssues:[]});
+ reviewFeedback=true;draw=()=>{};placeMenu=()=>{};
+ showMenu=(anchor,title,render)=>{menuAnchor=anchor;dropdown.open=true;render(menuHeading(title))};
+ let answer;
+ req=async (path,body)=>{calls.push({path,body});return new Promise(r=>answer=r)};
+ ({render:()=>{prCard(repo,p(1));prCard(repo,p(2));},open:n=>prMenu({},repo,p(n)),answer:x=>answer(x),menu:dropdown});
+ `,{document,window:{addEventListener(){}},fetch:()=>new Promise(()=>{}),calls});
+ app.render();app.render();assert.equal(calls.length,0);
+ app.open(2);assert.equal(calls.length,1);assert.equal(calls[0].body.pr,2);
+ assert.match(app.menu.textContent,/Loading review feedback/);
+ app.answer({count:3,digest:'old',stale:true,retryAt:Date.now()+60000,error:'Rate limited'});
+ await new Promise(r=>setImmediate(r));
+ const walk=n=>[n,...n.children.flatMap(walk)];
+ assert.match(app.menu.textContent,/3 unaddressed review items · last known/);
+ assert.ok(walk(app.menu).some(n=>n.tag==='button'&&n.textContent==='Fix Checks & Address Comments'&&n.disabled));
+ app.render();assert.equal(calls.length,1);
 });
