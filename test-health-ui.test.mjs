@@ -1,0 +1,94 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {runInNewContext} from 'node:vm';
+import {validRepo} from './core.mjs';
+
+// The browser module is routed through the production server's /core.mjs URL.
+// A minimal DOM drives the same exported controller without a browser binary
+// or external network. This is a behavior/contract check, not a visual test.
+const source=readFileSync(new URL('./public/health-dashboard.js',import.meta.url),'utf8')
+ .replace(/^import[^\n]+\n/gm,'').replace(/^export /gm,'');
+class DOMNode{
+ constructor(tag){this.tag=tag;this.children=[];this.listeners={};this.attrs={};this.hidden=false;this._text='';}
+ set textContent(v){this._text=String(v);this.children=[];}
+ get textContent(){return this._text+this.children.map(n=>n.textContent??'').join('');}
+ append(...nodes){this.children.push(...nodes)}
+ replaceChildren(...nodes){this._text='';this.children=nodes;}
+ setAttribute(k,v){this.attrs[k]=String(v)}
+ addEventListener(k,v){this.listeners[k]=v}
+ fire(k){return this.listeners[k]?.({preventDefault(){},currentTarget:this})}
+}
+const doc={createElement:t=>new DOMNode(t),createElementNS:(_ns,t)=>new DOMNode(t),createTextNode:t=>{const n=new DOMNode('#text');n.textContent=t;return n},hidden:false};
+const walk=(n,allowHidden=false)=>n.hidden&&!allowHidden?[]:[n,...n.children.flatMap(c=>walk(c,allowHidden))];
+const button=(root,name)=>walk(root).find(n=>n.tag==='button'&&n.textContent===name);
+const contains=(root,s)=>walk(root).some(n=>n.textContent.includes(s));
+const settle=()=>new Promise(resolve=>setImmediate(resolve));
+const run={repo:'example/project',runId:101,attempt:2,sha:'a'.repeat(40),branch:'gh-readonly-queue/main/x',event:'merge_group',branchScope:'queue',workflow:'PR tests',status:'completed',conclusion:'failure',startedAt:'2026-11-20T12:34:00Z',durationSeconds:2400,runnerMinutes:39,estimatedCostUsd:0.59,costBasis:'NoMac rate estimate',coveragePct:null,selectionScope:'unknown',reportStatus:'imported',environment:{xcode:'27.2',simulator:'iPhone 16 Pro'},phases:[{name:'build',durationSeconds:90,statusCode:0},{name:'UI tests',durationSeconds:2210,statusCode:65}]};
+const missing={...run,runId:100,attempt:1,conclusion:'cancelled',estimatedCostUsd:0.18,reportStatus:'missing',phases:[],reportIssue:'Artifact was not uploaded.'};
+const unhealthy={id:'Example/Slow',outcome:'Passed',durationSeconds:140,health:{status:'unhealthy',reason:'Above the comparable p95',baselineMedianSeconds:105,baselineP95Seconds:110,baselineSamples:12,deltaPct:33,estimatedRecoverableSeconds:35}};
+const healthy={id:'Example/Healthy',outcome:'Passed',durationSeconds:22,health:{status:'healthy',reason:'Within baseline',baselineMedianSeconds:25,baselineP95Seconds:31,baselineSamples:8}};
+const unknown={id:'Example/Unknown',outcome:'Skipped',durationSeconds:null,health:{status:'unknown',reason:'No matching cohort',baselineSamples:0}};
+const warnings=['Duration increased across the comparable cohort'];
+function setup(){
+ const root=new DOMNode('main'),calls=[],notices=[],timers=new Map();let nth=0,synced=false;
+ const context={validRepo,document:doc,URLSearchParams,Intl,Date,Math,setInterval:fn=>{timers.set(++nth,fn);return nth},clearInterval:n=>timers.delete(n),setTimeout:fn=>{timers.set(++nth,fn);return nth},clearTimeout:n=>timers.delete(n)};
+ const api=runInNewContext(source+'\n({initTestHealth,runLane,trendDelta,duration,currency});',context);
+ const request=async(path,payload)=>{
+  calls.push({path,payload});const url=new URL(path,'http://local.test');
+  if(url.pathname.endsWith('/summary')){
+   const main=url.searchParams.get('scope')==='main';
+   return {repo:'example/project',scope:url.searchParams.get('scope'),period:url.searchParams.get('period'),buckets:main?[]:[
+    {date:'2026-11-19',coveragePct:78,durationSeconds:1200,estimatedCostUsd:0.1},
+    {date:'2026-11-20',coveragePct:null,durationSeconds:2400,estimatedCostUsd:0.77}
+   ],latest:main?null:run,branches:[{name:run.branch,count:2,scope:'queue'}],warnings:main?[]:['Cost estimate only'],alerts:main?[]:[{id:'duration-alert',message:warnings[0],runId:101,attempt:2}],slowTests:main?[]:[{...unhealthy.health,id:unhealthy.id,latestSeconds:140}],counts:{runs:main?0:2,reports:main?0:1,costKnown:main?0:2},sync:{state:synced?'complete':'idle',watched:synced},webhook:{configured:false,pending:0,failed:0}};
+  }
+  if(url.pathname.endsWith('/runs'))return {items:url.searchParams.get('scope')==='main'?[]:url.searchParams.get('page')==='2'?[missing]:[run],page:Number(url.searchParams.get('page')),pageSize:1,total:url.searchParams.get('scope')==='main'?0:2,hasMore:url.searchParams.get('scope')==='all'&&url.searchParams.get('page')==='1'};
+  if(url.pathname.endsWith('/detail'))return url.searchParams.get('runId')==='101'?{...run,tests:[unknown,healthy,unhealthy]}:{...missing,tests:[]};
+  if(url.pathname.endsWith('/jobs'))return {jobs:[]};
+  if(url.pathname.endsWith('/sync')){synced=true;return {status:'running'}}
+  if(url.pathname.endsWith('/action'))return {job:'id-123',run:{id:'id-123',state:'running',kind:payload.kind,testId:payload.testId}};
+  throw Error('Unexpected '+path);
+ };
+ const c=api.initTestHealth({request,showJob(){},defaultRepo:'example/project',repoChoices:['example/project','example/other'],notify:(...args)=>notices.push(args),root});
+ return {api,c,root,calls,notices,timers};
+}
+test('Test Monitoring defaults to all, filters branch, distinguishes merge queue, renders missing metrics and paginates actual runs',async()=>{
+ const {c,root,calls}=setup();await c.refresh();
+ assert.ok(contains(root,'HTTPS relay'));assert.ok(calls.every(c=>!c.payload),'initial view starts no paid jobs or sync');
+ button(root,'Default branch').fire('click');await settle();assert.ok(contains(root,'No default-branch test runs'));
+ button(root,'All runs').fire('click');await settle();
+ const branchPicker=walk(root).find(n=>n.tag==='select'&&n.attrs['aria-label']==='Filter by branch');branchPicker.value=run.branch;branchPicker.fire('change');await settle();assert.ok(calls.some(c=>new URL(c.path,'http://local').searchParams.get('branch')===run.branch));
+ assert.ok(contains(root,'Merge queue'));assert.ok(contains(root,'No usable coverage report'));assert.ok(contains(root,'$0.59'));assert.ok(contains(root,'40m 0s'));assert.ok(contains(root,'Failure'));assert.ok(contains(root,'Compared')||contains(root,'comparable'));
+ button(root,'Next').fire('click');await settle();assert.ok(contains(root,'Cancelled'));assert.ok(contains(root,'$0.18'));assert.ok(contains(root,'Page 2 of 2'));
+ button(root,'Details →').fire('click');await settle();assert.ok(contains(root,'Artifact was not uploaded.'));assert.ok(contains(root,'No individual test results'));assert.equal(button(root,'Fix'),undefined);
+ button(root,'← Back to test health').fire('click');assert.ok(contains(root,'Recent workflow runs'));
+});
+test('ranked detail filters tests and submits exact run attempt, scope and case ID',async()=>{
+ const {c,root,calls}=setup();await c.refresh();
+ const investigate=button(root,'Investigate');investigate.fire('click');await settle();
+ const warningAction=calls.find(c=>c.path.endsWith('/action'));assert.equal(warningAction.payload.warningId,'duration-alert');assert.equal(warningAction.payload.scope,'all');
+ button(root,'Details →').fire('click');await settle();
+ assert.ok(contains(root,'Timing breakdown'));assert.ok(contains(root,'UI tests'));assert.ok(contains(root,'Exit 65'));assert.ok(contains(root,'Above the comparable p95'));assert.ok(contains(root,'Within baseline'));assert.ok(contains(root,'No matching cohort'));assert.ok(contains(root,'1 unhealthy'));
+ const cases=walk(root).filter(n=>n.attrs.class==='th-test-name'||n.className==='th-test-name').map(n=>n.textContent);
+ assert.deepEqual(cases.slice(-3),['Example/Slow','Example/Healthy','Example/Unknown']);
+ button(root,'Unhealthy').fire('click');assert.ok(!contains(root,'No matching cohort'));
+ button(root,'Fix').fire('click');await settle();
+ const action=calls.filter(c=>c.path.endsWith('/action')).at(-1).payload;
+ assert.equal(action.kind,'fix-test');assert.equal(action.repo,'example/project');assert.equal(action.runId,101);assert.equal(action.attempt,2);assert.equal(action.testId,'Example/Slow');assert.equal(action.period,'day');
+});
+test('sync is an explicit existing-report import; initiated background sync does not claim early completion',async()=>{
+ const {c,root,calls,notices,timers}=setup();await c.refresh();
+ button(root,'Sync reports').fire('click');await settle();
+ assert.ok(contains(root,'Report sync queued'));assert.ok(!notices.some(n=>n[0]==='Report sync complete.'));assert.equal(calls.filter(c=>c.path.endsWith('/sync')).length,1);
+ const pending=[...timers.values()];assert.equal(pending.length,1);await pending[0]();await settle();
+ assert.ok(contains(root,'Report sync complete.'));assert.ok(notices.some(n=>n[0]==='Report sync complete.'));
+});
+test('missing periods and values are not interpreted as zero or a comparison',()=>{
+ const {api}=setup(),coverage={key:'coveragePct',delta:(a,b)=>String(a-b),direction:'up'};
+ assert.equal(api.currency(null),'—');assert.equal(api.duration(null),'—');assert.equal(api.duration(0),'0s');assert.equal(api.currency(0),'$0.00');
+ assert.equal(api.trendDelta([{date:'2026-11-01',coveragePct:80},{date:'2026-11-03',coveragePct:76}],'day',coverage),null);
+ assert.equal(api.trendDelta([{date:'2026-11-02',coveragePct:80},{date:'2026-11-03',coveragePct:null}],'day',coverage),null);
+ assert.equal(api.trendDelta([{date:'2026-11-02',coveragePct:80},{date:'2026-11-03',coveragePct:76}],'day',coverage).tone,'bad');
+ assert.equal(api.runLane({branch:'main',branchScope:'queue',event:'merge_group'}),'Merge queue');assert.equal(api.runLane({branchScope:'main'}),'Default branch');
+});

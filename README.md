@@ -1,6 +1,6 @@
 # Spectral
 
-Spectral is a local-first multi-repository GitHub project board for macOS. Track issues, dependencies, pull requests, and agent jobs in one place. Pick the work you want to run; Codex runs on your Mac and works in a disposable NoMac session; Spectral brings the results back to the board. The Test Monitoring tab is reserved for future work.
+Spectral is a local-first multi-repository GitHub project board for macOS. Track issues, dependencies, pull requests, and agent jobs in one place. Pick the work you want to run; Codex runs on your Mac and works in a disposable NoMac session; Spectral brings the results back to the board. Test Monitoring imports existing GitHub Actions test reports and helps identify costly tests.
 
 
 ## What you can do
@@ -79,3 +79,9 @@ All implementation and repair sessions use NoMac, including non-iOS repositories
 ### Project board behavior
 
 Each action is scoped to the card's repository and issue or PR, not the selected repository list. GitHub is rechecked before mutation; queue entries are read-only. The issue menu supports Close as Done, Close as Not Planned and Close as Duplicate. The legacy batch endpoint remains for compatibility with prior local clients, but the board no longer exposes a batch-selection workflow.
+
+## Test Monitoring
+
+Select one repository independently of Project Management. **Sync reports** reads existing completed GitHub Actions runs and downloads supported test-report artifacts; it never starts a CI run. Watched repositories are reconciled approximately every five minutes while this local service is running, including after restarts. All runs are shown by default. Filter by exact branch or by default-branch/merge-queue lane (Tabletop Ledger runs its main test suite in the merge queue). An attempted queue merge is not proof that the commit reached the default branch.
+
+Reports are stored locally under `.spectral/test-health/` (or `SPECTRAL_DATA/test-health/`). Do not commit the data directory, private test reports, or logs. See `docs/test-health.md` for supported report formats, historical seed import, comparable cohorts, and webhook setup. Estimated compute costs and workflow elapsed time are separate; unknown cost and coverage stay unknown. The Investigate and Fix actions are explicit NoMac workflows, not automatically triggered by monitoring or webhook events.

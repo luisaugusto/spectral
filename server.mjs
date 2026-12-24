@@ -14,6 +14,9 @@ import {updateJobProgress} from './job-progress.mjs';
 import {execute,cleanup,nomacKey,readReview,approveReview,NOMAC_QUEUE_SECONDS} from './worker.mjs';
 import {NOMAC_LIMITS} from './nomac.mjs';
 import {recordJobNotification,observeIssueStatuses} from './notifications.mjs';
+import {createTestHealthStore} from './test-health.mjs';
+import {createTestHealthService,healthQuery,healthActionSnapshot} from './test-health-service.mjs';
+import {MAX_WEBHOOK_BYTES} from './test-health-webhook.mjs';
 const root=path.dirname(fileURLToPath(import.meta.url)), dir=path.resolve(process.env.SPECTRAL_DATA||path.join(root,'.spectral'));
 mkdirSync(dir,{recursive:true,mode:0o700});
 const file=path.join(dir,'state.json'), liveSetting=process.env.SPECTRAL_LIVE_REPOS, allWritable=liveSetting===undefined||liveSetting.trim()==='*',live=new Set((liveSetting||'').toLowerCase().split(',').map(x=>x.trim()).filter(validRepo));
@@ -36,6 +39,14 @@ const busy=(r,n,p)=>db.jobs.some(j=>sameRepo(j.repo,r)&&(['running','publishing'
 const safeFailure=e=>redactGitHubText(String(e?.message||e)).replace(/(?:https:\/\/[^\s]+\?[^\s]+|(?:nmk_|gh[pousr]_)[A-Za-z0-9_]+|\bses_[A-Za-z0-9_-]{6,}\b)/g,'[redacted]').trim();
 const brief=text=>text.length>420?text.slice(0,419).trimEnd()+'…':text;
 const fail=e=>brief(safeFailure(e));
+const healthPreferences=preferences().testHealth||{};
+const rates=Object.fromEntries(Object.entries(healthPreferences.runnerRates||{}).filter(([key,value])=>/^[\w.-]{1,80}$/.test(key)&&typeof value==='number'&&Number.isFinite(value)&&value>=0&&value<=100));
+const artifactNames=Array.isArray(healthPreferences.artifactNames)?healthPreferences.artifactNames.filter(x=>typeof x==='string'&&x.length<=160).slice(0,30):[];
+const healthDir=path.join(dir,'test-health'),healthStore=createTestHealthStore(healthDir,{runnerRates:{nomac:0.90,...rates},artifactNames});
+const healthService=createTestHealthService(healthDir,{store:healthStore,readRepository:repo=>api(`repos/${repo}`),webhookSecret:process.env.SPECTRAL_GITHUB_WEBHOOK_SECRET,redact:fail});
+const healthKinds=new Set(['investigate-tests','fix-test']);
+const healthBusy=(repo,except)=>db.jobs.some(j=>j.id!==except&&sameRepo(j.repo,repo)&&healthKinds.has(j.kind)&&(['running','publishing','needs-review','queued'].includes(j.state)||j.session||active.has(j.id)));
+const healthRepo=async input=>{const {repo,scope,period,branch}=healthQuery(input);if(isDemo(repo))return {repo,scope,period,branch,demo:true};await healthService.readAccess(repo);return {repo,scope,period,branch,demo:false}};
 function rememberFailure(j,e){
  j.errorDetail=safeFailure(e);
  j.note=brief(j.errorDetail);
@@ -110,7 +121,7 @@ async function refreshIssueNotifications(repo){
  return entry.promise;
 }
 const flush=repo=>{for(const k of cached.keys())if(k.startsWith(repo+':'))cached.delete(k)};
-const describeJob=({issue,issues,pr,kind,state,id,note,shots,started,phase,runner,stage})=>({issue,issues,pr,kind,state,id,note:fail(note),shots,started,phase,runner,stage});
+const describeJob=({issue,issues,pr,kind,state,id,note,shots,started,phase,runner,stage,health,openedIssue,openedPR})=>({issue,issues,pr,kind,state,id,note:fail(note),shots,started,phase,runner,stage,health:health?{testId:health.selectedTest?.id,runId:health.run?.runId,attempt:health.run?.attempt}:undefined,openedIssue,openedPR,runId:health?.run?.runId,attempt:health?.run?.attempt,testId:health?.selectedTest?.id});
 function decorate(b){
  const jobs=db.jobs.filter(j=>sameRepo(j.repo,b.repo));
  return {...b,runningWorkflows:workflowCount(db.jobs,b.repo),supportsDisableAutoMerge:true,writable:isDemo(b.repo)||(isLive(b.repo)&&b.canWrite===true),workerReady:isDemo(b.repo)||!!nomacKey(),
@@ -318,6 +329,27 @@ async function batchAction({repo,issues,kind}){
  return {job:j.id,run:describeJob(j)};
  }finally{keys.forEach(k=>gates.delete(k));}
 }
+async function finishHealth(j,controller){
+ const event=(s,phase)=>{if(j.note!==s||j.phase!==phase){j.note=s;j.phase=phase;j.stepSince=new Date().toISOString();save()}};
+ try{
+  const result=await execute(j,{health:j.health},dir,controller.signal,event,session=>{j.session=session;save()},detail=>{if(updateJobProgress(j.progress??={},detail))save()});
+  j.shots=result.shots||[];j.note=result.note||'Complete.';j.state=result.review?'needs-review':'complete';
+  if(result.review)j.review=result.review;if(result.openedIssue)j.openedIssue=result.openedIssue;if(result.openedPR)j.openedPR=result.openedPR;
+ }catch(e){j.state=controller.signal.aborted?'canceled':'failed';rememberFailure(j,e)}
+ finally{
+  if(j.session){try{await cleanup(j.session);j.session=null}catch{j.note+=' NoMac stop could not be confirmed. Check your NoMac dashboard; the session has a time and spend cap.'}}
+  recordJobNotification(notificationFeed(j.repo),j,'running');delete j.phase;j.stepSince=new Date().toISOString();active.delete(j.id);flush(j.repo);save();
+ }
+}
+async function startHealthAction(input){
+ const {repo,demo}=await healthRepo(input);if(demo||!await hasWrite(repo))throw Error('GitHub write access is required to start a test health workflow.');
+ if(!nomacKey())throw Error('Connect NoMac before starting a workflow.');
+ const key=repo+':health';if(gates.has(key)||healthBusy(repo))throw Error('A test-health workflow is already running or awaiting review.');
+ gates.add(key);try{
+  const health=healthActionSnapshot(healthStore,input),j={repo,issue:null,pr:null,kind:input.kind,health,runner:'nomac',id:randomUUID(),state:'running',started:new Date().toISOString(),note:'Preparing verified test history…'};
+  const controller=new AbortController();db.jobs.push(j);save();active.set(j.id,controller);void finishHealth(j,controller);return {job:j.id,run:describeJob(j)};
+ }finally{gates.delete(key)}
+}
 async function reviewAction({id,choice,digest}){
  const j=db.jobs.find(x=>x.id===id);
  if(!j||!await hasWrite(j.repo)||j.state!=='needs-review'||!j.review||j.session||active.has(id))
@@ -325,8 +357,8 @@ async function reviewAction({id,choice,digest}){
  if(choice==='show')return readReview(j,dir);
  if(!['approve','discard'].includes(choice))throw Error('Choose a review action.');
  const workRepo=j.repo.toLowerCase();
- const keys=[...jobIssues(j).map(n=>workRepo+':'+n),...(j.pr?[workRepo+':pr:'+j.pr]:[])];
- if(keys.some(k=>gates.has(k))||busy(j.repo,null,j.pr)||jobIssues(j).some(n=>busy(j.repo,n,j.pr)))throw Error('Another action is active for this issue or PR.');
+ const keys=[...jobIssues(j).map(n=>workRepo+':'+n),...(j.pr?[workRepo+':pr:'+j.pr]:[]),...(healthKinds.has(j.kind)?[workRepo+':health']:[])];
+ if(keys.some(k=>gates.has(k))||(healthKinds.has(j.kind)&&healthBusy(j.repo,j.id))||busy(j.repo,null,j.pr)||jobIssues(j).some(n=>busy(j.repo,n,j.pr)))throw Error('Another action is active for this issue or PR.');
  if(choice==='discard'){j.state='discarded';j.note='Saved changes discarded. Nothing was pushed.';delete j.review;save();return {ok:true,note:j.note}}
  if(typeof digest!=='string'||digest!==j.review.digest)throw Error('Open the saved diff before approving.');
  for(const k of keys)gates.add(k);
@@ -339,26 +371,47 @@ async function reviewAction({id,choice,digest}){
    j.state='needs-review';j.review=result.review;j.note=result.note;delete j.errorDetail;
    return {ok:true,needsReview:true,note:j.note};
   }
-  j.state='complete';j.note=result.note+(result.opened?await markBatchInReview(j):'');delete j.review;delete j.errorDetail;
+  j.state='complete';if(result.openedPR)j.openedPR=result.openedPR;j.note=result.note+(result.opened?await markBatchInReview(j):'');delete j.review;delete j.errorDetail;
   return {ok:true,note:j.note};
  }catch(e){j.state=e.branchPublished?'failed':'needs-review';if(e.branchPublished)delete j.review;rememberFailure(j,e);throw e}
  finally{if(j.state!=='needs-review')recordJobNotification(notificationFeed(j.repo),j,'publishing');for(const k of keys)gates.delete(k);active.delete(id);flush(j.repo);save()}
 }
 const host='127.0.0.1',port=Number(process.env.PORT||4317);
 const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"};
-const assets={'/':['index.html','text/html'], '/board.js':['board.js','text/javascript'], '/style.css':['style.css','text/css']};
+const assets={'/':['index.html','text/html'], '/board.js':['board.js','text/javascript'], '/style.css':['style.css','text/css'], '/health-dashboard.js':['health-dashboard.js','text/javascript'], '/test-health.css':['test-health.css','text/css']};
 async function body(req){let s='';for await(const c of req){s+=c;if(s.length>12000)throw Error('Request too large.')}return JSON.parse(s||'{}')}
+async function rawWebhook(req){const chunks=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>MAX_WEBHOOK_BYTES)return null;chunks.push(chunk)}return Buffer.concat(chunks)}
 const listener=http.createServer(async(req,res)=>{
  function out(c,data){res.writeHead(c,{...headers,'Content-Type':'application/json'});res.end(JSON.stringify(data))}
  try{
  if(req.headers.host!==host+':'+port)return out(403,{error:'Open Spectral at its local address.'});
  const u=new URL(req.url,'http://'+host+':'+port);
+ if(req.method==='POST'&&u.pathname==='/api/webhooks/github'){
+  if(!String(req.headers['content-type']||'').startsWith('application/json'))return out(415,{error:'Expected JSON webhook.'});
+  const raw=await rawWebhook(req);if(!raw)return out(413,{error:'Webhook payload too large.'});
+  const receipt=healthService.webhook.receive(req.headers,raw);const {status:code,...result}=receipt;out(code,result);if(result.queued)void healthService.webhook.drain();return;
+ }
  if(req.method==='POST'&&(req.headers.origin!=='http://'+host+':'+port||req.headers['x-spectral-token']!==token||req.headers['content-type']!=='application/json'))return out(403,{error:'Only this local Spectral tab can make changes.'});
  if(req.method==='GET'&&u.pathname==='/core.mjs'){res.writeHead(200,{...headers,'Content-Type':'text/javascript'});res.end(readFileSync(path.join(root,'core.mjs')));return}
  if(req.method==='GET'&&assets[u.pathname]){const [f,m]=assets[u.pathname];res.writeHead(200,{...headers,'Content-Type':m});res.end(readFileSync(path.join(root,'public',f)));return}
- if(req.method==='GET'&&u.pathname==='/api/config')return out(200,{token,default:defaultRepo(),nomacLimits:NOMAC_LIMITS,nomacQueueSeconds:NOMAC_QUEUE_SECONDS,jobProgress:true,reviewFeedback:true,commentReceipts:true,batchWorkflows:false});
+ if(req.method==='GET'&&u.pathname==='/api/config')return out(200,{token,default:defaultRepo(),healthDefault:healthService.watchedRepos()[0]||defaultRepo(),nomacLimits:NOMAC_LIMITS,nomacQueueSeconds:NOMAC_QUEUE_SECONDS,jobProgress:true,reviewFeedback:true,commentReceipts:true,batchWorkflows:false});
  if(req.method==='GET'&&u.pathname==='/api/repos'){
  const names=await pages('user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member');return out(200,names.map(r=>r.full_name).filter(validRepo))}
+ if(u.pathname.startsWith('/api/test-health/')){
+  const operation=u.pathname.slice('/api/test-health/'.length),input=req.method==='GET'?Object.fromEntries(u.searchParams):await body(req);
+  const {repo,scope,period,branch,demo}=await healthRepo(input);
+  if(req.method==='GET'&&operation==='summary')return out(200,{...healthStore.summary(repo,{scope,period,...(branch?{branch}:{})}),sync:healthService.syncStatus(repo),webhook:healthService.webhook.status(),canAct:!demo&&await hasWrite(repo)&&!!nomacKey()});
+  if(req.method==='GET'&&operation==='runs')return out(200,healthStore.runs(repo,{scope,page:Number(input.page||1),pageSize:20,...(branch?{branch}:{})}));
+  if(req.method==='GET'&&operation==='detail'){
+   const runId=Number(input.runId),attempt=Number(input.attempt);
+   if(!Number.isSafeInteger(runId)||runId<1||!Number.isSafeInteger(attempt)||attempt<1)throw Error('Choose a workflow run attempt.');
+   const detail=healthStore.detail(repo,runId,attempt);return detail?out(200,{...detail,canAct:!demo&&await hasWrite(repo)&&!!nomacKey()}):out(404,{error:'Test run not found. Sync run history first.'});
+  }
+  if(req.method==='GET'&&operation==='jobs')return out(200,{jobs:db.jobs.filter(j=>sameRepo(j.repo,repo)&&healthKinds.has(j.kind)).slice(-30).map(describeJob)});
+  if(req.method==='POST'&&operation==='sync'){if(demo)throw Error('Choose a real GitHub repository to import reports.');return out(202,await healthService.startSync(repo,{limit:input.limit??30,before:input.before}))}
+  if(req.method==='POST'&&operation==='action')return out(200,await startHealthAction(input));
+  return out(404,{error:'Test health endpoint not found.'});
+ }
  if(req.method==='POST'&&u.pathname==='/api/pr-feedback'){
  const input=await body(req),repo=typeof input.repo==='string'?input.repo.toLowerCase():'';
  if(!validRepo(repo)||!Number.isSafeInteger(input.pr)||input.pr<1||(input.issue!=null&&(!Number.isSafeInteger(input.issue)||input.issue<1)))throw Error('Choose a pull request.');
@@ -417,4 +470,6 @@ async function recover(){
  }
 }
 void recover();
-for(const sig of ['SIGTERM','SIGINT'])process.on(sig,()=>{for(const c of active.values())c.abort();listener.close();const wait=setInterval(()=>{if(!active.size){clearInterval(wait);process.exit()}},250);setTimeout(()=>process.exit(1),30000).unref()});
+const healthPoll=setInterval(()=>void healthService.tick().catch(()=>{}),30000);healthPoll.unref();
+const initialHealthPoll=setTimeout(()=>void healthService.tick().catch(()=>{}),5000);initialHealthPoll.unref();
+for(const sig of ['SIGTERM','SIGINT'])process.on(sig,()=>{clearInterval(healthPoll);clearTimeout(initialHealthPoll);healthService.stop();for(const c of active.values())c.abort();listener.close();const wait=setInterval(()=>{if(!active.size){clearInterval(wait);process.exit()}},250);setTimeout(()=>process.exit(1),30000).unref()});

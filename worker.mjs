@@ -15,6 +15,8 @@ import {reviewResults,publishFeedback,verifyFeedback,issueFeedback,postIssueFeed
 import {createImplementationPR,publishScreenshots,issueScreenshots,MAX_SCREENSHOTS,MAX_SCREENSHOT_BYTES,PNG_HEADER} from './screenshot-delivery.mjs';
 import {copyDesignReferences,designImageArgs,visualReferencePrompt} from './design-references.mjs';
 import {designDecisionContext,designWorkflowPrompt,validateImplementationStage,verifyDesignApprovals} from './implementation-workflow.mjs';
+import {isHealthJob,normalizeHealthJob,healthDigest,healthPrompt,healthOutputSchema,verifyHealthTarget,validateHealthResult,createHealthIssue,healthPRDescription} from './health-actions.mjs';
+import {captureTree,verifyMeasurement,rejectObviousWeakening} from './health-measure.mjs';
 export {nomacKey};
 const baseDir=path.dirname(fileURLToPath(import.meta.url)), checkout='/tmp/spectral-checkout';
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
@@ -31,13 +33,22 @@ export async function checkAccount(signal,read=mac){
  if(entries.some(x=>x?.delivery!=='on_request'))throw Error('This NoMac account installs secrets on every Mac. Use an account without auto-installed secrets for Spectral.');
 
 }
-async function broker(session,repo,issue,pull,progress,worktree){
+async function broker(session,repo,issue,pull,progress,worktree,measurement=null){
  const temp=mkdtempSync(path.join('/tmp','sp-')), sock=path.join(temp,'mcp.sock');
  const clients=new Set();
+ let healthConnected=false;
  const server=createServer(socket=>{
+  // One trusted measure collector per fix; reconnecting must not restart the
+  // comparison and rent another expensive baseline on the same job.
+  if(measurement&&healthConnected){socket.destroy();return}
+  if(measurement)healthConnected=true;
   clients.add(socket);
-  const child=spawn(process.execPath,[path.join(baseDir,'remote-mcp.mjs')],{env:{PATH:process.env.PATH,HOME:process.env.HOME,NOMAC_API_KEY:nomacKey(),SPECTRAL_NOMAC_SESSION:session,SPECTRAL_JOB_REPO:repo,SPECTRAL_JOB_ISSUE:String(issue),SPECTRAL_JOB_PR:String(pull||''),SPECTRAL_JOB_CHECKOUT:worktree,...(process.env.GH_CONFIG_DIR?{GH_CONFIG_DIR:process.env.GH_CONFIG_DIR}:{}),...(process.env.GH_TOKEN?{GH_TOKEN:process.env.GH_TOKEN}:{})},stdio:['pipe','pipe','ignore','ipc']});
-  child.on('message',progress);
+  const child=spawn(process.execPath,[path.join(baseDir,'remote-mcp.mjs')],{env:{PATH:process.env.PATH,HOME:process.env.HOME,NOMAC_API_KEY:nomacKey(),SPECTRAL_NOMAC_SESSION:session,SPECTRAL_JOB_REPO:repo,SPECTRAL_JOB_ISSUE:String(issue),SPECTRAL_JOB_PR:String(pull||''),SPECTRAL_JOB_CHECKOUT:worktree,...(measurement?{SPECTRAL_HEALTH_TEST_ID:measurement.testId,SPECTRAL_HEALTH_HEAD:measurement.head}:{}),...(process.env.GH_CONFIG_DIR?{GH_CONFIG_DIR:process.env.GH_CONFIG_DIR}:{}),...(process.env.GH_TOKEN?{GH_TOKEN:process.env.GH_TOKEN}:{})},stdio:['pipe','pipe','ignore','ipc']});
+  child.on('message',detail=>{
+   // This IPC proof is emitted by our local bridge, not the remote guest or model.
+   if(detail?.kind==='healthMeasurement'){if(measurement)measurement.proofs.push(detail.proof);return}
+   progress(detail);
+  });
   child.stdin.on('error',()=>{});child.on('error',()=>socket.destroy());socket.on('error',()=>{});
   socket.pipe(child.stdin);child.stdout.pipe(socket);child.on('exit',()=>socket.destroy());socket.on('close',()=>{clients.delete(socket);child.kill()});
  });
@@ -354,14 +365,17 @@ export async function execute(job,ctx,dir,signal,event,track,progress=()=>{},des
  // of another runner. NoMac is the only supported execution path.
  if(job.runner!==undefined&&job.runner!=='nomac')throw Error('Unsupported runner. Spectral only runs NoMac workflows.');
  const {repo,issue,kind}=job, p=ctx.pr;
+ const health=isHealthJob(kind)?normalizeHealthJob(job):null;
+ if(health&&p)throw Error('A test health workflow must not target a pull request.');
  const run=path.join(dir,'runs',job.id), bare=path.join(run,'git'), empty=path.join(run,'codex'), bundle=path.join(run,'source.bundle');
  mkdirSync(empty,{recursive:true,mode:0o700});
  const visualReferences=kind==='implement'?copyDesignReferences(dir,run,designReferences):[];
  const account=await api('user'), owner=account.login;
- const {numbers,inputs,issueData,comments,issueNotes}=await loadWorkInputs(job,p,owner);
+ const {numbers,inputs,issueData,comments,issueNotes}=health?{numbers:[],inputs:[],issueData:{state:'open',title:'Test health',body:''},comments:[],issueNotes:[]}:
+  await loadWorkInputs(job,p,owner);
  const batched=numbers.length>1,designContexts=kind==='implement'?inputs.map(({item,discussion})=>designDecisionContext(item,discussion,owner)):[];
  const repoMeta=await api(`repos/${repo}`);
- if(!repoMeta.permissions?.push||issueData.state!=='open')throw Error('GitHub write access and an open issue are required.');
+ if(!repoMeta.permissions?.push||issueData.state!=='open')throw Error(health?'GitHub repository write access is required.':'GitHub write access and an open issue are required.');
  const baseRef=p?.base||repoMeta.default_branch;
  const branch=await api(branchPath(repo,baseRef));
  let base=branch.commit.sha; const head=p?.sha||base;
@@ -382,6 +396,7 @@ export async function execute(job,ctx,dir,signal,event,track,progress=()=>{},des
  const auth=spawnSync('codex',['login','status'],{encoding:'utf8',timeout:15000});if(auth.status!==0||!/logged in using chatgpt/i.test(auth.stdout+auth.stderr))throw Error('Sign in to Codex with ChatGPT on this Mac first.');
  const codexEnv={PATH:process.env.PATH,HOME:process.env.HOME,USER:process.env.USER,LOGNAME:process.env.LOGNAME,TMPDIR:process.env.TMPDIR,...(process.env.CODEX_HOME?{CODEX_HOME:process.env.CODEX_HOME}:{})};
  const servers=await checkCodex(empty,codexEnv,signal);
+ if(health)await verifyHealthTarget({repo,base,baseRef},{read:api});
  await checkAccount(signal);
  event('Starting a capped NoMac session…');
  const {id:session,waited}=await allocate(job,signal,track,event);
@@ -399,6 +414,7 @@ export async function execute(job,ctx,dir,signal,event,track,progress=()=>{},des
    await followRepairBase(()=>verifyRepairTarget(targetSpec()),refresh);
    if(feedback.length)await verifyFeedback(repo,p.number,feedback);
   }
+  else if(health)await verifyHealthTarget({repo,base,baseRef},{read:api});
   else if(kind==='implement')await followRepairBase(()=>verifyImplementationTarget(implementationSpec()),async next=>{
    await refresh(next);
    // No worker has started yet: use the latest base directly.
@@ -420,22 +436,34 @@ export async function execute(job,ctx,dir,signal,event,track,progress=()=>{},des
  await runRemote(session,['git','-C',worktree,'branch','spectral-base','origin/spectral-base'],signal);
  await runRemote(session,['mkdir','-p',worktree+'/.spectral'],signal);
  event(visualReferences.length?'Codex is working on the remote Mac with '+visualReferences.length+' design screenshot(s)…':'Codex is working on the remote Mac…');
- const shim=await broker(session,repo,issue,p?.number,progress,worktree);
+ const measurement=kind==='fix-test'?{testId:health.selectedTest.id,head:start,proofs:[]}:null;
+ const shim=await broker(session,repo,issue,p?.number,progress,worktree,measurement);
  const opts=codexOptions(servers,shim.sock);
  let outputSchema=(feedback.length||issueNotes.length)?{...schema,properties:{...schema.properties,feedback:{type:'array',items:{type:'object',properties:{key:{type:'string'},status:{type:'string',enum:['fixed','already-fixed','left-open','needs-decision']},note:{type:'string'},paths:{type:'array',items:{type:'string'}}},required:['key','status','note','paths'],additionalProperties:false}}},required:[...schema.required,'feedback']}:schema;
  if(batched)outputSchema={...outputSchema,properties:{...outputSchema.properties,issueOutcomes:{type:'array',items:{type:'object',properties:{
   issue:{type:'integer'},outcome:{type:'string',enum:['done','blocked']},summary:{type:'string'},evidence:{type:'string'}
  },required:['issue','outcome','summary','evidence'],additionalProperties:false}}},required:[...outputSchema.required,'issueOutcomes']};
- if(kind!=='design')outputSchema={...outputSchema,properties:{...outputSchema.properties,visualChanged:{type:'boolean'}},required:[...outputSchema.required,'visualChanged']};
+ if(!health&&kind!=='design')outputSchema={...outputSchema,properties:{...outputSchema.properties,visualChanged:{type:'boolean'}},required:[...outputSchema.required,'visualChanged']};
  if(kind==='implement')outputSchema={...outputSchema,properties:{...outputSchema.properties,stage:{type:'string',enum:['design','implement']},uiIssues:{type:'array',items:{type:'integer'}},uiDecisions:{type:'array',items:{type:'object',properties:{issue:{type:'integer'},commentId:{type:'integer'}},required:['issue','commentId'],additionalProperties:false}}},required:[...outputSchema.required,'stage','uiIssues','uiDecisions']};
+ if(health)outputSchema=healthOutputSchema(outputSchema,kind);
  const schemaFile=path.join(empty,'result.schema.json'),out=path.join(empty,'result.json');writeFileSync(schemaFile,JSON.stringify(outputSchema));rmSync(out,{force:true});
- try{await codexRun(['exec',...designImageArgs(visualReferences),'--ephemeral','--sandbox','read-only','--skip-git-repo-check','--output-schema',schemaFile,'--output-last-message',out,...opts,'-'],{cwd:empty,env:codexEnv,input:prompt(job,issueData,comments,owner,start,base,p,ci,worktree,rolled,feedback,repairMerge,priorFeedback,issueNotes,batched?inputs:[],visualReferences,designContexts)},signal)}finally{shim.close()}
+ try{await codexRun(['exec',...designImageArgs(visualReferences),'--ephemeral','--sandbox','read-only','--skip-git-repo-check','--output-schema',schemaFile,'--output-last-message',out,...opts,'-'],{cwd:empty,env:codexEnv,input:health?healthPrompt(health,start,baseRef,worktree):prompt(job,issueData,comments,owner,start,base,p,ci,worktree,rolled,feedback,repairMerge,priorFeedback,issueNotes,batched?inputs:[],visualReferences,designContexts)},signal)}finally{shim.close()}
  const result=JSON.parse(readFileSync(out,'utf8'));const summary=String(result.summary||'').slice(0,2500), evidence=String(result.evidence||'').slice(0,2000);
  if(result.outcome!=='done'||!summary)throw Error([result.summary,result.evidence].filter(Boolean).join('\n\n')||'The worker did not return a completed repair.');
+ const healthResult=health?validateHealthResult(health,result):null;
+ if(kind==='investigate-tests'){
+  const tree=await captureTree(async argv=>waitJob(session,await remote(session,argv,{cwd:worktree,signal}),signal));
+  if(tree.head!==start||tree.tree!==tree.baseTree)throw Error('Investigation changed source. Nothing was published.');
+  await verifyHealthTarget({repo,base,baseRef},{read:api});
+  signal.throwIfAborted();
+  event('Creating the researched test health issue…');
+  const openedIssue=await createHealthIssue(health,healthResult,base,{write:api});
+  return {openedIssue,note:'Opened '+openedIssue.url,shots:[]};
+ }
  const workflow=kind==='implement'?validateImplementationStage(result,designContexts,{continuation:rolled}):{stage:kind,approvals:[]};
  const issueOutcomes=batched?validateBatchOutcomes(numbers,result.issueOutcomes,workflow.stage):[];
  const shots=[];
- for(const a of Array.isArray(result.screenshots)?result.screenshots.slice(0,MAX_SCREENSHOTS):[]){
+ for(const a of !health&&Array.isArray(result.screenshots)?result.screenshots.slice(0,MAX_SCREENSHOTS):[]){
  if(!safeOutputPath(a)||!/^\.spectral\/[a-zA-Z0-9_-]{1,120}\.png$/.test(a))continue;
  try{const bytes=await readRemote(session,worktree+'/'+a,{signal});if(bytes.length>PNG_HEADER.length&&bytes.length<=MAX_SCREENSHOT_BYTES&&bytes.subarray(0,PNG_HEADER.length).equals(PNG_HEADER)){const f=path.basename(a);writeFileSync(path.join(run,f),bytes,{mode:0o600});if(!shots.includes(f))shots.push(f)}}catch{}
  }
@@ -470,24 +498,31 @@ export async function execute(job,ctx,dir,signal,event,track,progress=()=>{},des
   return {note:'Reviewed PR #'+p.number+'. No code changes were needed or verified.'+visual+' '+summary,shots};
  }
  event('Validating the saved patch before publishing…');
- const {commit,reviewPaths}=await materializeCandidate(git,{start,head,base,repairMerge,patch,run,implementation:kind==='implement',
-  message:p?'Spectral: repair PR #'+p.number:'Spectral: implement issue #'+issue});
+ const {commit,reviewPaths}=await materializeCandidate(git,{start,head,base,repairMerge,patch,run,implementation:kind==='implement'||kind==='fix-test',
+  message:p?'Spectral: repair PR #'+p.number:health?'Spectral: optimize selected test':'Spectral: implement issue #'+issue});
  const diffHead=p?head:base;
  const completePatch=await reviewDiff(git,{head:diffHead,commit});
+ let healthEvidence=null;
+ if(kind==='fix-test'){
+  rejectObviousWeakening(completePatch);
+  const baseTree=(await git('rev-parse',base+'^{tree}')).trim(),candidateTree=(await git('rev-parse',commit+'^{tree}')).trim();
+  const proof=verifyMeasurement(measurement.proofs,{testId:measurement.testId,head:start,baseTree,candidateTree});
+  healthEvidence={health,verified:healthResult,measurement:proof};
+ }
  writeFileSync(f,completePatch,{mode:0o600});
  progress({kind:'patchSaved',at:new Date().toISOString()});
  // Retain the checked candidate before comparing against the live base again.
  await git('update-ref','refs/spectral/candidate',commit);
  candidate=commit;
- const target=p?.head||'spectral/issue-'+issue+'-'+job.id.slice(0,8);
+ const target=p?.head||(health?'spectral/test-health-':'spectral/issue-'+issue+'-')+job.id.slice(0,8);
  const paths=(feedback.length||issueNotes.length)?(await git('diff','--name-only','--no-renames','-z',diffHead,commit)).split('\0').filter(Boolean):[];
  const rows=feedback.length?reviewResults(feedback,result.feedback,{hasChanges:paths.length>0,paths,evidence}):[];
  const issueRows=reviewResults(issueNotes,result.feedback,{hasChanges:paths.length>0,paths,evidence}).filter(r=>r.status==='fixed').map(r=>({...r,issue:issueNotes.find(n=>n.key===r.key).issue}));
  priorFeedback=[...rows,...issueRows];
- const resultToPublish={repo,issue,...(batched?{issues:numbers,issueOutcomes}:{}),pull:p?.number??null,head:diffHead,base,baseRef,target,commit,title:batched?'Implement '+numbers.map(n=>'#'+n).join(', ').slice(0,220):issueData.title,summary,evidence,shots,visualChanged:result.visualChanged===true,reviewPaths,feedback:rows,issueRows,owner,designApprovals:workflow.approvals};
+ const resultToPublish={repo,issue,...(healthEvidence?{healthEvidence}:{}),...(batched?{issues:numbers,issueOutcomes}:{}),pull:p?.number??null,head:diffHead,base,baseRef,target,commit,title:healthEvidence?healthPRDescription(health,healthResult,healthEvidence.measurement,base).title:batched?'Implement '+numbers.map(n=>'#'+n).join(', ').slice(0,220):issueData.title,summary:healthResult?.summary??summary,evidence:healthResult?.evidence??evidence,shots,visualChanged:result.visualChanged===true,reviewPaths,feedback:rows,issueRows,owner,designApprovals:workflow.approvals};
  if(reviewPaths.length){
   if(workflow.approvals.length)await verifyDesignApprovals(resultToPublish,{read:api,readPages:pages});
-  if(p)await verifyRepairTarget(targetSpec());else await verifyImplementationTarget(implementationSpec());
+  if(p)await verifyRepairTarget(targetSpec());else if(health)await verifyHealthTarget({repo,base,baseRef},{read:api});else await verifyImplementationTarget(implementationSpec());
   const diff=completePatch;
   if(!diff||/^GIT binary patch$/m.test(diff))throw Error('This review includes a binary change. Spectral cannot show the full change for approval. Nothing was pushed.');
   await git('update-ref','refs/spectral/review',commit);
@@ -517,8 +552,8 @@ function jobGit(run,signal,identity){
  return (...args)=>cmd('git',['-c','core.hooksPath=/dev/null','-c','credential.helper=!gh auth git-credential','--git-dir='+path.join(run,'git'),...args],{env,signal,maxBuffer:32*1024*1024});
 }
 
-export const diffDigest=({repo,issue,pull,head,base,baseRef,target,commit,feedback,issueRows,owner,issues,issueOutcomes,designApprovals},diff)=>
- createHash('sha256').update(JSON.stringify([repo,issue,pull,head,base,baseRef,target,commit,diff,...(feedback?.length?[feedback]:[]),...(issueRows?.length?[issueRows,owner]:[]),...(issues?.length?[issues,issueOutcomes]:[]),...(designApprovals?.length?[designApprovals,owner]:[])])).digest('hex');
+export const diffDigest=({repo,issue,pull,head,base,baseRef,target,commit,feedback,issueRows,owner,issues,issueOutcomes,designApprovals,healthEvidence},diff)=>
+ createHash('sha256').update(JSON.stringify([repo,issue,pull,head,base,baseRef,target,commit,diff,...(feedback?.length?[feedback]:[]),...(issueRows?.length?[issueRows,owner]:[]),...(issues?.length?[issues,issueOutcomes]:[]),...(designApprovals?.length?[designApprovals,owner]:[]),...(healthEvidence?[healthEvidence,owner]:[])])).digest('hex');
 async function reviewDiff(git,{head,commit}){
  for(const sha of [head,commit])if(!/^[0-9a-f]{40}$/.test(sha))throw Error('Invalid saved commit.');
  return git('diff','--no-ext-diff','--no-textconv','--binary','--full-index','--no-renames','--no-color',head,commit);
@@ -526,6 +561,7 @@ async function reviewDiff(git,{head,commit}){
 async function checkedReview(j,dir,signal,identity){
  const r=j.review;
  if(!r||r.repo!==j.repo||r.issue!==j.issue||r.pull!==(j.pr??null)||JSON.stringify(jobIssues(r))!==JSON.stringify(jobIssues(j)))throw Error('No saved review for this job.');
+ if(isHealthJob(j.kind)&&(!r.healthEvidence||healthDigest(normalizeHealthJob(j))!==healthDigest(r.healthEvidence.health)))throw Error('The saved test health evidence no longer matches. Nothing was pushed.');
  const git=jobGit(path.join(dir,'runs',j.id),signal,identity);
  const diff=await reviewDiff(git,r);
  if(diffDigest(r,diff)!==r.digest)throw Error('The saved changes no longer match. Nothing was pushed.');
@@ -539,7 +575,7 @@ export async function readReview(j,dir){
 // conflict resolution, repository execution, or any GitHub write. Only a fresh
 // approval can publish the result. PR repairs have different ancestry and leases.
 export async function refreshImplementationReview(r,diff,git,run,next,{verify=verifyImplementationTarget}={}){
- if(r.pull||r.head!==r.base)throw Error('Only a saved new-PR implementation can be refreshed without a worker.');
+ if(r.healthEvidence||r.pull||r.head!==r.base)throw Error('Only a saved new-PR implementation can be refreshed without a worker. A test health fix requires a fresh paired measurement.');
  if(!/^[a-f0-9]{40}$/.test(next||''))throw Error('GitHub did not confirm a new target commit.');
  await git('fetch','--no-tags','https://github.com/'+r.repo+'.git',next);
  await requireForwardBase(git,r.base,next);
@@ -582,11 +618,12 @@ export async function approveReview(j,dir,digest,signal){
  }
 }
 
-async function publishCommit({repo,issue,issues,issueOutcomes,pull,head,base,baseRef,target,commit,title,summary,evidence,shots,visualChanged,feedback,issueRows,owner,refreshed,designApprovals},git,signal,run){
+async function publishCommit({repo,issue,issues,issueOutcomes,pull,head,base,baseRef,target,commit,title,summary,evidence,shots,visualChanged,feedback,issueRows,owner,refreshed,designApprovals,healthEvidence},git,signal,run){
  if(pull){
   if(feedback?.length)await verifyFeedback(repo,pull,feedback);
   await verifyRepairTarget({repo,number:pull,head,base,baseRef,headRef:target,reviewFeedback:!!feedback?.length});
  }
+ else if(healthEvidence)await verifyHealthTarget({repo,base,baseRef},{read:api});
  else {
   await verifyImplementationTarget({repo,issue,issues,base,baseRef});
   if(designApprovals?.length)await verifyDesignApprovals({repo,owner,designApprovals},{read:api,readPages:pages});
@@ -608,7 +645,7 @@ async function publishCommit({repo,issue,issues,issueOutcomes,pull,head,base,bas
   return {note:'Pushed repair to PR #'+pull+'.'+visual+reporting+' '+summary,shots};
  }
  let url,visual;
- try{({url,visual}=await createImplementationPR({repo,target,baseRef,title,body:implementationPRBody({issue,issues,summary,evidence,issueOutcomes}),head:commit,run,shots,visualChanged,refreshed}))}
+ try{({url,visual}=await createImplementationPR({repo,target,baseRef,title,body:healthEvidence?healthPRDescription(healthEvidence.health,healthEvidence.verified,healthEvidence.measurement,base).body:implementationPRBody({issue,issues,summary,evidence,issueOutcomes}),head:commit,run,shots,visualChanged,refreshed}))}
  catch(e){throw Object.assign(Error('Branch '+target+' was pushed, but opening the PR could not be confirmed. Check GitHub before retrying. '+e.message),{branchPublished:true})}
  let reporting='';
  if(issueRows?.length){
@@ -617,5 +654,5 @@ async function publishCommit({repo,issue,issues,issueOutcomes,pull,head,base,bas
    if(await postIssueFeedback({repo,pull:number,expectedHead:commit,issue,owner,issueRows,commit}))reporting=' Posted what changed in response to issue comments.';
   }catch(e){reporting=' The PR was opened, but issue feedback reporting did not complete: '+redactGitHubText(e.message).slice(0,220);}
  }
- return {note:'Opened '+url+visual+reporting,shots,opened:true};
+ return {note:'Opened '+url+visual+reporting,shots,opened:true,...(healthEvidence?{openedPR:{url,number:publishedPRNumber(repo,url)}}:{})};
 }
