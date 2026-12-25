@@ -50,9 +50,10 @@ export function githubError(e) {
   err.code = e.code;
   return err;
 }
-export async function gh(...args) {
+export const gh = (...args) => ghWithOptions(args);
+async function ghWithOptions(args, options) {
   try {
-    return await cmd('gh', args);
+    return await cmd('gh', args, options);
   } catch (e) {
     if (e.retryAt && e.status === 429) throw e;
     e.stdout = splitResponse(e.stdout).body;
@@ -70,12 +71,14 @@ export const api = async (path, ...args) => {
 };
 export const pages = async (path) =>
   JSON.parse(await gh('api', '--paginate', '--slurp', '-H', 'X-GitHub-Api-Version: 2026-03-10', path)).flat();
-export async function graph(query, vars = {}) {
+export async function graph(query, vars = {}, options) {
   const args = Object.entries(vars).flatMap(([k, v]) => [
     typeof v === 'number' || v === null ? '-F' : '-f',
     k + '=' + (v ?? 'null'),
   ]);
-  const response = splitResponse(await gh('api', 'graphql', '-f', 'query=' + query, ...args, '--include'));
+  const response = splitResponse(
+    await ghWithOptions(['api', 'graphql', '-f', 'query=' + query, ...args, '--include'], options),
+  );
   const r = JSON.parse(response.body);
   const error = r.errors?.map((e) => e.message).join('; ') || '';
   rate.observe('graphql', { headers: response.headers, error });
@@ -366,13 +369,14 @@ export async function board(repo, closed = false, { request = graph, list = page
     ...linkBoardPullRequests(repo, visible, pullRequests, mergedPullRequests),
   };
 }
-export const pr = async (repo, n) => {
+export const pr = async (repo, n, options) => {
   const [o, r] = repo.split('/');
   return norm(
     (
       await graph(
         `query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){${boardPRFields}}}}`,
         { o, r, n },
+        options,
       )
     ).repository.pullRequest,
   );

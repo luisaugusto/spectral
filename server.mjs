@@ -42,6 +42,8 @@ import {
   batchIssueNumbers,
   commonBatchActions,
   prActionVersion,
+  prCardActions,
+  prActionReflected,
 } from './core.mjs';
 import { createDashboardCache } from './dashboard-cache.mjs';
 import { publicHttpError } from './http-errors.mjs';
@@ -803,7 +805,28 @@ async function action(x) {
     if (demo) await refreshIssueNotifications(repo);
     save();
     flush(repo);
-    return { ok: true };
+    // The mutation has succeeded. Read just this PR to render its verified
+    // state immediately, even if unrelated repositories are slow. A read
+    // failure must never turn an accepted mutation into a retryable failure.
+    let pullRequest;
+    if (pnum && prCardActions.has(kind)) {
+      try {
+        const current = demo ? actual : await pr(repo, pnum, { timeout: 5000 });
+        if (
+          current?.number === pnum &&
+          current.repo?.toLowerCase() === repo &&
+          (demo || (current.id === actual.id && current.sha === actual.sha)) &&
+          prActionReflected(current, kind)
+        )
+          pullRequest = current;
+      } catch {
+        // Let the board reconcile from its next fresh snapshot.
+      } finally {
+        // A snapshot may have started while GitHub propagated the change.
+        flush(repo);
+      }
+    }
+    return { ok: true, ...(pullRequest ? { pullRequest } : {}) };
   } finally {
     gates.delete(gate);
     if (pnum) gates.delete(pg);

@@ -14,6 +14,9 @@ import {
   canPublishDraft,
   createWorkspaceRouter,
   prActionVersion,
+  prCardActions,
+  prActionReflected,
+  applyPRCardSnapshot,
 } from './core.mjs';
 import { initTestHealth } from './health-dashboard.js';
 const el = (tag, cls, text) => {
@@ -75,8 +78,6 @@ const jobStatus = (j) =>
 const activeLabels = Object.values(JOBS);
 let token,
   reviewFeedback,
-  loading = false,
-  seq = 0,
   refreshPending = false,
   showBlocked = false;
 let repositories = [],
@@ -86,7 +87,9 @@ let repositories = [],
 const availableRepos = new Set();
 const boards = new Map(),
   errors = new Map(),
-  feedbackCache = new Map();
+  feedbackCache = new Map(),
+  refreshTickets = new Map(),
+  cardRevisions = new Map();
 const normalize = (r) => r.toLowerCase(),
   refKey = (r, n) => normalize(r) + ':' + n;
 const repoData = (r) => boards.get(normalize(r));
@@ -548,7 +551,10 @@ const pending = pendingActions(
   'board',
   (...args) => req(...args),
   (...args) => notice(...args),
-  () => repositories.some((r) => pending.any(r)) && load(true),
+  () => {
+    const affected = repositories.filter((r) => pending.any(r));
+    if (affected.length) return load(true, affected);
+  },
 );
 function actionKey(r, kind, i, p) {
   const operation = kind.startsWith('fix-') ? 'repair' : kind;
@@ -566,21 +572,9 @@ function reflected(b, item) {
     );
   if (!pr) return !b.issues.some((i) => i.number === issue && i.state === 'open');
   const p = b.pullRequests.find((p) => p.number === pr);
-  if (!p) return true;
-  switch (kind) {
-    case 'publish-draft':
-      return p.draft === false;
-    case 'disable-auto':
-      return p.auto === false;
-    case 'ready':
-      return !!p.auto || !!p.queued;
-    case 'queue':
-      return !!p.queued || !!p.queue;
-    case 'merge':
-      return p.state === 'MERGED';
-    default:
-      return false;
-  }
+  // An authoritative complete open-PR list also releases a guard on a
+  // disappeared card. Its absence alone is never used for a success toast.
+  return !p || prActionReflected(p, kind);
 }
 async function act(r, kind, i, p, duplicate, feedback) {
   const b = repoData(r),
@@ -600,9 +594,40 @@ async function act(r, kind, i, p, duplicate, feedback) {
     isPublish ? 'Publishing…' : 'Starting…',
   );
   if (!result) return;
+  if (!isJob && p && prCardActions.has(kind)) {
+    const current = repoData(r);
+    const fresh = result.pullRequest;
+    const patched = prActionReflected(fresh, kind) && applyPRCardSnapshot(current, fresh, p.number);
+    if (patched) {
+      // Ignore any ordinary board request that started before this confirmed
+      // card update, without dropping responses from other repositories.
+      cardRevisions.set(r, (cardRevisions.get(r) || 0) + 1);
+      boards.set(r, patched);
+      pending.reconcile(r, (item) => item.pr === p.number && prActionReflected(fresh, item.kind));
+      draw();
+      notice(
+        fresh.state === 'MERGED'
+          ? 'PR merged.'
+          : fresh.queued || fresh.queue
+            ? 'PR added to merge queue.'
+            : kind === 'ready'
+              ? 'Auto-merge enabled.'
+              : kind === 'disable-auto'
+                ? 'Auto-merge disabled.'
+                : 'Draft PR published.',
+      );
+      return;
+    }
+    // GitHub may still be propagating the accepted change. Keep the action
+    // locked until a fresh response verifies it, rather than showing success.
+    draw();
+    notice(names[kind] + ' requested. Waiting for GitHub to confirm.');
+    await load(true, [r]);
+    return;
+  }
   if (!p && !isJob) closeMenu();
-  if (!isJob && kind !== 'ready') notice(names[kind] + ' requested.');
-  await load(true);
+  if (!isJob) notice(names[kind] + ' requested.');
+  await load(true, [r]);
 }
 const jobFor = (r, i, p) => activeJobs(r).find((j) => jobMatches(j, i, p));
 const lastJob = (r, i, p) => [...(repoData(r)?.jobs || [])].reverse().find((j) => jobMatches(j, i, p));
@@ -727,6 +752,8 @@ function prCard(r, p, { merged = false } = {}) {
     if (p.auto) status.append(el('span', 'ok', '↪ Auto-merge enabled'));
     if (running) status.append(el('span', 'busy', '◷ ' + jobStatus(running)));
   }
+  if (!merged && [...prCardActions].some((kind) => pending.has(actionKey(r, kind, null, p))))
+    status.append(el('span', 'pending', '◷ Updating PR…'));
   if (status.childElementCount) card.append(status);
   card.append(link(p.title, p.url, 'issue-link'));
   const related = p.linkedIssues || [];
@@ -1104,7 +1131,9 @@ function draw() {
         el(
           'div',
           'empty',
-          loading ? 'Loading repositories…' : 'No matching ' + (idx < 2 ? 'issues' : 'pull requests'),
+          repositories.some((r) => refreshTickets.has(r) && !boards.has(r) && !errors.has(r))
+            ? 'Loading repositories…'
+            : 'No matching ' + (idx < 2 ? 'issues' : 'pull requests'),
         ),
       );
     sect.append(stack);
@@ -1210,6 +1239,7 @@ function applyRepoSelection(next, { refresh = true } = {}) {
     if (!repositories.includes(r)) {
       boards.delete(r);
       errors.delete(r);
+      cardRevisions.delete(r);
     }
   draw();
   drawNotifications();
@@ -1318,28 +1348,34 @@ function setRepos(next) {
   applyRepoSelection(normalized);
   queueSelectionSave(normalized);
 }
-async function load(force = false) {
-  if (loading && !force) {
+async function load(force = false, only = null) {
+  if (refreshTickets.size && !force) {
     refreshPending = true;
     return;
   }
-  const ticket = ++seq,
-    selected = [...repositories];
-  let changed = force,
+  const ticket = Symbol(),
+    selected = only ? repositories.filter((r) => only.includes(r)) : [...repositories],
+    revisions = selected.map((r) => cardRevisions.get(r) || 0);
+  let changed = false,
     confirmed = false;
-  loading = true;
+  for (const r of selected) refreshTickets.set(r, ticket);
   try {
     const responses = await Promise.allSettled(
       selected.map((r) =>
         req('/api/board?repo=' + encodeURIComponent(r) + '&closed=1' + (force ? '&fresh=1' : '')),
       ),
     );
-    if (ticket !== seq) return;
     responses.forEach((value, n) => {
       const r = selected[n];
+      if (refreshTickets.get(r) !== ticket) return;
+      if (revisions[n] !== (cardRevisions.get(r) || 0) || !repositories.includes(r)) return;
+      if (force) changed = true;
       if (value.status === 'fulfilled') {
         if (JSON.stringify(boards.get(r)) !== JSON.stringify(value.value) || errors.has(r)) changed = true;
-        boards.set(r, value.value);
+        // A refresh joining an invalidated in-flight cache request may be
+        // explicitly stale. Preserve a confirmed action result until a fresh
+        // snapshot arrives, while showing the usual repository error.
+        if (!value.value.refresh?.stale || !cardRevisions.get(r)) boards.set(r, value.value);
         if (value.value.refresh?.stale) {
           const info = value.value.refresh;
           errors.set(
@@ -1360,13 +1396,13 @@ async function load(force = false) {
       }
     });
   } finally {
-    if (ticket === seq) {
-      loading = false;
-      if (confirmed || (changed && !dialog.open && !menuOpen())) draw();
-      if (refreshPending) {
-        refreshPending = false;
-        void load();
-      }
+    for (const r of selected) {
+      if (refreshTickets.get(r) === ticket) refreshTickets.delete(r);
+    }
+    if (confirmed || (changed && !dialog.open && !menuOpen())) draw();
+    if (!refreshTickets.size && refreshPending) {
+      refreshPending = false;
+      void load();
     }
   }
 }

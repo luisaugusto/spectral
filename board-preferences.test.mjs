@@ -135,7 +135,9 @@ test(
       assert.equal((await action({ kind: 'publish-draft', pr: 97, sha: 'stale' })).status, 400);
       assert.equal((await action({ kind: 'merge', pr: 97, sha: 'example' })).status, 400);
       assert.equal((await action({ kind: 'queue', pr: 97, sha: 'example' })).status, 400);
-      assert.equal((await action({ kind: 'publish-draft', pr: 97, sha: 'example' })).status, 200);
+      const published = await action({ kind: 'publish-draft', pr: 97, sha: 'example' });
+      assert.equal(published.status, 200);
+      assert.equal((await published.json()).pullRequest.draft, false);
       const after = (await board()).pullRequests.find((p) => p.number === 97);
       assert.equal(after.draft, false);
       assert.equal(after.state, 'OPEN');
