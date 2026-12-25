@@ -18,6 +18,8 @@ import {
   BaseAdvanced,
   requireForwardBase,
   materializeCandidate,
+  runJobGit,
+  GIT_FETCH_TIMEOUT_MS,
 } from './worker.mjs';
 
 const fixture = (secrets) => async (path) => {
@@ -879,4 +881,161 @@ test('merged PR refresh rejects an auto-merge whose reversed base delta does not
   assert.ok(log.some((args) => args[0] === 'merge-tree' && args.includes('--merge-base=' + next)));
   assert.equal(r.commit, commit);
   assert.equal(await raw('show', commit + ':.gitattributes'), '*.txt -text\n');
+});
+
+const pinnedFetch = [
+  '-c',
+  'core.hooksPath=/dev/null',
+  '-c',
+  'credential.helper=!gh auth git-credential',
+  '--git-dir=/tmp/synthetic-git',
+  'fetch',
+  '--no-tags',
+  'https://github.com/owner/repo.git',
+  'a'.repeat(40) + ':refs/heads/spectral-base',
+  'b'.repeat(40) + ':refs/heads/spectral-head',
+];
+const timeoutError = () =>
+  Object.assign(Error('Command failed'), { killed: true, signal: 'SIGTERM', stderr: '' });
+
+test('pinned Git fetch retries only once, with the exact same refs and five-minute timeout', async () => {
+  const calls = [],
+    notices = [],
+    delays = [];
+  const controller = new AbortController();
+  const result = await runJobGit(
+    pinnedFetch,
+    { signal: controller.signal, maxBuffer: 1234 },
+    {
+      run: async (bin, args, options) => {
+        calls.push({ bin, args, options });
+        if (calls.length === 1) throw timeoutError();
+        return 'fetched';
+      },
+      onRetry: () => notices.push(true),
+      pause: async (...args) => delays.push(args),
+    },
+  );
+  assert.equal(result, 'fetched');
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    assert.equal(call.bin, 'git');
+    assert.deepEqual(call.args, pinnedFetch);
+    assert.equal(call.options.timeout, GIT_FETCH_TIMEOUT_MS);
+    assert.equal(call.options.timeout, 300000);
+    assert.equal(call.options.maxBuffer, 1234);
+    assert.equal(call.options.signal, controller.signal);
+  }
+  assert.equal(notices.length, 1);
+  assert.equal(delays.length, 1);
+});
+
+test('persistent transient download failure stops after two attempts with a useful diagnostic', async () => {
+  let count = 0;
+  await assert.rejects(
+    runJobGit(
+      pinnedFetch,
+      {},
+      {
+        run: async () => {
+          count++;
+          throw Object.assign(Error('Command failed'), {
+            stderr: 'error: RPC failed; curl 92 HTTP/2 stream was not closed cleanly',
+          });
+        },
+        pause: async () => {},
+      },
+    ),
+    /Git source download failed after two attempts.*last attempt was interrupted/,
+  );
+  assert.equal(count, 2);
+});
+
+test('fetch authorization, missing refs, and rate limits are not retried; writes are never retried', async () => {
+  for (const stderr of [
+    'fatal: Authentication failed',
+    'fatal: remote error: upload-pack: not our ref',
+    'fatal: unable to access: The requested URL returned error: 403',
+    'HTTP 429 rate limit',
+    'fatal: no space left on device',
+  ]) {
+    let count = 0;
+    const error = Object.assign(Error('Command failed'), { stderr });
+    await assert.rejects(
+      runJobGit(
+        pinnedFetch,
+        {},
+        {
+          run: async () => {
+            count++;
+            throw error;
+          },
+          pause: assert.fail,
+        },
+      ),
+      (e) => e === error,
+    );
+    assert.equal(count, 1);
+  }
+  for (const operation of ['push', 'commit', 'update-ref', 'bundle']) {
+    let count = 0;
+    await assert.rejects(
+      runJobGit(
+        [...pinnedFetch.slice(0, 5), operation, 'fetch'],
+        { maxBuffer: 99 },
+        {
+          run: async (bin, args, options) => {
+            count++;
+            assert.equal(options.timeout, undefined);
+            throw timeoutError();
+          },
+          pause: assert.fail,
+        },
+      ),
+      /Command failed/,
+    );
+    assert.equal(count, 1);
+  }
+});
+
+test('canceling before or during retry never performs a second fetch', async () => {
+  const controller = new AbortController();
+  let count = 0;
+  await assert.rejects(
+    runJobGit(
+      pinnedFetch,
+      { signal: controller.signal },
+      {
+        run: async () => {
+          count++;
+          throw timeoutError();
+        },
+        onRetry: () => controller.abort(),
+        pause: async (ms, value, { signal }) => signal.throwIfAborted(),
+      },
+    ),
+    { name: 'AbortError' },
+  );
+  assert.equal(count, 1);
+  await assert.rejects(runJobGit(pinnedFetch, { signal: controller.signal }, { run: assert.fail }), {
+    name: 'AbortError',
+  });
+});
+
+test('actual execFile timeout is classified and retried without executing a Git mutation', async () => {
+  let count = 0;
+  const output = await runJobGit(
+    pinnedFetch,
+    {},
+    {
+      run: async () => {
+        if (++count === 1)
+          return cmd(process.execPath, ['-e', 'setTimeout(() => {}, 3000)'], { timeout: 30 });
+        return 'second attempt';
+      },
+      pause: async () => {},
+    },
+  );
+  assert.equal(output, 'second attempt');
+  assert.equal(count, 2);
 });
