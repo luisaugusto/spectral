@@ -974,7 +974,9 @@ export async function execute(
     }
   }
   event('Preparing pinned source on your Mac…');
-  const git = jobGit(run, signal, commitIdentity(account));
+  const git = jobGit(run, signal, commitIdentity(account), () =>
+    event('Git source download interrupted. Retrying once…'),
+  );
   await git('init', '--bare', bare);
   await git(
     'fetch',
@@ -1421,7 +1423,62 @@ export function commitIdentity(account) {
   return { name: login, email: id + '+' + login + '@users.noreply.github.com' };
 }
 
-function jobGit(run, signal, identity) {
+// Only source downloads get a longer deadline and a bounded retry. A
+// Git mutation may have taken effect even if its response was lost; never
+// retry push, commit, update-ref, or other operations here.
+export const GIT_FETCH_TIMEOUT_MS = 5 * 60 * 1000;
+function transientFetchFailure(error) {
+  const detail = String(error?.stderr || '');
+  if (
+    /authentication failed|permission denied|repository not found|could not read username|couldn't find remote ref|not our ref|unadvertised object|certificate problem|SSL certificate|no space left|(?:HTTP |returned error: )(?:401|403|404|429)|rate limit/i.test(
+      detail,
+    )
+  )
+    return null;
+  if (error?.code === 'ETIMEDOUT' || (error?.killed && error?.signal === 'SIGTERM')) return 'timed out';
+  if (
+    ['ECONNRESET', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'EPIPE'].includes(error?.code) ||
+    /connection (?:reset|timed out|refused)|operation timed out|could not resolve host|temporary failure in name resolution|remote end hung up unexpectedly|early EOF|RPC failed.*curl (?:18|28|52|55|56|92)|HTTP [5]\d\d|returned error: (?:408|500|502|503|504)/i.test(
+      detail,
+    )
+  )
+    return 'was interrupted';
+  return null;
+}
+
+export async function runJobGit(
+  args,
+  options,
+  { run = cmd, onRetry = () => {}, pause = waitAbortable } = {},
+) {
+  const signal = options.signal;
+  signal?.throwIfAborted();
+  // jobGit constructs these argv elements; identify the actual Git subcommand
+  // rather than matching a commit message or ref named "fetch".
+  if (args[0] !== '-c' || args[2] !== '-c' || !args[4]?.startsWith('--git-dir=') || args[5] !== 'fetch')
+    return run('git', args, options);
+  const fetchOptions = { ...options, timeout: GIT_FETCH_TIMEOUT_MS };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return await run('git', args, fetchOptions);
+    } catch (error) {
+      signal?.throwIfAborted();
+      const transient = transientFetchFailure(error);
+      if (!transient) throw error;
+      if (attempt === 1)
+        throw Error(
+          'Git source download failed after two attempts (up to 5 minutes each); the last attempt ' +
+            transient +
+            '. Check network connectivity and try again.',
+        );
+      onRetry();
+      await pause(1000, undefined, { signal });
+      signal?.throwIfAborted();
+    }
+  }
+}
+
+function jobGit(run, signal, identity, onRetry) {
   const env = {
     ...process.env,
     GIT_TERMINAL_PROMPT: '0',
@@ -1434,8 +1491,7 @@ function jobGit(run, signal, identity) {
     GIT_INDEX_FILE: path.join(run, 'index'),
   };
   return (...args) =>
-    cmd(
-      'git',
+    runJobGit(
       [
         '-c',
         'core.hooksPath=/dev/null',
@@ -1445,6 +1501,7 @@ function jobGit(run, signal, identity) {
         ...args,
       ],
       { env, signal, maxBuffer: 32 * 1024 * 1024 },
+      { onRetry },
     );
 }
 
