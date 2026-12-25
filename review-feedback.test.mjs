@@ -465,6 +465,7 @@ test('Claude discussion feedback requires a successful workflow receipt for the 
   assert.deepEqual(await load({ ...finding, body: header + 'Edited.' }), []);
   assert.deepEqual(await load(finding, run, receipt(finding).replace('4/', '5/')), []);
   for (const change of [
+    { event: 'pull_request' },
     { event: 'push' },
     { path: 'other.yml' },
     { conclusion: 'failure' },
