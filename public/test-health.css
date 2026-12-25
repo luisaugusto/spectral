@@ -111,3 +111,31 @@
 .th-chart-key.measured{background:var(--th-highlight)}
 .th-chart-key.approximate{background:#c3a1ff26;border-style:dashed}
 .th-chart-key.unknown{background:transparent;border-color:var(--th-muted);border-style:dotted}
+
+/* Suite health has three bounded content groups. Long savings and disabled
+   action explanations must wrap inside their tracks, not consume the suite name. */
+.th-suite-panel{container: suite-health / inline-size}
+.th-suite-row{
+  display:grid;
+  grid-template-columns:minmax(0,2fr) minmax(0,1.25fr) minmax(0,1fr);
+  align-items:start;
+  gap:16px;
+  overflow-wrap:anywhere;
+}
+.th-suite-row>*{min-width:0}
+.th-suite-info,.th-suite-actions{display:flex;flex-direction:column;align-items:flex-start;gap:6px}
+.th-suite-info>*,.th-suite-actions>*{max-width:100%;min-width:0}
+.th-suite-info .th-test-name{display:block}
+.th-suite-info p{margin:0}
+.th-suite-info .th-block{margin-top:0}
+.th-suite-row .th-regression{text-align:left}
+.th-suite-row .th-action-control{width:100%;min-width:0}
+.th-suite-row button{margin-left:0;white-space:normal;max-width:100%}
+@container suite-health (max-width:800px){
+  .th-suite-row{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+  .th-suite-info{grid-column:1/-1}
+}
+@container suite-health (max-width:480px){
+  .th-suite-row{grid-template-columns:minmax(0,1fr);gap:12px}
+  .th-suite-info{grid-column:auto}
+}

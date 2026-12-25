@@ -134,7 +134,14 @@ const unknown = {
   health: { status: 'unknown', reason: 'No matching cohort', baselineSamples: 0 },
 };
 const warnings = ['Duration increased across the comparable cohort'];
-function setup({ syncSnapshot, jobs = [], expensiveOnly = false, chartRuns = null, holdDetail = null } = {}) {
+function setup({
+  syncSnapshot,
+  jobs = [],
+  expensiveOnly = false,
+  chartRuns = null,
+  holdDetail = null,
+  suiteOverride = {},
+} = {}) {
   const root = new DOMNode('main'),
     calls = [],
     notices = [],
@@ -225,6 +232,7 @@ function setup({ syncSnapshot, jobs = [], expensiveOnly = false, chartRuns = nul
                 measuredCount: 2,
                 sharePct: 85,
                 latestSeconds: 140,
+                ...suiteOverride,
               },
             ],
         laneCounts: { suite: 2, checks: 1, metadata: 1, all: 4 },
@@ -446,6 +454,36 @@ test('suite lane defaults independently of branch, expenses show a free scenario
   assert.equal(button(root, 'Investigate'), undefined);
   assert.equal(button(root, 'Fix').disabled, true);
   assert.ok(contains(root, 'At least one prior comparable run required'));
+  assert.ok(calls.every((x) => !x.path.endsWith('/action')));
+});
+
+test('suite health groups readable identity, metrics and actions without losing disabled details', async () => {
+  const suiteId = 'GameJournalUITests/SessionRecapUITests';
+  const reason = 'Inventory changed; compare only matching suites.';
+  const actionReason = 'A prior comparable run is required. ' + 'LongUnbrokenExplanation'.repeat(8);
+  const { c, root, calls } = setup({
+    expensiveOnly: true,
+    suiteOverride: { id: suiteId, changedInventory: true, reason, actionReason },
+  });
+  await c.refresh();
+  const panel = walk(root).find((n) => n.className?.split(' ').includes('th-suite-panel'));
+  assert.ok(panel);
+  const row = walk(panel).find((n) => n.className?.split(' ').includes('th-suite-row'));
+  assert.deepEqual(
+    row.children.map((n) => n.className),
+    ['th-suite-info', 'th-regression', 'th-suite-actions'],
+  );
+  const [info, metrics, actions] = row.children;
+  assert.ok(contains(info, 'Inventory changed'));
+  assert.ok(contains(info, suiteId));
+  assert.ok(contains(info, reason));
+  assert.ok(contains(info, '3 cases'));
+  assert.ok(contains(metrics, 'Not billed savings'));
+  assert.ok(contains(actions, actionReason));
+  assert.equal(button(actions, 'Investigate').disabled, true);
+  button(actions, 'Suite details').fire('click');
+  await settle();
+  assert.ok(calls.some((x) => x.path.includes('/detail')));
   assert.ok(calls.every((x) => !x.path.endsWith('/action')));
 });
 
