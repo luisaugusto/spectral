@@ -77,7 +77,9 @@ function codexHasFindings(s) {
 }
 export const feedbackDigest = (items) => hash(items.map((x) => x.key).sort());
 // The Actions identity is shared across workflows. Only accept the exact
-// comment recorded by the trusted pull_request_target workflow in this repo.
+// comment recorded by the legacy trusted pull_request_target workflow in this repo.
+// The official Claude App uses its own bot identity; never broaden this receipt
+// verifier to ordinary pull_request runs.
 async function claudeComments(repo, n, discussion, read) {
   const verified = new Set();
   const runs = new Map();
