@@ -32,7 +32,7 @@ Spectral is a local-first developer workspace for macOS, with a multi-repository
 
 ## Run the demo
 
-Requires Node.js 22 or later. There are no npm dependencies.
+Requires Node.js 22 or later. There are no runtime npm dependencies.
 
 ```sh
 git clone https://github.com/luisaugusto/spectral.git
@@ -128,3 +128,29 @@ The base URL opens Project Management. Navigation updates the local hash URL so 
 URLs contain navigation identifiers only, no access tokens or test contents. The server independently verifies permissions for actions.
 
 Reports are stored locally under `.spectral/test-health/` (or `SPECTRAL_DATA/test-health/`). Do not commit the data directory, private test reports, or logs. See `docs/test-health.md` for supported report formats, historical seed import, comparable cohorts, and webhook setup. Estimated compute costs and workflow elapsed time are separate; unknown cost and coverage stay unknown. The Investigate and Fix actions are explicit NoMac workflows, not automatically triggered by monitoring or webhook events.
+
+## JavaScript quality checks
+
+With Node.js 22 or later, run these commands from a clean checkout.
+
+```sh
+npm ci --ignore-scripts
+npm run lint
+npm run format:check
+npm test
+```
+
+Use `npm run lint:fix` for automatic ESLint fixes and `npm run format` to apply
+Prettier. Review the diff and rerun the checks. ESLint uses Node globals for
+ES modules and browser globals under `public/`. Prettier covers JavaScript,
+the package manifest and workflow YAML. The lockfile is managed by npm.
+Generated job data and screenshots under `.spectral/` and installed packages
+under `node_modules/` are excluded. ESLint permits control-byte patterns in
+modules that filter those characters.
+
+### GitHub rollout
+
+Ubuntu runs lint and formatting on pull requests and merge groups. The quality
+workflow uses a read-only token and disables credential persistence during
+checkout. Verify the checks on a pull request, including fork behavior, and
+on any active merge queue before making them required.

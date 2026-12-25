@@ -1,20 +1,75 @@
-import {pendingActions} from './public/pending.js';
-import {test} from 'node:test';
+import { pendingActions } from './public/pending.js';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
-import {runInNewContext as vm} from 'node:vm';
-import {JOBS,prState as pstatus,repairAction,canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,statusName,recentDone,closedIssuesUrl,jobIssues,jobTouches,issueActions,commonBatchActions,canImplementIssue,validRepo,normalizeRepositorySelection,canPublishDraft,prActionVersion} from './core.mjs';
-const runInNewContext=(src,ctx)=>vm(src,{pendingActions,JOBS,pstatus,repairAction,canQueue,canEnableAutoMerge,canEnableAutoMergeDuringRepair,statusName,recentDone,closedIssuesUrl,jobIssues,jobTouches,issueActions,commonBatchActions,canImplementIssue,validRepo,normalizeRepositorySelection,canPublishDraft,prActionVersion,...ctx});
+import { readFileSync } from 'node:fs';
+import { runInNewContext as vm } from 'node:vm';
+import {
+  JOBS,
+  prState as pstatus,
+  repairAction,
+  canQueue,
+  canEnableAutoMerge,
+  canEnableAutoMergeDuringRepair,
+  statusName,
+  recentDone,
+  closedIssuesUrl,
+  jobIssues,
+  jobTouches,
+  issueActions,
+  commonBatchActions,
+  canImplementIssue,
+  validRepo,
+  normalizeRepositorySelection,
+  canPublishDraft,
+  prActionVersion,
+} from './core.mjs';
+const runInNewContext = (src, ctx) =>
+  vm(src, {
+    pendingActions,
+    JOBS,
+    pstatus,
+    repairAction,
+    canQueue,
+    canEnableAutoMerge,
+    canEnableAutoMergeDuringRepair,
+    statusName,
+    recentDone,
+    closedIssuesUrl,
+    jobIssues,
+    jobTouches,
+    issueActions,
+    commonBatchActions,
+    canImplementIssue,
+    validRepo,
+    normalizeRepositorySelection,
+    canPublishDraft,
+    prActionVersion,
+    ...ctx,
+  });
 
-const source=readFileSync(new URL('./public/board.js',import.meta.url),'utf8').replace(/^import[^\n]+\n/gm,'');
-function setup(){
- const node={addEventListener(){},matches(){return false}};
- const calls=[],notices=[];
- const context={
-  document:{getElementById:()=>node},window:{addEventListener(){}},
-  fetch:()=>new Promise(()=>{}),calls,notices,
- };
- const invoke=runInNewContext(source+`
+const source = readFileSync(new URL('./public/board.js', import.meta.url), 'utf8').replace(
+  /^import\s+[^;]+;\s*/gm,
+  '',
+);
+function setup() {
+  const node = {
+    addEventListener() {},
+    matches() {
+      return false;
+    },
+  };
+  const calls = [],
+    notices = [];
+  const context = {
+    document: { getElementById: () => node },
+    window: { addEventListener() {} },
+    fetch: () => new Promise(() => {}),
+    calls,
+    notices,
+  };
+  const invoke = runInNewContext(
+    source +
+      `
  repositories=['org/project','other/project'];boards.set('org/project',{repo:'org/project',writable:true,jobs:[],workerReady:true});boards.set('other/project',{repo:'other/project',writable:true,jobs:[],workerReady:true});
  draw=()=>{};load=async()=>{};
  notice=(msg,bad)=>notices.push({msg,bad});
@@ -24,161 +79,281 @@ function setup(){
   return {run:{id:'new-job-'+body.issue,state:'running',issue:body.issue,pr:body.pr}};
  };
  (kind,issue,pr,feedback,r='org/project')=>act(r,kind,issue==null?null:{number:issue},pr?{number:pr,sha:'expected'}:null,undefined,feedback);
- `,context);
- return {invoke,calls,notices};
+ `,
+    context,
+  );
+  return { invoke, calls, notices };
 }
-test('all live workflow buttons dispatch directly and show no launch banner',async()=>{
- const {invoke,calls,notices}=setup();
- const jobs=Object.keys(JOBS);
- for(const [idx,kind] of jobs.entries())await invoke(kind,idx+1,idx>=2?idx+11:undefined,idx>=5?'feedback-snapshot':undefined);
- assert.deepEqual(calls.map(c=>c.body.kind),jobs);
- assert.ok(calls.every(c=>c.path==='/api/action'));
- assert.equal(calls[4].body.sha,'expected');
- assert.deepEqual(notices.filter(n=>n.msg).map(n=>[n.msg,n.bad]),[['NoMac unavailable. Check the current state and try again.',true]]);
- assert.equal(calls[5].body.feedback,'feedback-snapshot');
- await invoke('fix-both',5,15);
- assert.equal(calls.length,jobs.length,'does not launch another repair on an active issue');
- await invoke('fix-both',5,15,undefined,'other/project');
- assert.equal(calls.at(-1).body.repo,'other/project','same issue number in another repository is independent');
- await invoke('fix-comments',null,81,'feedback');
- assert.equal(calls.at(-1).body.issue,null);assert.equal(calls.at(-1).body.pr,81);
+test('all live workflow buttons dispatch directly and show no launch banner', async () => {
+  const { invoke, calls, notices } = setup();
+  const jobs = Object.keys(JOBS);
+  for (const [idx, kind] of jobs.entries())
+    await invoke(kind, idx + 1, idx >= 2 ? idx + 11 : undefined, idx >= 5 ? 'feedback-snapshot' : undefined);
+  assert.deepEqual(
+    calls.map((c) => c.body.kind),
+    jobs,
+  );
+  assert.ok(calls.every((c) => c.path === '/api/action'));
+  assert.equal(calls[4].body.sha, 'expected');
+  assert.deepEqual(
+    notices.filter((n) => n.msg).map((n) => [n.msg, n.bad]),
+    [['NoMac unavailable. Check the current state and try again.', true]],
+  );
+  assert.equal(calls[5].body.feedback, 'feedback-snapshot');
+  await invoke('fix-both', 5, 15);
+  assert.equal(calls.length, jobs.length, 'does not launch another repair on an active issue');
+  await invoke('fix-both', 5, 15, undefined, 'other/project');
+  assert.equal(
+    calls.at(-1).body.repo,
+    'other/project',
+    'same issue number in another repository is independent',
+  );
+  await invoke('fix-comments', null, 81, 'feedback');
+  assert.equal(calls.at(-1).body.issue, null);
+  assert.equal(calls.at(-1).body.pr, 81);
 });
-test('merge, queue, and close actions send on the first click without confirmation',async()=>{
- const {invoke,calls}=setup();
- const actions=['merge','queue','not-planned','duplicate','disable-auto','close-done'];
- for(const kind of actions)await invoke(kind,1,['not-planned','duplicate','close-done'].includes(kind)?undefined:10);
- assert.deepEqual(calls.map(c=>c.body.kind),actions);
- assert.equal(calls[0].body.sha,'expected');
- assert.doesNotMatch(source,/confirmInline|Confirm discard/);
+test('merge, queue, and close actions send on the first click without confirmation', async () => {
+  const { invoke, calls } = setup();
+  const actions = ['merge', 'queue', 'not-planned', 'duplicate', 'disable-auto', 'close-done'];
+  for (const kind of actions)
+    await invoke(kind, 1, ['not-planned', 'duplicate', 'close-done'].includes(kind) ? undefined : 10);
+  assert.deepEqual(
+    calls.map((c) => c.body.kind),
+    actions,
+  );
+  assert.equal(calls[0].body.sha, 'expected');
+  assert.doesNotMatch(source, /confirmInline|Confirm discard/);
 });
-test('Merge when Ready enables auto-merge directly with no banner',async()=>{
- const {invoke,calls,notices}=setup();
- await invoke('ready',1,10);
- assert.equal(calls.length,1);
- assert.equal(calls[0].body.kind,'ready');
- assert.equal(calls[0].body.sha,'expected');
- assert.ok(notices.every(n=>!n.msg));
+test('Merge when Ready enables auto-merge directly with no banner', async () => {
+  const { invoke, calls, notices } = setup();
+  await invoke('ready', 1, 10);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.kind, 'ready');
+  assert.equal(calls[0].body.sha, 'expected');
+  assert.ok(notices.every((n) => !n.msg));
 });
 
-test('desktop alerts are opt-in, generic and not repeated by the next poll',async()=>{
- const stub={addEventListener(){}};
- const storage=new Map(), shown=[];
- // Initialize from the current feed on first view and never replay its history.
- const context={
-  document:{getElementById:()=>stub},window:{addEventListener(){}},fetch:()=>new Promise(()=>{}),
-  localStorage:{getItem:key=>storage.get(key)??null,setItem:(k,v)=>storage.set(k,String(v))},
-  Notification:class{static permission='granted';constructor(title,options){shown.push({title,...options})}},
-  events:[{id:1,kind:'issue',to:'Sensitive title'}],
- };
- const app=runInNewContext(source+`
+test('desktop alerts are opt-in, generic and not repeated by the next poll', async () => {
+  const stub = { addEventListener() {} };
+  const storage = new Map(),
+    shown = [];
+  // Initialize from the current feed on first view and never replay its history.
+  const context = {
+    document: { getElementById: () => stub },
+    window: { addEventListener() {} },
+    fetch: () => new Promise(() => {}),
+    localStorage: {
+      getItem: (key) => storage.get(key) ?? null,
+      setItem: (k, v) => storage.set(k, String(v)),
+    },
+    Notification: class {
+      static permission = 'granted';
+      constructor(title, options) {
+        shown.push({ title, ...options });
+      }
+    },
+    events: [{ id: 1, kind: 'issue', to: 'Sensitive title' }],
+  };
+  const app = runInNewContext(
+    source +
+      `
  repositories=['org/project'];drawNotifications=()=>{};
  req=async()=>({events,issueSync:true,supported:true});
  ({pollNotifications,enable:()=>writeLocal(notifySettings,'on')});
- `,context);
- await app.pollNotifications();
- context.events.push({id:2,kind:'job',title:'Job completed'});
- await app.pollNotifications();
- assert.equal(shown.length,0);
- app.enable();
- context.events.push({id:3,kind:'issue',to:'Sensitive title'});
- await app.pollNotifications();await app.pollNotifications();
- assert.equal(shown.length,1);
- assert.equal(shown[0].body,'An issue moved to a different status.');
+ `,
+    context,
+  );
+  await app.pollNotifications();
+  context.events.push({ id: 2, kind: 'job', title: 'Job completed' });
+  await app.pollNotifications();
+  assert.equal(shown.length, 0);
+  app.enable();
+  context.events.push({ id: 3, kind: 'issue', to: 'Sensitive title' });
+  await app.pollNotifications();
+  await app.pollNotifications();
+  assert.equal(shown.length, 1);
+  assert.equal(shown[0].body, 'An issue moved to a different status.');
 });
 
-test('toasts dismiss or expire without hiding errors on a timer',()=>{
- const nodes=new Map();
- const lookup=id=>{
-  if(!nodes.has(id))nodes.set(id,{addEventListener(){},setAttribute(key,value){this[key]=value;}});
-  return nodes.get(id);
- };
- const timers=new Map();let id=0;
- const open=runInNewContext(source+'\nnotice;',{
-  document:{getElementById:lookup},window:{addEventListener(){}},fetch:()=>new Promise(()=>{}),
-  setTimeout:callback=>{timers.set(++id,callback);return id;},clearTimeout:id=>timers.delete(id),
- });
- open('Saved');
- assert.equal(lookup('notice').className,'toast');
- assert.equal(lookup('notice').hidden,false);
- assert.equal(lookup('toast-message').textContent,'Saved');
- assert.equal(lookup('toast-message').role,'status');
- assert.equal(timers.size,1);
- [...timers.values()][0]();
- assert.equal(lookup('notice').hidden,true);
- open('Could not save',true);
- assert.equal(lookup('toast-message').role,'alert');
- assert.equal(timers.size,0);
- open('');
- assert.equal(lookup('notice').hidden,true);
+test('toasts dismiss or expire without hiding errors on a timer', () => {
+  const nodes = new Map();
+  const lookup = (id) => {
+    if (!nodes.has(id))
+      nodes.set(id, {
+        addEventListener() {},
+        setAttribute(key, value) {
+          this[key] = value;
+        },
+      });
+    return nodes.get(id);
+  };
+  const timers = new Map();
+  let id = 0;
+  const open = runInNewContext(source + '\nnotice;', {
+    document: { getElementById: lookup },
+    window: { addEventListener() {} },
+    fetch: () => new Promise(() => {}),
+    setTimeout: (callback) => {
+      timers.set(++id, callback);
+      return id;
+    },
+    clearTimeout: (id) => timers.delete(id),
+  });
+  open('Saved');
+  assert.equal(lookup('notice').className, 'toast');
+  assert.equal(lookup('notice').hidden, false);
+  assert.equal(lookup('toast-message').textContent, 'Saved');
+  assert.equal(lookup('toast-message').role, 'status');
+  assert.equal(timers.size, 1);
+  [...timers.values()][0]();
+  assert.equal(lookup('notice').hidden, true);
+  open('Could not save', true);
+  assert.equal(lookup('toast-message').role, 'alert');
+  assert.equal(timers.size, 0);
+  open('');
+  assert.equal(lookup('notice').hidden, true);
 });
 
-
-test('Legacy closed issue helper is capped at ten by update timestamp, not issue number or input order',()=>{
- const oldest={number:999,state:'closed',updatedAt:'2025-01-01'};
- const closed=Array.from({length:12},(_,i)=>({number:100-i,state:'closed',updatedAt:'2026-12-'+String(i+1).padStart(2,'0')}));
- const open={number:1500,state:'open',updatedAt:'2026-12-30'};
- assert.deepEqual(recentDone([oldest,open,...closed]).map(i=>i.number),[89,90,91,92,93,94,95,96,97,98]);
- const url=new URL(closedIssuesUrl('owner/my-repo'));
- assert.equal(url.pathname,'/owner/my-repo/issues');
- assert.equal(url.searchParams.get('q'),'is:issue is:closed sort:updated-desc');
- assert.equal(closedIssuesUrl('demo/spectral'),null);
- assert.doesNotMatch(readFileSync(new URL('./public/index.html',import.meta.url),'utf8'),/Include closed|id="closed"/);
+test('Legacy closed issue helper is capped at ten by update timestamp, not issue number or input order', () => {
+  const oldest = { number: 999, state: 'closed', updatedAt: '2025-01-01' };
+  const closed = Array.from({ length: 12 }, (_, i) => ({
+    number: 100 - i,
+    state: 'closed',
+    updatedAt: '2026-12-' + String(i + 1).padStart(2, '0'),
+  }));
+  const open = { number: 1500, state: 'open', updatedAt: '2026-12-30' };
+  assert.deepEqual(
+    recentDone([oldest, open, ...closed]).map((i) => i.number),
+    [89, 90, 91, 92, 93, 94, 95, 96, 97, 98],
+  );
+  const url = new URL(closedIssuesUrl('owner/my-repo'));
+  assert.equal(url.pathname, '/owner/my-repo/issues');
+  assert.equal(url.searchParams.get('q'), 'is:issue is:closed sort:updated-desc');
+  assert.equal(closedIssuesUrl('demo/spectral'), null);
+  assert.doesNotMatch(
+    readFileSync(new URL('./public/index.html', import.meta.url), 'utf8'),
+    /Include closed|id="closed"/,
+  );
 });
 
-test('combined projection separates issues, open PRs, queue, and blocked issue visibility',()=>{
- const stub={addEventListener(){}};
- const rows=runInNewContext(source+`
+test('combined projection separates issues, open PRs, queue, and blocked issue visibility', () => {
+  const stub = { addEventListener() {} };
+  const rows = runInNewContext(
+    source +
+      `
  repositories=['org/a','org/b'];
  const issue=(number,opts={})=>({number,title:'Shared title',state:'open',status:{name:'Backlog'},type:'Task',labels:[],blockers:[],prs:[],...opts});
  const pull=(number,opts={})=>({number,title:'Proposed change',state:'OPEN',linkedIssues:[],...opts});
  boards.set('org/a',{issues:[issue(1),issue(2,{blockers:[{number:1}]}),issue(3,{prs:[pull(100)]}),issue(4,{status:{name:'In progress'}})],pullRequests:[pull(100),pull(101,{queued:true})],jobs:[]});
  boards.set('org/b',{issues:[issue(1)],pullRequests:[pull(100)],jobs:[]});
- const a=visibleRows('');showBlocked=true;const b=visibleRows('');({a:a.result.map(x=>x.map(row=>row.r+':'+(row.i||row.p).number)),blocked:a.blocked.length,b:b.result.map(x=>x.length)});`,{document:{getElementById:()=>stub},window:{addEventListener(){}},fetch:()=>new Promise(()=>{})});
- assert.deepEqual(JSON.parse(JSON.stringify(rows)),{a:[['org/a:1','org/b:1'],['org/a:4'],['org/a:100','org/b:100'],['org/a:101']],blocked:1,b:[3,1,2,1]});
+ const a=visibleRows('');showBlocked=true;const b=visibleRows('');({a:a.result.map(x=>x.map(row=>row.r+':'+(row.i||row.p).number)),blocked:a.blocked.length,b:b.result.map(x=>x.length)});`,
+    {
+      document: { getElementById: () => stub },
+      window: { addEventListener() {} },
+      fetch: () => new Promise(() => {}),
+    },
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(rows)), {
+    a: [['org/a:1', 'org/b:1'], ['org/a:4'], ['org/a:100', 'org/b:100'], ['org/a:101']],
+    blocked: 1,
+    b: [3, 1, 2, 1],
+  });
 });
 
-test('draft PR status shows checks without redundant visual Draft text and retains the publish-only action',()=>{
- class Node{
-  constructor(tag){this.tag=tag;this.children=[];this.attrs={};this._text='';}
-  set textContent(value){this._text=String(value)}
-  get textContent(){return this._text+this.children.map(n=>n.textContent).join('')}
-  get childElementCount(){return this.children.length}
-  addEventListener(){}
-  setAttribute(key,value){this.attrs[key]=value}
-  append(...children){this.children.push(...children)}
- }
- const stub=new Node('div'),document={getElementById:()=>stub,createElement:tag=>new Node(tag)};
- const {card,menu}=runInNewContext(source+`
+test('draft PR status shows checks without redundant visual Draft text and retains the publish-only action', () => {
+  class Node {
+    constructor(tag) {
+      this.tag = tag;
+      this.children = [];
+      this.attrs = {};
+      this._text = '';
+    }
+    set textContent(value) {
+      this._text = String(value);
+    }
+    get textContent() {
+      return this._text + this.children.map((n) => n.textContent).join('');
+    }
+    get childElementCount() {
+      return this.children.length;
+    }
+    addEventListener() {}
+    setAttribute(key, value) {
+      this.attrs[key] = value;
+    }
+    append(...children) {
+      this.children.push(...children);
+    }
+  }
+  const stub = new Node('div'),
+    document = { getElementById: () => stub, createElement: (tag) => new Node(tag) };
+  const { card, menu } = runInNewContext(
+    source +
+      `
  const repo='org/project';boards.set(repo,{repo,writable:true,workerReady:true,jobs:[],issues:[]});
  const p={number:97,title:'Example draft',state:'OPEN',draft:true,queued:false,auto:false,mergeable:'MERGEABLE',mergeState:'CLEAN',rollup:'SUCCESS',linkedIssues:[]};
  const card=prCard(repo,p),menu=document.createElement('div');
  showMenu=(anchor,title,render)=>render(menu);document.getElementById().matches=()=>false;
  prMenu({},repo,p);({card,menu});
- `,{document,window:{addEventListener(){}},fetch:()=>new Promise(()=>{})});
- const walk=n=>[n,...n.children.flatMap(walk)];
- assert.equal(card.attrs['aria-label'],'Draft pull request #97');
- assert.equal(walk(card).find(n=>n.className==='card-status').textContent,'✓ Checks passed');
- assert.ok(!walk(card).some(n=>n.tag==='button'&&n.textContent==='Publish draft PR'));
- assert.ok(walk(menu).some(n=>n.tag==='button'&&n.textContent==='Publish draft PR'&&!n.disabled));
- assert.ok(!walk(menu).some(n=>n.tag==='button'&&['Merge','Merge when Ready','Add to Merge Queue'].includes(n.textContent)));
+ `,
+    { document, window: { addEventListener() {} }, fetch: () => new Promise(() => {}) },
+  );
+  const walk = (n) => [n, ...n.children.flatMap(walk)];
+  assert.equal(card.attrs['aria-label'], 'Draft pull request #97');
+  assert.equal(walk(card).find((n) => n.className === 'card-status').textContent, '✓ Checks passed');
+  assert.ok(!walk(card).some((n) => n.tag === 'button' && n.textContent === 'Publish draft PR'));
+  assert.ok(
+    walk(menu).some((n) => n.tag === 'button' && n.textContent === 'Publish draft PR' && !n.disabled),
+  );
+  assert.ok(
+    !walk(menu).some(
+      (n) =>
+        n.tag === 'button' && ['Merge', 'Merge when Ready', 'Add to Merge Queue'].includes(n.textContent),
+    ),
+  );
 });
 
-test('PR cards do not fetch feedback until the requested menu opens; loading and stale review data cannot start a repair',async()=>{
- class Node{
-  constructor(tag){this.tag=tag;this.children=[];this.attrs={};this._text='';}
-  set textContent(value){this._text=String(value)}
-  get textContent(){return this._text+this.children.map(n=>n.textContent).join('')}
-  get childElementCount(){return this.children.length}
-  addEventListener(){}
-  setAttribute(key,value){this.attrs[key]=value}
-  append(...children){this.children.push(...children)}
-  replaceChildren(...children){this.children=children}
-  matches(){return this.open===true}
-  querySelector(){return this}
-  focus(){}
- }
- const stub=new Node('div'),document={getElementById:()=>stub,createElement:tag=>new Node(tag)},calls=[];
- const app=runInNewContext(source+`
+test('PR cards do not fetch feedback until the requested menu opens; loading and stale review data cannot start a repair', async () => {
+  class Node {
+    constructor(tag) {
+      this.tag = tag;
+      this.children = [];
+      this.attrs = {};
+      this._text = '';
+    }
+    set textContent(value) {
+      this._text = String(value);
+    }
+    get textContent() {
+      return this._text + this.children.map((n) => n.textContent).join('');
+    }
+    get childElementCount() {
+      return this.children.length;
+    }
+    addEventListener() {}
+    setAttribute(key, value) {
+      this.attrs[key] = value;
+    }
+    append(...children) {
+      this.children.push(...children);
+    }
+    replaceChildren(...children) {
+      this.children = children;
+    }
+    matches() {
+      return this.open === true;
+    }
+    querySelector() {
+      return this;
+    }
+    focus() {}
+  }
+  const stub = new Node('div'),
+    document = { getElementById: () => stub, createElement: (tag) => new Node(tag) },
+    calls = [];
+  const app = runInNewContext(
+    source +
+      `
  const repo='org/project';boards.set(repo,{repo,writable:true,workerReady:true,jobs:[],issues:[]});
  const p=n=>({number:n,title:'PR',url:'https://github.com/org/project/pull/'+n,state:'OPEN',draft:false,queued:false,auto:false,headRepo:repo,sha:'head',mergeable:'MERGEABLE',mergeState:'BLOCKED',rollup:'FAILURE',linkedIssues:[]});
  reviewFeedback=true;draw=()=>{};placeMenu=()=>{};
@@ -186,31 +361,72 @@ test('PR cards do not fetch feedback until the requested menu opens; loading and
  let answer;
  req=async (path,body)=>{calls.push({path,body});return new Promise(r=>answer=r)};
  ({render:()=>{prCard(repo,p(1));prCard(repo,p(2));},open:n=>prMenu({},repo,p(n)),answer:x=>answer(x),menu:dropdown});
- `,{document,window:{addEventListener(){}},fetch:()=>new Promise(()=>{}),calls});
- app.render();app.render();assert.equal(calls.length,0);
- app.open(2);assert.equal(calls.length,1);assert.equal(calls[0].body.pr,2);
- assert.match(app.menu.textContent,/Loading review feedback/);
- app.answer({count:3,digest:'old',stale:true,retryAt:Date.now()+60000,error:'Rate limited'});
- await new Promise(r=>setImmediate(r));
- const walk=n=>[n,...n.children.flatMap(walk)];
- assert.match(app.menu.textContent,/3 unaddressed review items · last known/);
- assert.ok(walk(app.menu).some(n=>n.tag==='button'&&n.textContent==='Fix Checks & Address Comments'&&n.disabled));
- app.render();assert.equal(calls.length,1);
+ `,
+    { document, window: { addEventListener() {} }, fetch: () => new Promise(() => {}), calls },
+  );
+  app.render();
+  app.render();
+  assert.equal(calls.length, 0);
+  app.open(2);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.pr, 2);
+  assert.match(app.menu.textContent, /Loading review feedback/);
+  app.answer({ count: 3, digest: 'old', stale: true, retryAt: Date.now() + 60000, error: 'Rate limited' });
+  await new Promise((r) => setImmediate(r));
+  const walk = (n) => [n, ...n.children.flatMap(walk)];
+  assert.match(app.menu.textContent, /3 unaddressed review items · last known/);
+  assert.ok(
+    walk(app.menu).some(
+      (n) => n.tag === 'button' && n.textContent === 'Fix Checks & Address Comments' && n.disabled,
+    ),
+  );
+  app.render();
+  assert.equal(calls.length, 1);
 });
 
-test('refreshed repair review labels base updates separately and renders complete proposal with an explicit approval',async()=>{
- class Node{
-  constructor(tag){this.tag=tag;this.children=[];this.attrs={};this._text='';this.events={};}
-  get textContent(){return this._text+this.children.map(n=>n.textContent).join('')}
-  set textContent(v){this._text=String(v)}
-  addEventListener(name,fn){this.events[name]=fn}
-  setAttribute(k,v){this.attrs[k]=v}
-  append(...children){this.children.push(...children)}
-  replaceChildren(...children){this.children=children}
-  matches(){return false}
- }
- const nodes=new Map(),document={getElementById:id=>{if(!nodes.has(id))nodes.set(id,new Node('div'));return nodes.get(id)},createElement:tag=>new Node(tag)},calls=[];
- const app=runInNewContext(source+`
+test('refreshed repair review labels base updates separately and renders complete proposal with an explicit approval', async () => {
+  class Node {
+    constructor(tag) {
+      this.tag = tag;
+      this.children = [];
+      this.attrs = {};
+      this._text = '';
+      this.events = {};
+    }
+    get textContent() {
+      return this._text + this.children.map((n) => n.textContent).join('');
+    }
+    set textContent(v) {
+      this._text = String(v);
+    }
+    addEventListener(name, fn) {
+      this.events[name] = fn;
+    }
+    setAttribute(k, v) {
+      this.attrs[k] = v;
+    }
+    append(...children) {
+      this.children.push(...children);
+    }
+    replaceChildren(...children) {
+      this.children = children;
+    }
+    matches() {
+      return false;
+    }
+  }
+  const nodes = new Map(),
+    document = {
+      getElementById: (id) => {
+        if (!nodes.has(id)) nodes.set(id, new Node('div'));
+        return nodes.get(id);
+      },
+      createElement: (tag) => new Node(tag),
+    },
+    calls = [];
+  const app = runInNewContext(
+    source +
+      `
  const panel=document.createElement('div');
  show=(title,id)=>{dialogJob=id;dialog.open=true;$('dialog-title').textContent=title;return panel};
  req=async(path,payload)=>{
@@ -218,31 +434,69 @@ test('refreshed repair review labels base updates separately and renders complet
   return {refreshed:true,repair:true,includesBase:true,baseDiff:'PR scope only',diff:'FULL: includes base update',digest:'new-digest',paths:['.github/workflows/review.yml'],target:'pr',repo:'org/project'};
  };
  ({open:()=>reviewNote({id:'saved'}),panel});
- `,{document,window:{addEventListener(){}},fetch:()=>new Promise(()=>{}),calls});
- await app.open();
- const walk=n=>[n,...n.children.flatMap(walk)];
- assert.deepEqual(calls.map(x=>x.choice),['show']);
- assert.match(app.panel.textContent,/Upstream files are not new repair edits/);
- assert.match(app.panel.textContent,/Prior checks ran on the earlier base/);
- const full=walk(app.panel).find(n=>n.attrs['aria-label']==='Proposed Git diff');
- const scoped=walk(app.panel).find(n=>n.attrs['aria-label']==='PR content relative to latest base');
- assert.equal(full.textContent,'FULL: includes base update');assert.equal(scoped.textContent,'PR scope only');
- assert.ok(walk(app.panel).some(n=>n.tag==='button'&&n.textContent==='Approve and publish'&&!n.disabled));
+ `,
+    { document, window: { addEventListener() {} }, fetch: () => new Promise(() => {}), calls },
+  );
+  await app.open();
+  const walk = (n) => [n, ...n.children.flatMap(walk)];
+  assert.deepEqual(
+    calls.map((x) => x.choice),
+    ['show'],
+  );
+  assert.match(app.panel.textContent, /Upstream files are not new repair edits/);
+  assert.match(app.panel.textContent, /Prior checks ran on the earlier base/);
+  const full = walk(app.panel).find((n) => n.attrs['aria-label'] === 'Proposed Git diff');
+  const scoped = walk(app.panel).find((n) => n.attrs['aria-label'] === 'PR content relative to latest base');
+  assert.equal(full.textContent, 'FULL: includes base update');
+  assert.equal(scoped.textContent, 'PR scope only');
+  assert.ok(
+    walk(app.panel).some((n) => n.tag === 'button' && n.textContent === 'Approve and publish' && !n.disabled),
+  );
 });
 
-test('partial review shows reported evidence, does not claim verified findings and sends explicit partial acknowledgement only upon click',async()=>{
- class Node{
-  constructor(tag){this.tag=tag;this.children=[];this.attrs={};this._text='';this.events={};}
-  get textContent(){return this._text+this.children.map(n=>n.textContent).join('')}
-  set textContent(v){this._text=String(v)}
-  addEventListener(name,fn){this.events[name]=fn}
-  setAttribute(k,v){this.attrs[k]=v}
-  append(...children){this.children.push(...children)}
-  replaceChildren(...children){this.children=children}
-  matches(){return false}
- }
- const nodes=new Map(),document={getElementById:id=>{if(!nodes.has(id))nodes.set(id,new Node('div'));return nodes.get(id)},createElement:tag=>new Node(tag)},calls=[];
- const app=runInNewContext(source+`
+test('partial review shows reported evidence, does not claim verified findings and sends explicit partial acknowledgement only upon click', async () => {
+  class Node {
+    constructor(tag) {
+      this.tag = tag;
+      this.children = [];
+      this.attrs = {};
+      this._text = '';
+      this.events = {};
+    }
+    get textContent() {
+      return this._text + this.children.map((n) => n.textContent).join('');
+    }
+    set textContent(v) {
+      this._text = String(v);
+    }
+    addEventListener(name, fn) {
+      this.events[name] = fn;
+    }
+    setAttribute(k, v) {
+      this.attrs[k] = v;
+    }
+    append(...children) {
+      this.children.push(...children);
+    }
+    replaceChildren(...children) {
+      this.children = children;
+    }
+    matches() {
+      return false;
+    }
+  }
+  const nodes = new Map(),
+    document = {
+      getElementById: (id) => {
+        if (!nodes.has(id)) nodes.set(id, new Node('div'));
+        return nodes.get(id);
+      },
+      createElement: (tag) => new Node(tag),
+    },
+    calls = [];
+  const app = runInNewContext(
+    source +
+      `
  const panel=document.createElement('div');
  show=(title,id)=>{dialogJob=id;dialog.open=true;$('dialog-title').textContent=title;return panel};
  req=async(path,payload)=>{
@@ -251,31 +505,72 @@ test('partial review shows reported evidence, does not claim verified findings a
   return {repair:true,partial:{summary:'Some changes staged',evidence:'CodeQL still unverified',findings:[{path:'source.txt',reported:'fixed',note:'Agent claimed a fix'}]},diff:'full exact patch',digest:'partial-digest',paths:[],target:'pr',repo:'org/project'};
  };
  ({open:()=>reviewNote({id:'saved'}),panel});
- `,{document,window:{addEventListener(){}},fetch:()=>new Promise(()=>{}),calls});
- await app.open();const walk=n=>[n,...n.children.flatMap(walk)];
- assert.deepEqual(calls.map(x=>x.choice),['show']);assert.match(app.panel.textContent,/Partial repair — not fully verified/);
- assert.match(app.panel.textContent,/CodeQL still unverified/);assert.match(app.panel.textContent,/Reported fixed \(not verified\)/);
- assert.match(app.panel.textContent,/full exact patch/);
- const button=walk(app.panel).find(n=>n.tag==='button'&&n.textContent==='Approve and publish partial repair');
- assert.ok(button);await button.events.click();assert.equal(calls[1].acknowledgePartial,true);assert.equal(calls[1].digest,'partial-digest');
+ `,
+    { document, window: { addEventListener() {} }, fetch: () => new Promise(() => {}), calls },
+  );
+  await app.open();
+  const walk = (n) => [n, ...n.children.flatMap(walk)];
+  assert.deepEqual(
+    calls.map((x) => x.choice),
+    ['show'],
+  );
+  assert.match(app.panel.textContent, /Partial repair — not fully verified/);
+  assert.match(app.panel.textContent, /CodeQL still unverified/);
+  assert.match(app.panel.textContent, /Reported fixed \(not verified\)/);
+  assert.match(app.panel.textContent, /full exact patch/);
+  const button = walk(app.panel).find(
+    (n) => n.tag === 'button' && n.textContent === 'Approve and publish partial repair',
+  );
+  assert.ok(button);
+  await button.events.click();
+  assert.equal(calls[1].acknowledgePartial, true);
+  assert.equal(calls[1].digest, 'partial-digest');
 });
 
-test('PR menu recovers from board invalidation without an artificial feedback cooldown and keeps stale actions disabled',async()=>{
- class Node{
-  constructor(tag){this.tag=tag;this.children=[];this.attrs={};this._text='';this.events={};}
-  get textContent(){return this._text+this.children.map(n=>n.textContent).join('')}
-  set textContent(v){this._text=String(v)}
-  get childElementCount(){return this.children.length}
-  addEventListener(name,fn){this.events[name]=fn}
-  setAttribute(k,v){this.attrs[k]=v}
-  append(...children){this.children.push(...children)}
-  replaceChildren(...children){this.children=children}
-  matches(){return this.open===true}
-  querySelector(){return this}
-  focus(){}
- }
- const stub=new Node('div'),document={getElementById:()=>stub,createElement:tag=>new Node(tag)},calls=[];
- const app=runInNewContext(source+`
+test('PR menu recovers from board invalidation without an artificial feedback cooldown and keeps stale actions disabled', async () => {
+  class Node {
+    constructor(tag) {
+      this.tag = tag;
+      this.children = [];
+      this.attrs = {};
+      this._text = '';
+      this.events = {};
+    }
+    get textContent() {
+      return this._text + this.children.map((n) => n.textContent).join('');
+    }
+    set textContent(v) {
+      this._text = String(v);
+    }
+    get childElementCount() {
+      return this.children.length;
+    }
+    addEventListener(name, fn) {
+      this.events[name] = fn;
+    }
+    setAttribute(k, v) {
+      this.attrs[k] = v;
+    }
+    append(...children) {
+      this.children.push(...children);
+    }
+    replaceChildren(...children) {
+      this.children = children;
+    }
+    matches() {
+      return this.open === true;
+    }
+    querySelector() {
+      return this;
+    }
+    focus() {}
+  }
+  const stub = new Node('div'),
+    document = { getElementById: () => stub, createElement: (tag) => new Node(tag) },
+    calls = [];
+  const app = runInNewContext(
+    source +
+      `
  const r='org/project';boards.set(r,{repo:r,writable:true,workerReady:true,auto:true,jobs:[{id:'other',repo:r,state:'running',pr:8,issue:2}],issues:[]});
  const p={number:11,title:'PR',url:'https://github.com/org/project/pull/11',state:'OPEN',draft:false,queued:false,auto:false,queueEnabled:true,headRepo:r,sha:'head',mergeable:'CONFLICTING',mergeState:'DIRTY',rollup:'FAILURE',linkedIssues:[]};
  reviewFeedback=true;draw=()=>{};placeMenu=()=>{};
@@ -285,29 +580,72 @@ test('PR menu recovers from board invalidation without an artificial feedback co
  let answer;
  req=async(path,body)=>{calls.push({path,body});return new Promise(r=>answer=r)};
  ({open:()=>prMenu({},r,p),answer:x=>answer(x),menu:dropdown});
- `,{document,window:{addEventListener(){}},fetch:()=>new Promise(()=>{}),calls});
- const walk=n=>[n,...n.children.flatMap(walk)];
- app.open();assert.equal(calls.length,1);assert.ok(calls[0].body.prVersion);
- app.answer({stale:true,boardStale:true,retryAt:null,error:'Repository changed; refresh pending.'});
- await new Promise(r=>setImmediate(r));
- assert.ok(walk(app.menu).some(n=>n.tag==='button'&&n.textContent==='Fix Checks & Conflicts'&&n.disabled));
- const retry=walk(app.menu).find(n=>n.tag==='button'&&n.textContent==='Retry review feedback');assert.ok(retry&&!retry.disabled);
- const retrying=retry.events.click();assert.equal(calls.length,2);
- app.answer({stale:true,refreshBoard:true,retryAt:null,error:'PR changed. Refresh the project board.'});
- await retrying;
- const refreshBoard=walk(app.menu).find(n=>n.tag==='button'&&n.textContent==='Refresh project board');assert.ok(refreshBoard&&!refreshBoard.disabled);
- assert.ok(walk(app.menu).some(n=>n.tag==='button'&&n.textContent==='Merge when Ready'&&n.disabled));
- refreshBoard.events.click();assert.equal(calls[2].path,'board');assert.equal(app.menu.open,false);
- app.open();assert.equal(calls.length,4);
- app.answer({count:2,digest:'fresh-digest',stale:false,refreshBoard:false,retryAt:null,error:null});
- await new Promise(r=>setImmediate(r));
- assert.ok(walk(app.menu).some(n=>n.tag==='button'&&n.textContent==='Fix Checks, Conflicts & Address Comments'&&!n.disabled));
+ `,
+    { document, window: { addEventListener() {} }, fetch: () => new Promise(() => {}), calls },
+  );
+  const walk = (n) => [n, ...n.children.flatMap(walk)];
+  app.open();
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].body.prVersion);
+  app.answer({ stale: true, boardStale: true, retryAt: null, error: 'Repository changed; refresh pending.' });
+  await new Promise((r) => setImmediate(r));
+  assert.ok(
+    walk(app.menu).some(
+      (n) => n.tag === 'button' && n.textContent === 'Fix Checks & Conflicts' && n.disabled,
+    ),
+  );
+  const retry = walk(app.menu).find((n) => n.tag === 'button' && n.textContent === 'Retry review feedback');
+  assert.ok(retry && !retry.disabled);
+  const retrying = retry.events.click();
+  assert.equal(calls.length, 2);
+  app.answer({
+    stale: true,
+    refreshBoard: true,
+    retryAt: null,
+    error: 'PR changed. Refresh the project board.',
+  });
+  await retrying;
+  const refreshBoard = walk(app.menu).find(
+    (n) => n.tag === 'button' && n.textContent === 'Refresh project board',
+  );
+  assert.ok(refreshBoard && !refreshBoard.disabled);
+  assert.ok(
+    walk(app.menu).some((n) => n.tag === 'button' && n.textContent === 'Merge when Ready' && n.disabled),
+  );
+  refreshBoard.events.click();
+  assert.equal(calls[2].path, 'board');
+  assert.equal(app.menu.open, false);
+  app.open();
+  assert.equal(calls.length, 4);
+  app.answer({
+    count: 2,
+    digest: 'fresh-digest',
+    stale: false,
+    refreshBoard: false,
+    retryAt: null,
+    error: null,
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.ok(
+    walk(app.menu).some(
+      (n) =>
+        n.tag === 'button' && n.textContent === 'Fix Checks, Conflicts & Address Comments' && !n.disabled,
+    ),
+  );
 });
 
-test('draft publication guards equivalent PR controls through stale board refreshes',async()=>{
- const stub={addEventListener(){},matches(){return false}};
- const calls=[],response=Promise.withResolvers();
- const ui=runInNewContext(source+`
+test('draft publication guards equivalent PR controls through stale board refreshes', async () => {
+  const stub = {
+    addEventListener() {},
+    matches() {
+      return false;
+    },
+  };
+  const calls = [],
+    response = Promise.withResolvers();
+  const ui = runInNewContext(
+    source +
+      `
  const repo='org/project',draft={number:10,draft:true,sha:'head'};
  repositories=[repo];boards.set(repo,{repo,writable:true,jobs:[],pullRequests:[draft]});
  notice=()=>{};draw=()=>{};
@@ -317,9 +655,25 @@ test('draft publication guards equivalent PR controls through stale board refres
  };
  ({publish:()=>act(repo,'publish-draft',null,draft),refresh:()=>load(true),
  pending:()=>pending.has(actionKey(repo,'publish-draft',null,draft)),complete:()=>draft.draft=false})
- `,{document:{getElementById:()=>stub},window:{addEventListener(){}},fetch:()=>new Promise(()=>{}),calls,response});
- const first=ui.publish();await ui.publish();assert.equal(calls.length,1);
- response.resolve({ok:true});await first;
- await ui.refresh();await ui.publish();assert.ok(ui.pending());assert.equal(calls.length,1);
- ui.complete();await ui.refresh();assert.ok(!ui.pending());
+ `,
+    {
+      document: { getElementById: () => stub },
+      window: { addEventListener() {} },
+      fetch: () => new Promise(() => {}),
+      calls,
+      response,
+    },
+  );
+  const first = ui.publish();
+  await ui.publish();
+  assert.equal(calls.length, 1);
+  response.resolve({ ok: true });
+  await first;
+  await ui.refresh();
+  await ui.publish();
+  assert.ok(ui.pending());
+  assert.equal(calls.length, 1);
+  ui.complete();
+  await ui.refresh();
+  assert.ok(!ui.pending());
 });
