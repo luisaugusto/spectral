@@ -1302,6 +1302,7 @@ export function initTestHealth({
         'Test suite health',
         'Largest suites by measured case work, not runner wall time or billing. Savings estimates use existing reports. No paid investigation is required.',
       );
+    warnPanel.className += ' th-suite-panel';
     if (!alerts.length && slowSuites.length && !slowSuites.some((t) => t.regression))
       warnPanel.append(
         node(
@@ -1334,7 +1335,8 @@ export function initTestHealth({
       );
     for (const t of slowSuites.slice(0, 10)) {
       const info = append(
-        node('div'),
+        node('div', 'th-suite-info'),
+        status('warn', t.changedInventory ? 'Inventory changed' : signalLabel(t)),
         node('strong', 'th-test-name', text(t.id, 'Unknown suite')),
         node('p', 'th-muted', text(t.reason)),
         node(
@@ -1362,8 +1364,7 @@ export function initTestHealth({
         ),
       );
       const row = append(
-        node('div', 'th-warning'),
-        status('warn', t.changedInventory ? 'Inventory changed' : signalLabel(t)),
+        node('div', 'th-warning th-suite-row'),
         info,
         append(
           node('div', 'th-regression'),
@@ -1378,8 +1379,13 @@ export function initTestHealth({
       );
       const source = s.slowRun || s.latest;
       if (source) {
-        row.append(actionControl('Investigate', 'investigate-tests', source, null, null, false, t.id));
-        row.append(btn('Suite details', () => oneRun(source), 'th-secondary'));
+        row.append(
+          append(
+            node('div', 'th-suite-actions'),
+            actionControl('Investigate', 'investigate-tests', source, null, null, false, t.id),
+            btn('Suite details', () => oneRun(source), 'th-secondary'),
+          ),
+        );
       }
       warnPanel.append(row);
     }
