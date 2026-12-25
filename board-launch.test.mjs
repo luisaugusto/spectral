@@ -782,3 +782,52 @@ test('a pre-action board response cannot overwrite an immediately confirmed card
   assert.equal(ui.state().pullRequests[0].draft, false);
   assert.equal(ui.other().marker, 'other refreshed');
 });
+
+for (const kind of ['publish-draft', 'disable-auto']) {
+  test(
+    kind + ' releases a merged card while an overlapping poll still updates other repositories',
+    async () => {
+      const old = Promise.withResolvers(),
+        draws = [],
+        notices = [];
+      const stub = { addEventListener() {}, matches: () => false };
+      const ui = runInNewContext(
+        source +
+          `
+ const repo='org/project', other='other/project',
+ p={number:10,state:'OPEN',draft:kind==='publish-draft',auto:kind==='disable-auto'},
+ initial={repo,writable:true,jobs:[],issues:[],pullRequests:[p]};
+ repositories=[repo,other];boards.set(repo,initial);
+ draw=()=>draws.push(repoData(other)?.marker);
+ notice=msg=>notices.push(msg);
+ req=async path=>{
+ if(path==='/api/action')return {ok:true};
+ if(path.includes('other%2Fproject'))return {repo:other,marker:'updated'};
+ if(path.includes('fresh=1'))return {...initial,pullRequests:[],mergedPullRequests:[{...p,state:'MERGED'}]};
+ await old.promise;
+ return initial;
+ };
+ ({load,run:()=>act(repo,kind,null,p),locked:()=>pending.any(repo),state:()=>repoData(repo)})
+ `,
+        {
+          document: { getElementById: () => stub },
+          window: { addEventListener() {} },
+          fetch: () => new Promise(() => {}),
+          kind,
+          draws,
+          notices,
+          old,
+        },
+      );
+      const poll = ui.load();
+      await ui.run();
+      old.resolve();
+      await poll;
+      assert.equal(draws.at(-1), 'updated');
+      assert.equal(ui.state().pullRequests.length, 0);
+      assert.equal(ui.locked(), false);
+      assert.match(notices.at(-1), /Waiting for GitHub/);
+      assert.equal(prActionReflected(ui.state().mergedPullRequests[0], kind), false);
+    },
+  );
+}

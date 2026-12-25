@@ -78,8 +78,6 @@ const jobStatus = (j) =>
 const activeLabels = Object.values(JOBS);
 let token,
   reviewFeedback,
-  loading = false,
-  seq = 0,
   refreshPending = false,
   showBlocked = false;
 let repositories = [],
@@ -90,6 +88,7 @@ const availableRepos = new Set();
 const boards = new Map(),
   errors = new Map(),
   feedbackCache = new Map(),
+  refreshTickets = new Map(),
   cardRevisions = new Map();
 const normalize = (r) => r.toLowerCase(),
   refKey = (r, n) => normalize(r) + ':' + n;
@@ -572,7 +571,7 @@ function reflected(b, item) {
       (j) => j.kind === kind && !previous.includes(j.id) && (pr ? j.pr === pr : jobTouches(j, issue)),
     );
   if (!pr) return !b.issues.some((i) => i.number === issue && i.state === 'open');
-  const p = b.pullRequests.find((p) => p.number === pr) || b.mergedPullRequests?.find((p) => p.number === pr);
+  const p = b.pullRequests.find((p) => p.number === pr);
   // An authoritative complete open-PR list also releases a guard on a
   // disappeared card. Its absence alone is never used for a success toast.
   return !p || prActionReflected(p, kind);
@@ -1132,7 +1131,9 @@ function draw() {
         el(
           'div',
           'empty',
-          loading ? 'Loading repositories…' : 'No matching ' + (idx < 2 ? 'issues' : 'pull requests'),
+          repositories.some((r) => refreshTickets.has(r) && !boards.has(r) && !errors.has(r))
+            ? 'Loading repositories…'
+            : 'No matching ' + (idx < 2 ? 'issues' : 'pull requests'),
         ),
       );
     sect.append(stack);
@@ -1348,26 +1349,27 @@ function setRepos(next) {
   queueSelectionSave(normalized);
 }
 async function load(force = false, only = null) {
-  if (loading && !force) {
+  if (refreshTickets.size && !force) {
     refreshPending = true;
     return;
   }
-  const ticket = ++seq,
+  const ticket = Symbol(),
     selected = only ? repositories.filter((r) => only.includes(r)) : [...repositories],
     revisions = selected.map((r) => cardRevisions.get(r) || 0);
-  let changed = force,
+  let changed = false,
     confirmed = false;
-  loading = true;
+  for (const r of selected) refreshTickets.set(r, ticket);
   try {
     const responses = await Promise.allSettled(
       selected.map((r) =>
         req('/api/board?repo=' + encodeURIComponent(r) + '&closed=1' + (force ? '&fresh=1' : '')),
       ),
     );
-    if (ticket !== seq) return;
     responses.forEach((value, n) => {
       const r = selected[n];
+      if (refreshTickets.get(r) !== ticket) return;
       if (revisions[n] !== (cardRevisions.get(r) || 0) || !repositories.includes(r)) return;
+      if (force) changed = true;
       if (value.status === 'fulfilled') {
         if (JSON.stringify(boards.get(r)) !== JSON.stringify(value.value) || errors.has(r)) changed = true;
         // A refresh joining an invalidated in-flight cache request may be
@@ -1394,13 +1396,13 @@ async function load(force = false, only = null) {
       }
     });
   } finally {
-    if (ticket === seq) {
-      loading = false;
-      if (confirmed || (changed && !dialog.open && !menuOpen())) draw();
-      if (refreshPending) {
-        refreshPending = false;
-        void load();
-      }
+    for (const r of selected) {
+      if (refreshTickets.get(r) === ticket) refreshTickets.delete(r);
+    }
+    if (confirmed || (changed && !dialog.open && !menuOpen())) draw();
+    if (!refreshTickets.size && refreshPending) {
+      refreshPending = false;
+      void load();
     }
   }
 }
