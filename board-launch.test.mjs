@@ -22,6 +22,9 @@ import {
   normalizeRepositorySelection,
   canPublishDraft,
   prActionVersion,
+  prCardActions,
+  prActionReflected,
+  applyPRCardSnapshot,
 } from './core.mjs';
 const runInNewContext = (src, ctx) =>
   vm(src, {
@@ -44,6 +47,9 @@ const runInNewContext = (src, ctx) =>
     normalizeRepositorySelection,
     canPublishDraft,
     prActionVersion,
+    prCardActions,
+    prActionReflected,
+    applyPRCardSnapshot,
     ...ctx,
   });
 
@@ -130,7 +136,7 @@ test('Merge when Ready enables auto-merge directly with no banner', async () => 
   assert.equal(calls.length, 1);
   assert.equal(calls[0].body.kind, 'ready');
   assert.equal(calls[0].body.sha, 'expected');
-  assert.ok(notices.every((n) => !n.msg));
+  assert.ok(notices.some((n) => /waiting for GitHub to confirm/i.test(n.msg)));
 });
 
 test('desktop alerts are opt-in, generic and not repeated by the next poll', async () => {
@@ -646,7 +652,7 @@ test('draft publication guards equivalent PR controls through stale board refres
   const ui = runInNewContext(
     source +
       `
- const repo='org/project',draft={number:10,draft:true,sha:'head'};
+ const repo='org/project',draft={number:10,state:'OPEN',draft:true,sha:'head'};
  repositories=[repo];boards.set(repo,{repo,writable:true,jobs:[],pullRequests:[draft]});
  notice=()=>{};draw=()=>{};
  req=async (path,payload)=>{
@@ -676,4 +682,103 @@ test('draft publication guards equivalent PR controls through stale board refres
   ui.complete();
   await ui.refresh();
   assert.ok(!ui.pending());
+});
+
+test('confirmed PR actions update just the affected card without waiting for other repositories', async () => {
+  const stub = { addEventListener() {}, matches: () => false };
+  for (const [kind, fields, message] of [
+    ['publish-draft', { draft: false }, 'Draft PR published.'],
+    ['ready', { auto: true }, 'Auto-merge enabled.'],
+    ['disable-auto', { auto: false }, 'Auto-merge disabled.'],
+    ['queue', { queued: true, queue: { state: 'QUEUED' } }, 'PR added to merge queue.'],
+    ['merge', { state: 'MERGED', mergedAt: '2026-12-25T01:00:00Z' }, 'PR merged.'],
+    ['ready', { state: 'MERGED', mergedAt: '2026-12-25T01:00:00Z' }, 'PR merged.'],
+  ]) {
+    const calls = [],
+      notices = [],
+      drawCount = [];
+    const ui = runInNewContext(
+      source +
+        `
+      const repo='org/project',other='other/project',
+        original={repo,number:10,id:'id',sha:'sha',state:'OPEN',draft:true,auto:false,queued:false,linkedIssues:[]},
+        unrelated={repo,number:11,state:'OPEN'},
+        initial={repo,writable:true,jobs:[],issues:[{number:2,state:'open',prs:[original]}],
+          pullRequests:[original,unrelated],mergedPullRequests:[]};
+      repositories=[repo,other];boards.set(repo,initial);boards.set(other,{repo:other,pullRequests:[{number:10,state:'OPEN'}]});
+      notice=(msg,bad)=>notices.push({msg,bad});draw=()=>drawCount.push(true);
+      req=async (path,payload)=>{
+        calls.push(path);
+        if(path==='/api/action')return {ok:true,pullRequest:{...original,...fields}};
+        throw Error('Unexpected full refresh');
+      };
+      ({run:()=>act(repo,kind,null,original),state:()=>repoData(repo),other:()=>repoData(other),locked:()=>pending.has(actionKey(repo,kind,null,original))});
+      `,
+      {
+        document: { getElementById: () => stub },
+        window: { addEventListener() {} },
+        fetch: () => new Promise(() => {}),
+        calls,
+        notices,
+        drawCount,
+        fields,
+        kind,
+      },
+    );
+    await ui.run();
+    assert.deepEqual(calls, ['/api/action']);
+    assert.equal(ui.locked(), false);
+    assert.equal(drawCount.length, 1);
+    assert.equal(notices.at(-1).msg, message);
+    const b = ui.state();
+    const updated = [...b.pullRequests, ...b.mergedPullRequests].find((p) => p.number === 10);
+    for (const [k, v] of Object.entries(fields)) assert.deepEqual(updated[k], v);
+    assert.equal(b.issues[0].prs[0].state, updated.state);
+    assert.equal(b.issues[0].state, 'open', 'never infer issue closure from PR merge');
+    assert.ok(b.pullRequests.some((p) => p.number === 11));
+    assert.equal(ui.other().pullRequests[0].state, 'OPEN');
+    if (updated.state === 'MERGED')
+      assert.equal(
+        b.pullRequests.some((p) => p.number === 10),
+        false,
+      );
+  }
+});
+
+test('a pre-action board response cannot overwrite an immediately confirmed card', async () => {
+  const stub = { addEventListener() {}, matches: () => false };
+  const old = Promise.withResolvers();
+  const calls = [];
+  const ui = runInNewContext(
+    source +
+      `
+    const repo='org/project',other='other/project',
+      original={repo,number:10,id:'id',sha:'sha',state:'OPEN',draft:true,auto:false,queued:false},
+      initial={repo,writable:true,jobs:[],issues:[],pullRequests:[original],mergedPullRequests:[]};
+    repositories=[repo,other];boards.set(repo,initial);boards.set(other,{repo:other,writable:true,jobs:[],issues:[],pullRequests:[],mergedPullRequests:[]});
+    notice=()=>{};draw=()=>{};
+    req=async (path)=>{
+      calls.push(path);
+      if(path==='/api/action')return {ok:true,pullRequest:{...original,draft:false}};
+      if(path.includes('other%2Fproject'))return {...repoData(other),marker:'other refreshed'};
+      await old.promise;
+      return initial;
+    };
+    ({load:()=>load(),run:()=>act(repo,'publish-draft',null,original),state:()=>repoData(repo),other:()=>repoData(other)})
+    `,
+    {
+      document: { getElementById: () => stub },
+      window: { addEventListener() {} },
+      fetch: () => new Promise(() => {}),
+      calls,
+      old,
+    },
+  );
+  const loading = ui.load();
+  await ui.run();
+  assert.equal(ui.state().pullRequests[0].draft, false);
+  old.resolve();
+  await loading;
+  assert.equal(ui.state().pullRequests[0].draft, false);
+  assert.equal(ui.other().marker, 'other refreshed');
 });

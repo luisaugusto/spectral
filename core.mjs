@@ -78,6 +78,65 @@ export const prActionVersion = (p) =>
     p.base,
     p.baseSha,
   ]);
+// A completed mutation is not the same as an observed GitHub state.
+export const prCardActions = new Set(['publish-draft', 'ready', 'disable-auto', 'merge', 'queue']);
+export function prActionReflected(p, kind) {
+  if (!p || !prCardActions.has(kind)) return false;
+  if (p.state === 'MERGED') return ['ready', 'merge', 'queue'].includes(kind);
+  if (p.state !== 'OPEN') return false;
+  switch (kind) {
+    case 'publish-draft':
+      return p.draft === false;
+    case 'disable-auto':
+      return p.auto === false;
+    case 'ready':
+      return p.auto === true || p.queued === true || !!p.queue;
+    case 'queue':
+      return p.queued === true || !!p.queue;
+    default:
+      return false;
+  }
+}
+// Patch only the affected PR, including its linked issue references. Issue
+// closure and all unrelated cards still come from the full board snapshot.
+export function applyPRCardSnapshot(board, fresh, number) {
+  const existing = board?.pullRequests?.find((p) => p.number === number);
+  if (
+    !existing ||
+    fresh?.number !== number ||
+    fresh.repo?.toLowerCase() !== board.repo?.toLowerCase() ||
+    (existing.id && fresh.id !== existing.id) ||
+    (existing.sha && fresh.sha !== existing.sha) ||
+    Date.parse(existing.updatedAt) > Date.parse(fresh.updatedAt) ||
+    !['OPEN', 'MERGED'].includes(fresh.state)
+  )
+    return null;
+  const same = (p) =>
+    p.number === number && (p.repo || board.repo).toLowerCase() === board.repo.toLowerCase();
+  const links = new Map(
+    [...(existing.linkedIssues || []), ...(fresh.linkedIssues || [])].map((i) => [
+      (i.repo || board.repo).toLowerCase() + '#' + i.number,
+      i,
+    ]),
+  );
+  const card = { ...fresh, linkedIssues: [...links.values()] };
+  return {
+    ...board,
+    pullRequests: board.pullRequests.flatMap((p) => (same(p) ? (card.state === 'OPEN' ? [card] : []) : [p])),
+    mergedPullRequests:
+      card.state === 'MERGED'
+        ? [card, ...(board.mergedPullRequests || []).filter((p) => !same(p))]
+            .sort(
+              (a, b) => (Date.parse(b.mergedAt) || 0) - (Date.parse(a.mergedAt) || 0) || b.number - a.number,
+            )
+            .slice(0, DONE_LIMIT)
+        : board.mergedPullRequests,
+    issues: (board.issues || []).map((i) => ({
+      ...i,
+      prs: (i.prs || []).map((p) => (same(p) ? card : p)),
+    })),
+  };
+}
 export const includesFeedback = (kind) =>
   ['fix-comments', 'fix-checks-comments', 'fix-conflicts-comments', 'fix-all'].includes(kind);
 export const includesConflicts = (kind) =>
