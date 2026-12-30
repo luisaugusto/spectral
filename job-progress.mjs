@@ -92,21 +92,23 @@ export function createCommandTracker(
       Number.isInteger(exitCode) ||
       ['completed', 'failed', 'canceled', 'cancelled', 'timed_out'].includes(status);
     const newOutput = hash !== null && hash !== previous?.hash;
-    if (newOutput || (done && !previous?.done))
+    const completedNow = done && !previous?.done;
+    if (newOutput || completedNow)
       send({
         kind: 'commandObserved',
         id: command.id,
+        label: command.label,
         at: now(),
         hasOutput: newOutput,
-        done,
+        done: completedNow,
         exitCode: Number.isInteger(exitCode) ? exitCode : undefined,
-        ...(done &&
+        ...(completedNow &&
         ((Number.isInteger(exitCode) && exitCode !== 0) || status === 'failed' || status === 'timed_out')
           ? { failed: true, errorCategory: diagnosticCategory(stdout, stderr, status) }
           : {}),
       });
-    if (key && (!previous?.done || !done)) {
-      byRemote.set(key, { command, hash: hash ?? previous?.hash, done });
+    if (key) {
+      byRemote.set(key, { command, hash: hash ?? previous?.hash, done: done || previous?.done === true });
       if (byRemote.size > 256) byRemote.delete(byRemote.keys().next().value);
     }
   }
@@ -114,6 +116,7 @@ export function createCommandTracker(
     send({
       kind: 'commandObserved',
       id: command.id,
+      label: command.label,
       at: now(),
       hasOutput: false,
       done: true,
@@ -146,28 +149,30 @@ export function updateJobProgress(progress, event) {
     progress.lastOutputAt = event.at;
     changed = true;
   }
-  if (progress.command?.id === event.id && event.done === true && progress.command.state === 'running') {
-    progress.command.state = Number.isInteger(event.exitCode)
-      ? event.exitCode === 0
-        ? 'succeeded'
-        : 'failed'
-      : event.failed === true
-        ? 'failed'
-        : 'ended';
-    progress.command.finishedAt = event.at;
-    if (progress.command.state === 'failed' || safeCategories.has(event.errorCategory)) {
+  if (event.done === true) {
+    const current = progress.command?.id === event.id;
+    const label = current ? progress.command.label : labels.has(event.label) ? event.label : null;
+    const failed = event.failed === true || (Number.isInteger(event.exitCode) && event.exitCode !== 0);
+    // Older commands may finish after a newer command starts. Preserve
+    // their safe failure metadata without altering the latest command.
+    if (failed && label && (!progress.lastFailure || event.at >= progress.lastFailure.at)) {
       const exitCode =
         Number.isSafeInteger(event.exitCode) && Math.abs(event.exitCode) <= 255 ? event.exitCode : null;
       progress.lastFailure = {
-        label: progress.command.label,
+        label,
         at: event.at,
         exitCode,
         category: safeCategories.has(event.errorCategory)
           ? event.errorCategory
           : 'Command failed (no recognized error category)',
       };
+      changed = true;
     }
-    changed = true;
+    if (current && progress.command.state === 'running') {
+      progress.command.state = failed ? 'failed' : event.exitCode === 0 ? 'succeeded' : 'ended';
+      progress.command.finishedAt = event.at;
+      changed = true;
+    }
   }
   return changed;
 }

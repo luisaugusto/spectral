@@ -69,7 +69,7 @@ test('only artifact finalized by exact failed job and matching run, attempt, SHA
     { ...artifact, id: 34 },
     { ...artifact, expired: true },
     { ...artifact, name: 'different-test-diagnostics' },
-    { ...artifact, created_at: '2026-12-30T15:10:00Z' },
+    { ...artifact, created_at: '2026-12-30T15:11:10Z' },
     { ...artifact, size_in_bytes: 400 * 1024 * 1024 },
     { ...artifact, name: 'ios-attempt-1-diagnostics' },
     { ...artifact, workflow_run: { id: 12, head_sha: entry.group } },
@@ -80,6 +80,32 @@ test('only artifact finalized by exact failed job and matching run, attempt, SHA
   assert.deepEqual(matchingDiagnosticArtifacts(job, entry, [...variants, artifact], log), [artifact]);
   assert.deepEqual(matchingDiagnosticArtifacts(job, entry, [artifact], ''), []);
   assert.deepEqual(matchingDiagnosticArtifacts({ ...job, id: 23 }, entry, [artifact], log), []);
+});
+
+test('large upload can take minutes; creation must precede finalization and both must be in the exact job window', () => {
+  const slowArtifact = { ...artifact, created_at: '2026-12-30T15:05:00Z' };
+  assert.deepEqual(matchingDiagnosticArtifacts(job, entry, [slowArtifact], log), [slowArtifact]);
+  assert.deepEqual(
+    matchingDiagnosticArtifacts(job, entry, [slowArtifact], log.replace('15:11:00.100Z', '15:12:00.999Z')),
+    [slowArtifact],
+    'fractional completion in same metadata second is eligible',
+  );
+  assert.deepEqual(
+    matchingDiagnosticArtifacts(job, entry, [slowArtifact], log.replace('15:11:00.100Z', '15:12:01.000Z')),
+    [],
+  );
+  assert.deepEqual(
+    matchingDiagnosticArtifacts(job, entry, [slowArtifact], log.replace('15:11:00.100Z', '15:04:59.999Z')),
+    [],
+  );
+  assert.deepEqual(
+    matchingDiagnosticArtifacts(job, entry, [{ ...slowArtifact, created_at: '2026-12-30T14:59:59Z' }], log),
+    [],
+  );
+  assert.deepEqual(
+    matchingDiagnosticArtifacts(job, entry, [slowArtifact], log.replace('Artifact ID 33', 'Artifact ID 34')),
+    [],
+  );
 });
 
 test('XCTest evidence retains failing ID, assertion kind and source basename/line, never raw values', () => {
@@ -96,7 +122,9 @@ test('repair diagnostics reads exact job log, verifies artifact, parses only fai
     requested = [];
   const read = async (endpoint) => {
     requested.push(endpoint);
-    return endpoint.endsWith('/22') ? job : { artifacts: [artifact] };
+    return endpoint.endsWith('/22')
+      ? job
+      : { artifacts: [{ ...artifact, created_at: '2026-12-30T15:05:00Z' }] };
   };
   const run = async (exe, argv, options) => {
     requested.push([exe, ...argv]);
