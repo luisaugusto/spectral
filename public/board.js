@@ -14,6 +14,7 @@ import {
   canPublishDraft,
   createWorkspaceRouter,
   prActionVersion,
+  queueAttemptKey,
   prCardActions,
   prActionReflected,
   applyPRCardSnapshot,
@@ -590,7 +591,7 @@ async function act(r, kind, i, p, duplicate, feedback) {
     key,
     { ...target, previous: isJob ? b.jobs.map((j) => j.id) : undefined },
     '/api/action',
-    { ...target, sha: p?.sha, duplicate, feedback },
+    { ...target, sha: p?.sha, duplicate, feedback, queueAttempt: queueAttemptKey(p) },
     isPublish ? 'Publishing…' : 'Starting…',
   );
   if (!result) return;
@@ -709,6 +710,34 @@ function issueCard(r, i) {
   }
   return card;
 }
+// Queue failure links are tied to the actual historical merge-group check,
+// not to the PR head. Fall back to that group's checks if details expired.
+function queueChecksLink(r, p) {
+  const failure = p.queueFailure;
+  if (!failure) return null;
+  const run = (failure.checks || [])
+    .map((c) => c.detailsUrl || c.targetUrl)
+    .find((url) => {
+      const m =
+        typeof url === 'string' &&
+        url.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/actions\/runs\/\d+(?:\/job\/\d+)?$/);
+      return m && normalize(m[1]) === normalize(r);
+    });
+  return run || 'https://github.com/' + r + '/commit/' + failure.sha + '/checks';
+}
+const prFeedbackKey = (r, p) =>
+  refKey(r, p.number) + ':' + p.sha + ':' + p.updatedAt + ':' + (queueAttemptKey(p) || '');
+function queueRepairLabel(kind, st) {
+  if (!st.queueFailed || !['fix-checks', 'fix-both', 'fix-checks-comments', 'fix-all'].includes(kind))
+    return names[kind];
+  const scope = st.failed ? 'PR & Merge Queue Checks' : 'Merge Queue Checks';
+  return (
+    'Fix ' +
+    scope +
+    (['fix-both', 'fix-all'].includes(kind) ? ' & Conflicts' : '') +
+    (['fix-checks-comments', 'fix-all'].includes(kind) ? ' & Address Comments' : '')
+  );
+}
 // Cards are always keyed by repository + PR number; issue badges are optional.
 function prCard(r, p, { merged = false } = {}) {
   const card = el('article', 'card pr-card'),
@@ -746,9 +775,25 @@ function prCard(r, p, { merged = false } = {}) {
   else {
     if (p.draft) card.setAttribute('aria-label', 'Draft pull request #' + p.number);
     if (st.conflict) status.append(el('span', 'conflict', '⚡ Merge conflict'));
-    if (st.failed) status.append(el('span', 'error', '× Checks failed'));
-    if (st.running) status.append(el('span', 'pending', '◷ Checks running'));
-    if (p.rollup === 'SUCCESS') status.append(el('span', 'ok', '✓ Checks passed'));
+    if (p.queueFailure) {
+      const rerunPassed = p.queueFailure.rollup === 'SUCCESS';
+      const label = st.queueFailed
+        ? '× Merge queue checks failed'
+        : rerunPassed
+          ? 'Merge queue checks passed (after removal)'
+          : 'Last queue failure · checks rerunning';
+      const signal = link(label, queueChecksLink(r, p), st.queueFailed ? 'error' : 'pending');
+      signal.title =
+        'Removed from merge queue after failed checks · ' +
+        new Date(p.queueFailure.removedAt).toLocaleString();
+      status.append(signal);
+    } else if (p.queueEnabled && !p.draft && p.queued === false) {
+      status.append(el('span', 'queue-status', 'Merge queue · not queued'));
+    }
+    const scope = p.queueEnabled || p.queueFailure ? 'PR checks' : 'Checks';
+    if (st.failed) status.append(el('span', 'error', '× ' + scope + ' failed'));
+    if (st.running) status.append(el('span', 'pending', '◷ ' + scope + ' running'));
+    if (p.rollup === 'SUCCESS') status.append(el('span', 'ok', '✓ ' + scope + ' passed'));
     if (p.auto) status.append(el('span', 'ok', '↪ Auto-merge enabled'));
     if (running) status.append(el('span', 'busy', '◷ ' + jobStatus(running)));
   }
@@ -787,11 +832,23 @@ function prCard(r, p, { merged = false } = {}) {
     );
   } else if (last?.partial && last.state === 'complete')
     card.append(el('p', 'hint', 'Partial repair published · check remaining findings'));
-  const known = feedbackCache.get(refKey(r, p.number) + ':' + p.sha + ':' + p.updatedAt)?.result;
+  const known = feedbackCache.get(prFeedbackKey(r, p))?.result;
   if (known?.count)
     card.append(
       el('p', 'hint', known.count + ' last known unaddressed review item' + (known.count === 1 ? '' : 's')),
     );
+  if (st.queueFailed) {
+    const url = queueChecksLink(r, p);
+    const check = p.queueFailure.checks?.find((c) => (c.detailsUrl || c.targetUrl) === url);
+    const row = el('div', 'prcheck');
+    row.append(
+      el('span', 'error', '×'),
+      link(check?.name || check?.context || 'View merge queue checks', url),
+    );
+    card.append(row);
+    if (p.queueFailure.detailsUnavailable)
+      card.append(el('p', 'hint', 'Queue check details are unavailable.'));
+  }
   for (const check of (p.checks || [])
     .filter((x) =>
       ['FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED'].includes(x.conclusion || x.state),
@@ -816,7 +873,7 @@ function prMenu(anchor, r, p) {
   const running =
       jobFor(r, null, p) || activeJobs(r).find((j) => linked.some((i) => jobTouches(j, i.number))),
     last = lastJob(r, null, p);
-  const cacheKey = refKey(r, p.number) + ':' + p.sha + ':' + p.updatedAt;
+  const cacheKey = prFeedbackKey(r, p);
   const local = related.find(
     (i) =>
       normalize(i.repo || r) === normalize(r) &&
@@ -876,6 +933,26 @@ function prMenu(anchor, r, p) {
       d.append(el('p', 'hint', 'No actions while queue state is unverified or PR is queued.'));
       return;
     }
+    if (p.queueFailure) {
+      d.append(link('View last merge queue checks ↗', queueChecksLink(r, p)));
+      if (st.queueFailed)
+        d.append(
+          el(
+            'p',
+            'error',
+            'The last merge attempt failed on this PR revision. PR checks are separate. Repair the queue failure before retrying, unless you know the failure was transient.',
+          ),
+        );
+      else
+        d.append(
+          el(
+            'p',
+            'hint',
+            'This revision was removed after failed queue checks. The historical group checks have since ' +
+              (p.queueFailure.rollup === 'SUCCESS' ? 'passed.' : 'started again.'),
+          ),
+        );
+    }
     const localIssue = related.find(
       (i) =>
         normalize(i.repo || r) === normalize(r) &&
@@ -892,7 +969,7 @@ function prMenu(anchor, r, p) {
           kind,
           i,
           p,
-          names[kind],
+          kind === 'queue' && p.queueFailure ? 'Retry merge queue' : queueRepairLabel(kind, st),
           () => act(r, kind, i, p, undefined, digest),
           'small',
           !b.writable || errors.has(r) || requiresBoardRefresh || disabled,
@@ -1089,9 +1166,7 @@ function draw() {
   const q = $('search').value.trim().toLowerCase(),
     scroll = board.scrollLeft;
   const { result, blocked } = visibleRows(q);
-  const visibleKeys = new Set(
-    result[2].map(({ r, p }) => refKey(r, p.number) + ':' + p.sha + ':' + p.updatedAt),
-  );
+  const visibleKeys = new Set(result[2].map(({ r, p }) => prFeedbackKey(r, p)));
   for (const k of feedbackCache.keys()) if (!visibleKeys.has(k)) feedbackCache.delete(k);
   board.replaceChildren();
   drawRepoPicker();

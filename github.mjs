@@ -92,6 +92,99 @@ export async function graph(query, vars = {}, options) {
 const fields = `id number title url state updatedAt mergedAt repository{nameWithOwner} isDraft mergeable mergeStateStatus reviewDecision headRefName headRefOid baseRefName baseRefOid isInMergeQueue isMergeQueueEnabled mergeQueueEntry{position state} autoMergeRequest{enabledAt} headRepository{nameWithOwner} commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:50){nodes{... on CheckRun{name conclusion status detailsUrl} ... on StatusContext{context state targetUrl}}}}}}}`;
 const issueLinkFields = 'number title url repository{nameWithOwner}';
 const boardPRFields = `${fields} closingIssuesReferences(first:100){pageInfo{hasNextPage endCursor} nodes{${issueLinkFields}}}`;
+// GitHub records the actual merge-group commit on the removal event. Do not
+// infer which PR failed from a queue branch name, a commit message, or its
+// normal PR checks (squash merge groups need not even include the PR head).
+const queueHistoryFields = `queueTimeline:timelineItems(last:12,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT,PULL_REQUEST_COMMIT,HEAD_REF_FORCE_PUSHED_EVENT,BASE_REF_CHANGED_EVENT,CLOSED_EVENT,REOPENED_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{id createdAt} ... on RemovedFromMergeQueueEvent{id reason createdAt beforeCommit{oid statusCheckRollup{state}}} ... on PullRequestCommit{commit{oid}} ... on HeadRefForcePushedEvent{afterCommit{oid}}}}`;
+const shaPattern = /^[a-f0-9]{40}$/;
+export function lastMergeQueueFailure(p) {
+  if (
+    p.state !== 'OPEN' ||
+    p.isInMergeQueue !== false ||
+    p.mergeQueueEntry ||
+    p.isMergeQueueEnabled !== true ||
+    !shaPattern.test(p.headRefOid || '')
+  )
+    return null;
+  const events = p.queueTimeline?.nodes;
+  if (!Array.isArray(events) || events.length < 3 || events.some((e) => !e?.__typename)) return null;
+  const removed = events.at(-1),
+    added = events.at(-2);
+  if (
+    removed.__typename !== 'RemovedFromMergeQueueEvent' ||
+    removed.reason !== 'failed_checks' ||
+    added.__typename !== 'AddedToMergeQueueEvent' ||
+    typeof removed.id !== 'string' ||
+    !removed.id ||
+    !shaPattern.test(removed.beforeCommit?.oid || '') ||
+    !Number.isFinite(Date.parse(added.createdAt)) ||
+    !Number.isFinite(Date.parse(removed.createdAt)) ||
+    Date.parse(removed.createdAt) < Date.parse(added.createdAt)
+  )
+    return null;
+  // The last source-revision event before enqueue must identify the current
+  // PR head. If history is incomplete or the PR changed afterward, do not
+  // attribute an old failure to the current revision.
+  const source = events
+    .slice(0, -2)
+    .findLast((e) => ['PullRequestCommit', 'HeadRefForcePushedEvent'].includes(e.__typename));
+  if ((source?.commit?.oid || source?.afterCommit?.oid) !== p.headRefOid) return null;
+  return {
+    id: removed.id,
+    sha: removed.beforeCommit.oid,
+    removedAt: removed.createdAt,
+    rollup: removed.beforeCommit.statusCheckRollup?.state ?? null,
+    checks: [],
+  };
+}
+const failedQueueChecks = new Set([
+  'FAILURE',
+  'ERROR',
+  'CANCELLED',
+  'TIMED_OUT',
+  'ACTION_REQUIRED',
+  'STARTUP_FAILURE',
+]);
+async function enrichMergeQueueChecks(repo, prs, request) {
+  // Only query check details for confirmed failures, batching distinct group
+  // SHAs per repository. Most board refreshes need no additional request.
+  const targets = [...new Set(prs.map((p) => p.queueFailure?.sha).filter(Boolean))];
+  const [o, r] = repo.split('/');
+  const groups = new Map();
+  for (let from = 0; from < targets.length; from += 20) {
+    const batch = targets.slice(from, from + 20);
+    const fields = batch
+      .map(
+        (sha, i) =>
+          `group${i}:object(oid:${JSON.stringify(sha)}){... on Commit{oid statusCheckRollup{state contexts(first:50){nodes{... on CheckRun{name conclusion status detailsUrl} ... on StatusContext{context state targetUrl}}}}}}`,
+      )
+      .join(' ');
+    try {
+      const result = (
+        await request(`query($o:String!,$r:String!){repository(owner:$o,name:$r){${fields}}}`, { o, r })
+      ).repository;
+      for (const [i, sha] of batch.entries()) {
+        const found = result?.['group' + i];
+        if (found?.oid === sha && Array.isArray(found.statusCheckRollup?.contexts?.nodes))
+          groups.set(sha, found.statusCheckRollup);
+      }
+    } catch {
+      // Retain the authoritative removal evidence if check contexts are
+      // inaccessible (e.g. retention/rate limit); never substitute PR checks.
+    }
+  }
+  for (const p of prs)
+    if (p.queueFailure) {
+      const rollup = groups.get(p.queueFailure.sha);
+      if (rollup) {
+        p.queueFailure.rollup = rollup.state ?? p.queueFailure.rollup;
+        p.queueFailure.checks = rollup.contexts.nodes.filter((c) =>
+          failedQueueChecks.has(c?.conclusion || c?.state),
+        );
+      } else p.queueFailure.detailsUnavailable = true;
+    }
+  return prs;
+}
 const repoFromUrl = (url) => {
   try {
     const u = new URL(url);
@@ -140,6 +233,7 @@ export function norm(p) {
     queued: p.isInMergeQueue,
     queueEnabled: p.isMergeQueueEnabled,
     queue: p.mergeQueueEntry,
+    queueFailure: lastMergeQueueFailure(p),
     rollup: p.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state,
     checks: p.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes || [],
   };
@@ -193,7 +287,7 @@ export async function recentClosedIssues(repo, request = graph) {
 // PRs are an independent collection, not merely children of issue cards.
 async function pullRequestPage(repo, state, cursor, request) {
   const [o, r] = repo.split('/');
-  const q = `query($o:String!,$r:String!,$cursor:String,$first:Int!){repository(owner:$o,name:$r){pullRequests(first:$first,states:[${state}],after:$cursor,orderBy:{field:UPDATED_AT,direction:DESC}){pageInfo{hasNextPage endCursor} nodes{${boardPRFields}}}}}`;
+  const q = `query($o:String!,$r:String!,$cursor:String,$first:Int!){repository(owner:$o,name:$r){pullRequests(first:$first,states:[${state}],after:$cursor,orderBy:{field:UPDATED_AT,direction:DESC}){pageInfo{hasNextPage endCursor} nodes{${boardPRFields} ${state === 'OPEN' ? queueHistoryFields : ''}}}}}`;
   const data = (await request(q, { o, r, first: 20, ...(cursor ? { cursor } : {}) })).repository;
   if (!data?.pullRequests) throw Error('Repository pull requests are not accessible.');
   const result = data.pullRequests;
@@ -259,7 +353,7 @@ export async function openPullRequests(repo, request = graph) {
     cursor = page.next;
     if (items.size > 1000) throw Error('This preview supports up to 1,000 open pull requests per view.');
   } while (cursor);
-  return [...items.values()];
+  return enrichMergeQueueChecks(repo, [...items.values()], request);
 }
 const mergeTime = (p) => Date.parse(p.mergedAt) || 0;
 const latestMerged = (items) =>
@@ -371,15 +465,16 @@ export async function board(repo, closed = false, { request = graph, list = page
 }
 export const pr = async (repo, n, options) => {
   const [o, r] = repo.split('/');
-  return norm(
+  const request = (query, vars) => graph(query, vars, options);
+  const current = norm(
     (
-      await graph(
-        `query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){${boardPRFields}}}}`,
+      await request(
+        `query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){${boardPRFields} ${queueHistoryFields}}}}`,
         { o, r, n },
-        options,
       )
     ).repository.pullRequest,
   );
+  return (await enrichMergeQueueChecks(repo, [current], request))[0];
 };
 // Use an auto-merge-only mutation during a repair; never fall back to an
 // immediate merge or queue entry if the base advances between checks.

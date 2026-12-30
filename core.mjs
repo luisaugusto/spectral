@@ -41,17 +41,27 @@ const mergeAllowed = (p) =>
   ['CLEAN', 'HAS_HOOKS', 'UNSTABLE'].includes(p.mergeState) &&
   !['REVIEW_REQUIRED', 'CHANGES_REQUESTED'].includes(p.review);
 
+// A failed removal is a historical queue-specific signal; a successfully
+// rerun group or a rerun still in progress is not an actionable failure.
+export const queueFailureRepairable = (p) =>
+  !!p?.queueFailure && !['SUCCESS', 'PENDING', 'EXPECTED'].includes(p.queueFailure.rollup);
+export const queueAttemptKey = (p) =>
+  p?.queueFailure ? JSON.stringify([p.queueFailure.id, p.queueFailure.sha, p.queueFailure.rollup]) : null;
 export function prState(p) {
   const conflict = p.mergeable === 'CONFLICTING',
     failed = p.rollup === 'FAILURE' || p.rollup === 'ERROR',
     running = p.rollup === 'PENDING' || p.rollup === 'EXPECTED';
-  const merge = mergeAllowed(p);
+  const merge = mergeAllowed(p),
+    queueFailed = queueFailureRepairable(p),
+    repairFailed = failed || queueFailed;
   return {
     conflict,
     failed,
+    queueFailed,
     running,
     merge,
-    repair: conflict && failed ? 'fix-both' : conflict ? 'fix-conflicts' : failed ? 'fix-checks' : null,
+    repair:
+      conflict && repairFailed ? 'fix-both' : conflict ? 'fix-conflicts' : repairFailed ? 'fix-checks' : null,
   };
 }
 // Presentation identity only: a refreshed menu should not use a stale PR
@@ -73,6 +83,7 @@ export const prActionVersion = (p) =>
     p.mergeable,
     p.review,
     p.rollup,
+    queueAttemptKey(p),
     p.head,
     p.headRepo,
     p.base,
@@ -239,6 +250,7 @@ export const canEnableAutoMerge = (p, repoAllowsAuto) =>
   !p.auto &&
   p.queued === false &&
   !p.queue &&
+  !queueFailureRepairable(p) &&
   !mergeAllowed(p);
 
 // Optional failing checks and review comments do not guarantee a merge block.
