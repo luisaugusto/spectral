@@ -150,6 +150,13 @@ test(
       ],
     });
     const legacyID = '33333333-3333-4333-8333-333333333333';
+    const failureID = '44444444-4444-4444-8444-444444444444';
+    const lastFailure = {
+      label: 'Xcode build or test',
+      at: '2026-12-30T12:00:00.000Z',
+      exitCode: 65,
+      category: 'XCTAssertFalse failed',
+    };
     const detail = dir + '/runs/' + legacyID + '/codex';
     mkdirSync(detail, { recursive: true });
     const report = {
@@ -171,6 +178,23 @@ test(
             kind: 'fix-both',
             state: 'failed',
             note: [report.summary, report.evidence].join(' ').slice(0, 420),
+          },
+          {
+            id: failureID,
+            repo: 'demo/spectral',
+            issue: 32,
+            kind: 'fix-checks',
+            state: 'failed',
+            note: 'No repair changes; original failure not reproduced.',
+            progress: {
+              lastFailure,
+              command: {
+                label: 'Git command',
+                state: 'succeeded',
+                startedAt: '2026-12-30T12:01:00.000Z',
+                finishedAt: '2026-12-30T12:01:01.000Z',
+              },
+            },
           },
         ],
       }),
@@ -217,11 +241,11 @@ test(
       assert.equal((await (await notifications(origin, 'org/readonly')).json()).supported, false);
       assert.deepEqual((await (await notifications()).json()).events, []);
       assert.match(await (await fetch(origin)).text(), /id="notification-panel"/);
-      const jobDetails = async (site) =>
+      const jobDetails = async (site, id = legacyID) =>
         fetch(origin + '/api/job-details', {
           method: 'POST',
           headers: { 'content-type': 'application/json', origin: site, 'x-spectral-token': token },
-          body: JSON.stringify({ id: legacyID }),
+          body: JSON.stringify({ id }),
         });
       assert.equal((await jobDetails('https://example.invalid')).status, 403);
       const details = await (await jobDetails(origin)).json();
@@ -230,6 +254,11 @@ test(
       assert.equal(details.progress.step, 'Failed');
       assert.equal(details.progress.command, null);
       assert.equal(details.progress.lastOutputAt, null);
+      assert.equal(details.progress.lastFailure, null);
+      const failedDetails = await (await jobDetails(origin, failureID)).json();
+      assert.deepEqual(failedDetails.progress.lastFailure, lastFailure);
+      assert.equal(failedDetails.progress.command.state, 'succeeded');
+      assert.match(failedDetails.detail, /No repair changes/);
       assert.doesNotMatch(JSON.stringify(details.progress), /synthetic patch/);
       assert.match(details.detail, /TOKEN=\[redacted\]/);
       assert.doesNotMatch(details.detail, /fixture-secret/);

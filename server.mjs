@@ -238,6 +238,7 @@ function publicProgress(j) {
           finishedAt: command.finishedAt ?? null,
         }
       : null,
+    lastFailure: p.lastFailure ?? null,
     lastOutputAt: p.lastOutputAt ?? null,
     patchSavedAt,
     shots: j.shots || [],

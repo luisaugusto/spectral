@@ -356,3 +356,53 @@ else process.exit(99);
     }
   },
 );
+
+test('a clean base merge is not a source repair even when it changes PR-head files', async (t) => {
+  const { requireMeaningfulRepair } = await import('./worker.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'spectral-noop-repair-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const git = (...args) =>
+    cmd('git', ['-C', dir, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args]);
+  const sha = async () => (await git('rev-parse', 'HEAD')).trim();
+  await git('init', '-b', 'main');
+  writeFileSync(join(dir, 'source.txt'), 'original\n');
+  await git('add', '.');
+  await git('commit', '-m', 'base');
+  await git('switch', '-c', 'feature');
+  writeFileSync(join(dir, 'feature.txt'), 'original feature\n');
+  await git('add', '.');
+  await git('commit', '-m', 'feature');
+  const head = await sha();
+  await git('switch', 'main');
+  writeFileSync(join(dir, 'source.txt'), 'upstream change\n');
+  await git('add', '.');
+  await git('commit', '-m', 'upstream');
+  const base = await sha();
+  await git('switch', 'feature');
+  await git('merge', '--no-edit', base);
+  const merge = await sha();
+  assert.notEqual((await git('diff', head, merge)).trim(), '');
+  await assert.rejects(
+    requireMeaningfulRepair(git, { head, base, commit: merge, repairMerge: true }),
+    /No repair changes beyond/,
+  );
+  await assert.rejects(
+    requireMeaningfulRepair(git, { head, base, commit: head, repairMerge: false }),
+    /No repair changes beyond/,
+  );
+  writeFileSync(join(dir, 'feature.txt'), 'genuine repair\n');
+  await git('add', '.');
+  await git('commit', '-m', 'repair');
+  await requireMeaningfulRepair(git, { head, base, commit: await sha(), repairMerge: true });
+  // A conflict resolution remains meaningful, even if Git cannot calculate a clean baseline.
+  await git('switch', '-c', 'conflict', head);
+  writeFileSync(join(dir, 'source.txt'), 'conflicting feature change\n');
+  await git('add', '.');
+  await git('commit', '-m', 'conflicting feature');
+  const conflictHead = await sha();
+  await assert.rejects(git('merge', '--no-edit', base));
+  writeFileSync(join(dir, 'source.txt'), 'resolved conflict\n');
+  await git('add', '.');
+  await git('commit', '-m', 'resolve');
+  await requireMeaningfulRepair(git, { head: conflictHead, base, commit: await sha(), repairMerge: true });
+});
