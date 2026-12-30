@@ -42,6 +42,7 @@ import {
   batchIssueNumbers,
   commonBatchActions,
   prActionVersion,
+  queueAttemptKey,
   prCardActions,
   prActionReflected,
 } from './core.mjs';
@@ -467,6 +468,7 @@ async function finish(j, ctx, controller) {
         p.mergeable = 'MERGEABLE';
         p.mergeState = 'BLOCKED';
         p.rollup = 'PENDING';
+        p.queueFailure = null;
         if (includesFeedback(j.kind)) p.feedbackCount = 0;
       }
     } else {
@@ -628,6 +630,14 @@ async function action(x) {
     }
     if (pnum && (!actual || actual.queued !== false || actual.queue))
       throw Error('Queued pull requests or PRs with unverified queue state cannot be changed here.');
+    // An action selected for a removed queue attempt must not run against a
+    // different attempt, even if the PR head and its own checks are unchanged.
+    if (
+      actual &&
+      (kind?.startsWith('fix-') || ['queue', 'ready', 'merge'].includes(kind)) &&
+      queueAttemptKey(actual) !== (x.queueAttempt ?? null)
+    )
+      throw Error('Merge queue status changed. Reopen the PR menu and try again.');
     if (pnum && ['todo', 'design', 'implement', 'close-done', 'not-planned', 'duplicate'].includes(kind))
       throw Error('Choose an issue action on an issue card.');
     const related = ((kind === 'publish-draft' ? actual : p)?.linkedIssues || []).filter((row) =>
@@ -1296,7 +1306,7 @@ const listener = http.createServer(async (req, res) => {
           const items = await loadFeedback(repo, p.number);
           return { count: items.length, digest: feedbackDigest(items) };
         },
-        { revision: p.sha + ':' + p.updatedAt },
+        { revision: p.sha + ':' + p.updatedAt + ':' + (queueAttemptKey(p) || '') },
       );
       if (unavailable()) return changed();
       if (!cached.isCurrent(repo + ':true', snapshot))

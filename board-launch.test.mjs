@@ -22,6 +22,7 @@ import {
   normalizeRepositorySelection,
   canPublishDraft,
   prActionVersion,
+  queueAttemptKey,
   prCardActions,
   prActionReflected,
   applyPRCardSnapshot,
@@ -47,6 +48,7 @@ const runInNewContext = (src, ctx) =>
     normalizeRepositorySelection,
     canPublishDraft,
     prActionVersion,
+    queueAttemptKey,
     prCardActions,
     prActionReflected,
     applyPRCardSnapshot,
@@ -831,3 +833,92 @@ for (const kind of ['publish-draft', 'disable-auto']) {
     },
   );
 }
+
+test('queue failure card distinguishes passing PR checks and dispatches a pinned queue repair from the menu', async () => {
+  class Node {
+    constructor(tag) {
+      this.tag = tag;
+      this.children = [];
+      this.attrs = {};
+      this._text = '';
+      this.events = {};
+    }
+    get textContent() {
+      return this._text + this.children.map((n) => n.textContent).join('');
+    }
+    set textContent(v) {
+      this._text = String(v);
+    }
+    get childElementCount() {
+      return this.children.length;
+    }
+    addEventListener(name, fn) {
+      this.events[name] = fn;
+    }
+    setAttribute(k, v) {
+      this.attrs[k] = v;
+    }
+    append(...children) {
+      this.children.push(...children);
+    }
+    replaceChildren(...children) {
+      this.children = children;
+    }
+    matches() {
+      return this.open === true;
+    }
+    querySelector() {
+      return this;
+    }
+    focus() {}
+    close() {
+      this.open = false;
+    }
+  }
+  const stub = new Node('div'),
+    document = { getElementById: () => stub, createElement: (tag) => new Node(tag) },
+    calls = [];
+  const app = runInNewContext(
+    source +
+      `
+    const r='org/project', url='https://github.com/org/project/actions/runs/100/job/101';
+    const p={number:290,title:'Release notes',url:'https://github.com/org/project/pull/290',state:'OPEN',draft:false,queued:false,auto:false,queueEnabled:true,headRepo:r,sha:'a'.repeat(40),mergeable:'MERGEABLE',mergeState:'CLEAN',rollup:'SUCCESS',linkedIssues:[],queueFailure:{id:'event',sha:'b'.repeat(40),removedAt:'2026-12-30T15:19:48Z',rollup:'FAILURE',checks:[{name:'Integration suite',conclusion:'FAILURE',detailsUrl:url}]}};
+    repositories=[r];boards.set(r,{repo:r,writable:true,workerReady:true,auto:true,jobs:[],issues:[],pullRequests:[p],mergedPullRequests:[]});
+    reviewFeedback=true;draw=()=>{};placeMenu=()=>{};notice=()=>{};load=async()=>{};
+    showMenu=(anchor,title,render)=>{menuAnchor=anchor;dropdown.open=true;render(menuHeading(title))};
+    let answer;
+    req=async(path,body)=>{calls.push({path,body});if(path==='/api/pr-feedback')return new Promise(r=>answer=r);return {run:{id:'queue-job',state:'running',issue:null,pr:290}}};
+    ({card:prCard(r,p),menu:dropdown,open:()=>prMenu({},r,p),answer:x=>answer(x),key:queueAttemptKey(p),url,rows:visibleRows(''),healthy:prCard(r,{...p,queueFailure:null}),queued:prCard(r,{...p,queueFailure:null,queued:true,queue:{state:'AWAITING_CHECKS'}})});
+  `,
+    { document, window: { addEventListener() {} }, fetch: () => new Promise(() => {}), calls },
+  );
+  const walk = (n) => [n, ...n.children.flatMap(walk)];
+  const status = walk(app.card).find((n) => n.className === 'card-status');
+  assert.match(status.textContent, /Merge queue checks failed/);
+  assert.match(status.textContent, /PR checks passed/);
+  assert.ok(walk(app.card).some((n) => n.href === app.url && n.textContent === 'Integration suite'));
+  assert.equal(calls.length, 0, 'card rendering must not load review feedback');
+  assert.equal(app.rows.result[2][0].p.number, 290, 'dequeued failed PR remains In Review');
+  assert.equal(app.rows.result[3].length, 0);
+  assert.match(app.healthy.textContent, /Merge queue · not queued/);
+  assert.doesNotMatch(app.healthy.textContent, /Merge queue checks failed/);
+  assert.match(app.queued.textContent, /In queue/);
+  app.open();
+  assert.equal(calls.length, 1);
+  assert.ok(
+    walk(app.menu).some(
+      (n) => n.tag === 'button' && n.textContent === 'Fix Merge Queue Checks' && n.disabled,
+    ),
+  );
+  app.answer({ count: 0, digest: 'current-feedback' });
+  await new Promise((r) => setImmediate(r));
+  const fix = walk(app.menu).find((n) => n.tag === 'button' && n.textContent === 'Fix Merge Queue Checks');
+  assert.ok(fix && !fix.disabled);
+  assert.ok(walk(app.menu).some((n) => n.tag === 'button' && n.textContent === 'Retry merge queue'));
+  assert.ok(!walk(app.menu).some((n) => n.textContent === 'Merge when Ready'));
+  await fix.events.click({ currentTarget: fix });
+  assert.equal(calls[1].path, '/api/action');
+  assert.equal(calls[1].body.kind, 'fix-checks');
+  assert.equal(calls[1].body.queueAttempt, app.key);
+  assert.equal(calls[1].body.feedback, 'current-feedback');
+});

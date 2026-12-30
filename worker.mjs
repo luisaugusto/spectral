@@ -26,6 +26,7 @@ import {
   includesFeedback,
   includesConflicts,
   includesChecks,
+  queueAttemptKey,
   jobIssues,
 } from './core.mjs';
 import {
@@ -562,7 +563,7 @@ export class BaseAdvanced extends Error {
 }
 
 export async function verifyRepairTarget(
-  { repo, number, head, base, baseRef, headRef, reviewFeedback = false },
+  { repo, number, head, base, baseRef, headRef, reviewFeedback = false, queueAttempt },
   { readPR = pr, readBranch = api } = {},
 ) {
   const now = await readPR(repo, number);
@@ -575,6 +576,8 @@ export async function verifyRepairTarget(
   if (now.sha !== head || now.head !== headRef || now.headRepo?.toLowerCase() !== repo.toLowerCase())
     stop('The PR source branch changed during the repair.');
   if (now.base !== baseRef) stop('The PR was retargeted during the repair.');
+  if (queueAttempt && (queueAttemptKey(now) !== queueAttempt || !prState(now).queueFailed))
+    stop('The merge queue failure changed during the repair.');
   // Compare with the same live branch endpoint used to pin the base at startup.
   // The PR's baseRefOid can differ even when that branch has not moved.
   const current = await readBranch(branchPath(repo, baseRef));
@@ -668,6 +671,10 @@ export function implementationPRBody({ issue, issues, summary, evidence, issueOu
     neutralizeClosingReferences(evidence),
     numbers.map((n) => 'Closes #' + n).join('\n'),
   ].join('\n\n');
+}
+
+export function preflightRepair(targetSpec, refresh, readers) {
+  return followRepairBase(() => verifyRepairTarget(targetSpec(), readers), refresh);
 }
 
 // Continue only on a confirmed target-branch advance, in the same rental. A changed
@@ -882,6 +889,47 @@ export async function holdCandidateReview(r, diff, git, shots) {
   };
 }
 
+// Resolve diagnostics only from check URLs attached to the selected PR head
+// or the exact merge-group commit in its failed removal event. Prioritize the
+// merge-queue run because PR checks can all be green.
+export function repairCheckJobs(p, repo) {
+  const checks = [
+    ...(prState(p).queueFailed
+      ? (p.queueFailure.checks || []).map((check) => ({ check, group: p.queueFailure.sha }))
+      : []),
+    ...(p.checks || []).map((check) => ({ check, group: null })),
+  ];
+  const jobs = new Map();
+  for (const { check, group } of checks) {
+    if (
+      !['FAILURE', 'ERROR', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED', 'STARTUP_FAILURE'].includes(
+        check.conclusion || check.state,
+      )
+    )
+      continue;
+    const url = check.detailsUrl || check.targetUrl;
+    if (typeof url !== 'string') continue;
+    const match = url.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/actions\/runs\/(\d+)\/job\/(\d+)$/);
+    if (!match || match[1].toLowerCase() !== repo.toLowerCase()) continue;
+    if (!jobs.has(match[3]))
+      jobs.set(match[3], {
+        run: match[2],
+        job: match[3],
+        group,
+        name: redactGitHubText(check.name || check.context || '').slice(0, 180),
+      });
+  }
+  return [...jobs.values()].slice(0, 3);
+}
+// Check-run details URLs are descriptive, not an authorization to read an
+// unrelated run. Confirm the referenced Actions job really ran on this group.
+export async function verifyQueueCheckJob(repo, entry, read = api) {
+  if (!entry.group) return true;
+  if (!/^[a-f0-9]{40}$/.test(entry.group) || !/^\d+$/.test(entry.job) || !/^\d+$/.test(entry.run))
+    return false;
+  const job = await read(`repos/${repo}/actions/jobs/${entry.job}`);
+  return String(job?.id) === entry.job && String(job?.run_id) === entry.run && job?.head_sha === entry.group;
+}
 export async function execute(
   job,
   ctx,
@@ -934,7 +982,10 @@ export async function execute(
   let base = branch.commit.sha;
   const head = p?.sha || base;
   if (!/^[a-f0-9]{40}$/.test(base) || !/^[a-f0-9]{40}$/.test(head)) throw Error('Invalid GitHub commit.');
-  let repairMerge = includesConflicts(kind),
+  const queueAttempt = p && includesChecks(kind) && prState(p).queueFailed ? queueAttemptKey(p) : null;
+  // Queue-only checks validate the PR combined with its target branch. Merge
+  // the current pinned base, not the deleted GitHub queue ref or other PRs.
+  let repairMerge = includesConflicts(kind) || !!queueAttempt,
     start = head,
     rolled = false,
     priorFeedback = [];
@@ -951,26 +1002,43 @@ export async function execute(
     throw Error('This PR branch is not eligible for automatic repair.');
   let ci = '';
   if (p && includesChecks(kind)) {
-    const match = (p.checks || [])
-      .filter((c) =>
-        ['FAILURE', 'ERROR', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED'].includes(c.conclusion || c.state),
-      )
-      .map((l) => l.detailsUrl)
-      .map((v) =>
-        typeof v === 'string'
-          ? v.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/actions\/runs\/(\d+)\/job\/(\d+)$/)
-          : null,
-      )
-      .filter((v) => v && v[1].toLowerCase() === repo.toLowerCase())
-      .slice(0, 3);
-    for (const m of match) {
+    if (queueAttempt) {
+      ci +=
+        'GitHub removed this PR revision from the merge queue after failed checks. The exact historical merge-group commit is ' +
+        p.queueFailure.sha +
+        '. This differs from the PR head ' +
+        head +
+        '. Use the read-only github_runs tool filtered by the merge-group SHA, then github_jobs / github_log for those confirmed runs, not just PR-head check runs. A group failure does not prove this PR caused it; other PRs may share the group. Reproduce on the pinned current PR plus base; do not edit the temporary group ref or adopt unrelated PR changes. If no relevant PR-local failure evidence is available, report blocked, do not guess or rerun the whole suite.';
+    }
+    for (const entry of repairCheckJobs(p, repo)) {
+      ci +=
+        '\n' +
+        (entry.group ? 'Merge queue group ' + entry.group : 'PR head ' + head) +
+        ' · ' +
+        entry.name +
+        ' · Actions run ' +
+        entry.run +
+        ', job ' +
+        entry.job +
+        '\n';
       try {
-        const l = await cmd('gh', ['run', 'view', m[2], '--job', m[3], '--log-failed', '-R', repo], {
-          timeout: 25000,
-          maxBuffer: 4 * 1024 * 1024,
-        });
-        ci += '\n' + redactGitHubText(l).slice(-3500);
-      } catch {}
+        if (!(await verifyQueueCheckJob(repo, entry))) {
+          ci +=
+            'GitHub did not confirm this job ran on the exact merge-group commit. Ignore this link; locate the run by group SHA.';
+          continue;
+        }
+        const l = await cmd(
+          'gh',
+          ['run', 'view', entry.run, '--job', entry.job, '--log-failed', '-R', repo],
+          {
+            timeout: 25000,
+            maxBuffer: 4 * 1024 * 1024,
+          },
+        );
+        ci += redactGitHubText(l).slice(-3500);
+      } catch {
+        ci += 'Log excerpt unavailable; inspect the exact job with the read-only tools.';
+      }
     }
   }
   event('Preparing pinned source on your Mac…');
@@ -999,8 +1067,6 @@ export async function execute(
   const servers = await checkCodex(empty, codexEnv, signal);
   if (health) await verifyHealthTarget({ repo, base, baseRef }, { read: api });
   await checkAccount(signal);
-  event('Starting a capped NoMac session…');
-  const { id: session, waited } = await allocate(job, signal, track, event);
   const targetSpec = () => ({
     repo,
     number: p.number,
@@ -1009,6 +1075,7 @@ export async function execute(
     baseRef,
     headRef: p.head,
     reviewFeedback: !!feedback.length,
+    ...(queueAttempt ? { queueAttempt } : {}),
   });
   const implementationSpec = () => ({ repo, issue, issues: numbers, base, baseRef });
   const refresh = async (next) => {
@@ -1018,10 +1085,13 @@ export async function execute(
     base = next;
     repairMerge = true;
   };
+  if (queueAttempt) await preflightRepair(targetSpec, refresh);
+  event('Starting a capped NoMac session…');
+  const { id: session, waited } = await allocate(job, signal, track, event);
   if (waited) {
     event('Rechecking GitHub before starting the queued job…');
     if (p) {
-      await followRepairBase(() => verifyRepairTarget(targetSpec()), refresh);
+      await preflightRepair(targetSpec, refresh);
       if (feedback.length) await verifyFeedback(repo, p.number, feedback);
     } else if (health) await verifyHealthTarget({ repo, base, baseRef }, { read: api });
     else if (kind === 'implement')
@@ -1276,7 +1346,7 @@ export async function execute(
         baseIncluded: (base, start) => baseIsIncluded(git, base, start),
       },
     );
-    if (!patch.length && !repairMerge && start === head) {
+    if (!patch.length && (!repairMerge || (await baseIsIncluded(git, base, head))) && start === head) {
       if (!feedback.length || includesChecks(kind)) throw Error('No source patch was returned. ' + summary);
       await verifyRepairTarget(targetSpec());
       await verifyFeedback(repo, p.number, feedback);
@@ -1359,6 +1429,7 @@ export async function execute(
       ...(healthEvidence ? { healthEvidence } : {}),
       ...(batched ? { issues: numbers, issueOutcomes } : {}),
       pull: p?.number ?? null,
+      ...(queueAttempt ? { queueAttempt } : {}),
       head: diffHead,
       base,
       baseRef,
@@ -1523,6 +1594,7 @@ export const diffDigest = (
     designApprovals,
     healthEvidence,
     partial,
+    queueAttempt,
   },
   diff,
 ) =>
@@ -1544,6 +1616,7 @@ export const diffDigest = (
         ...(designApprovals?.length ? [designApprovals, owner] : []),
         ...(healthEvidence ? [healthEvidence, owner] : []),
         ...(partial ? [partial] : []),
+        ...(queueAttempt ? [queueAttempt] : []),
       ]),
     )
     .digest('hex');
@@ -1717,6 +1790,7 @@ export async function refreshRepairReview(
         baseRef: candidate.baseRef,
         headRef: candidate.target,
         reviewFeedback: !!candidate.feedback?.length,
+        queueAttempt: candidate.queueAttempt,
       });
     },
   } = {},
@@ -1869,6 +1943,7 @@ async function publishCommit(
     designApprovals,
     healthEvidence,
     partial,
+    queueAttempt,
   },
   git,
   signal,
@@ -1884,6 +1959,7 @@ async function publishCommit(
       baseRef,
       headRef: target,
       reviewFeedback: !!feedback?.length,
+      queueAttempt,
     });
   } else if (healthEvidence) await verifyHealthTarget({ repo, base, baseRef }, { read: api });
   else {
