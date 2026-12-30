@@ -30,8 +30,43 @@ export function commandLabel(argv) {
   return known.get(exe) || 'Remote command';
 }
 
-// Send metadata only. Raw output, command arguments, and NoMac IDs stay out of
-// activity snapshots, including when a subprocess fails or an approval is held.
+// Persist a small vocabulary of diagnostic categories rather than arbitrary
+// remote output or arguments (which may contain credentials or private data).
+const assertionNames = [
+  'XCTAssertFalse',
+  'XCTAssertTrue',
+  'XCTAssertEqual',
+  'XCTAssertNotEqual',
+  'XCTAssertNil',
+  'XCTAssertNotNil',
+  'XCTAssertThrowsError',
+  'XCTAssertNoThrow',
+  'XCTAssertGreaterThan',
+  'XCTAssertLessThan',
+  'XCTAssertGreaterThanOrEqual',
+  'XCTAssertLessThanOrEqual',
+  'XCTFail',
+];
+const errorCategories = [
+  ...assertionNames.map((name) => [new RegExp('\\b' + name + ' failed\\b'), name + ' failed']),
+  [/XCTAssert(?:\w+)? failed|AssertionError|assertion failed/i, 'Assertion failed'],
+  [/\*\* TEST FAILED \*\*|test suite .* failed/i, 'Test suite failed'],
+  [/\*\* BUILD FAILED \*\*|compilation failed|compiler error/i, 'Build or compilation failed'],
+  [/permission denied|authentication failed|unauthorized|forbidden/i, 'Permission or authentication failure'],
+  [/no space left on device/i, 'Insufficient disk space'],
+  [/connection reset|connection refused|could not resolve host|network is unreachable/i, 'Network failure'],
+  [/timed out|timeout exceeded/i, 'Command timed out'],
+  [/not found|no such file or directory/i, 'Command or file not found'],
+  [/merge conflict|CONFLICT \(/i, 'Merge conflict'],
+];
+const safeCategories = new Set(errorCategories.map(([, label]) => label));
+function diagnosticCategory(stdout, stderr, status) {
+  if (status === 'timed_out') return 'Command timed out';
+  const tail = stderr.slice(-12000) + '\n' + stdout.slice(-12000);
+  return errorCategories.find(([pattern]) => pattern.test(tail))?.[1];
+}
+
+// Raw output, command arguments and provider IDs never enter snapshots.
 export function createCommandTracker(
   send,
   { now = () => new Date().toISOString(), makeId = randomUUID } = {},
@@ -65,14 +100,26 @@ export function createCommandTracker(
         hasOutput: newOutput,
         done,
         exitCode: Number.isInteger(exitCode) ? exitCode : undefined,
+        ...(done &&
+        ((Number.isInteger(exitCode) && exitCode !== 0) || status === 'failed' || status === 'timed_out')
+          ? { failed: true, errorCategory: diagnosticCategory(stdout, stderr, status) }
+          : {}),
       });
     if (key && (!previous?.done || !done)) {
       byRemote.set(key, { command, hash: hash ?? previous?.hash, done });
       if (byRemote.size > 256) byRemote.delete(byRemote.keys().next().value);
     }
   }
-  function failed(command) {
-    send({ kind: 'commandObserved', id: command.id, at: now(), hasOutput: false, done: true });
+  function failed(command, error) {
+    send({
+      kind: 'commandObserved',
+      id: command.id,
+      at: now(),
+      hasOutput: false,
+      done: true,
+      failed: true,
+      errorCategory: diagnosticCategory('', String(error?.message || ''), 'failed'),
+    });
   }
   return { started, received, failed };
 }
@@ -104,8 +151,22 @@ export function updateJobProgress(progress, event) {
       ? event.exitCode === 0
         ? 'succeeded'
         : 'failed'
-      : 'ended';
+      : event.failed === true
+        ? 'failed'
+        : 'ended';
     progress.command.finishedAt = event.at;
+    if (progress.command.state === 'failed' || safeCategories.has(event.errorCategory)) {
+      const exitCode =
+        Number.isSafeInteger(event.exitCode) && Math.abs(event.exitCode) <= 255 ? event.exitCode : null;
+      progress.lastFailure = {
+        label: progress.command.label,
+        at: event.at,
+        exitCode,
+        category: safeCategories.has(event.errorCategory)
+          ? event.errorCategory
+          : 'Command failed (no recognized error category)',
+      };
+    }
     changed = true;
   }
   return changed;

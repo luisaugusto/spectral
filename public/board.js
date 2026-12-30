@@ -397,6 +397,17 @@ function progressCard(p) {
     'Last Mac command',
     c ? c.label + ' · ' + c.state + (c.startedAt ? ' · ' + time(c.startedAt) : '') : 'None recorded',
   );
+  const failure = p.lastFailure;
+  if (failure)
+    row(
+      'Last command error',
+      failure.label +
+        ' · ' +
+        failure.category +
+        (failure.exitCode == null ? '' : ' · exit ' + failure.exitCode) +
+        ' · ' +
+        time(failure.at),
+    );
   row('Last log output seen', p.lastOutputAt ? time(p.lastOutputAt) : 'None observed yet');
   row(
     'Patch saved locally',

@@ -72,3 +72,42 @@ test('older completions cannot clear the latest running command; failures and pa
     false,
   );
 });
+
+test('last failure preserves safe diagnostic category and exit status after subsequent commands, never raw error text', () => {
+  const events = [],
+    progress = {};
+  let n = 0;
+  const tracker = createCommandTracker(
+    (e) => {
+      events.push(e);
+      updateJobProgress(progress, e);
+    },
+    { makeId: () => String(++n).repeat(8) + '-1111-4111-8111-111111111111' },
+  );
+  const failed = tracker.started(['xcodebuild', 'test', 'secret argument']);
+  tracker.received(
+    {
+      job_id: 'private-job-id',
+      state: 'failed',
+      exit_code: 65,
+      stderr: 'XCTAssertFalse failed: private content ghp_12345678901234567890',
+    },
+    failed,
+  );
+  assert.deepEqual(progress.lastFailure, {
+    label: 'Xcode build or test',
+    at: progress.command.finishedAt,
+    exitCode: 65,
+    category: 'XCTAssertFalse failed',
+  });
+  const successful = tracker.started(['git', 'status']);
+  tracker.received({ job_id: 'another-private-id', exit_code: 0 }, successful);
+  assert.equal(progress.command.state, 'succeeded');
+  assert.equal(progress.lastFailure.category, 'XCTAssertFalse failed');
+  assert.doesNotMatch(JSON.stringify({ events, progress }), /private|ghp_|secret argument/);
+  const failure = tracker.started(['bash']);
+  tracker.failed(failure, new Error('Permission denied: arbitrary sensitive input'));
+  assert.equal(progress.command.state, 'failed');
+  assert.equal(progress.lastFailure.category, 'Permission or authentication failure');
+  assert.doesNotMatch(JSON.stringify({ events, progress }), /sensitive input/);
+});

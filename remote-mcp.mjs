@@ -99,7 +99,7 @@ async function call(name, a) {
       progress.received(d, command);
       return asJob(d);
     } catch (e) {
-      progress.failed(command);
+      progress.failed(command, e);
       throw e;
     }
   }
@@ -110,7 +110,7 @@ async function call(name, a) {
       progress.received(d, command);
       return asJob(d);
     } catch (e) {
-      progress.failed(command);
+      progress.failed(command, e);
       throw e;
     }
   }
