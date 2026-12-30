@@ -111,3 +111,71 @@ test('last failure preserves safe diagnostic category and exit status after subs
   assert.equal(progress.lastFailure.category, 'Permission or authentication failure');
   assert.doesNotMatch(JSON.stringify({ events, progress }), /sensitive input/);
 });
+
+test('late async test failures retain their own safe label without overwriting newer command state or newer failure', () => {
+  const events = [];
+  const progress = {};
+  let n = 0,
+    tick = 0;
+  const tracker = createCommandTracker(
+    (event) => {
+      events.push(event);
+      updateJobProgress(progress, event);
+    },
+    {
+      makeId: () => String(++n).repeat(8) + '-1111-4111-8111-111111111111',
+      now: () => new Date(Date.UTC(2026, 11, 30, 20, 0, tick++)).toISOString(),
+    },
+  );
+  const testCommand = tracker.started(['xcodebuild', 'test', 'sensitive']);
+  tracker.received({ job_id: 'private-test-job', state: 'running' }, testCommand);
+  const git = tracker.started(['git', 'diff']);
+  tracker.received({ job_id: 'private-git-job', exit_code: 0 }, git);
+  tracker.received({ job_id: 'private-test-job', exit_code: 65, stderr: 'XCTAssertFalse failed: sensitive' });
+  assert.deepEqual(progress.lastFailure, {
+    label: 'Xcode build or test',
+    at: events.at(-1).at,
+    exitCode: 65,
+    category: 'XCTAssertFalse failed',
+  });
+  assert.equal(progress.command.id, git.id);
+  assert.equal(progress.command.state, 'succeeded');
+  const later = tracker.started(['bash']);
+  tracker.failed(later, new Error('Permission denied: sensitive'));
+  const latestFailure = { ...progress.lastFailure };
+  tracker.received({
+    job_id: 'private-test-job',
+    exit_code: 65,
+    stderr: 'XCTAssertFalse failed: extra sensitive output',
+  });
+  assert.deepEqual(
+    progress.lastFailure,
+    latestFailure,
+    'duplicate completed poll does not replace newer failure',
+  );
+  assert.equal(events.at(-1).done, false);
+  updateJobProgress(progress, {
+    kind: 'commandObserved',
+    id: testCommand.id,
+    label: 'Xcode build or test',
+    at: '2026-12-30T19:59:59.000Z',
+    done: true,
+    exitCode: 65,
+  });
+  assert.deepEqual(
+    progress.lastFailure,
+    latestFailure,
+    'out-of-order observation cannot replace newer failure',
+  );
+  updateJobProgress(progress, {
+    kind: 'commandObserved',
+    id: testCommand.id,
+    label: 'sensitive arbitrary label',
+    at: '2026-12-30T21:00:00.000Z',
+    done: true,
+    exitCode: 1,
+    errorCategory: 'sensitive raw error',
+  });
+  assert.deepEqual(progress.lastFailure, latestFailure, 'unrecognized labels cannot be persisted');
+  assert.doesNotMatch(JSON.stringify({ events, progress }), /private-|sensitive/);
+});

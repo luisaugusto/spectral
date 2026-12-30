@@ -93,20 +93,34 @@ export function matchingDiagnosticArtifacts(job, entry, artifacts, log) {
   const start = Date.parse(job.started_at),
     end = Date.parse(job.completed_at);
   if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return [];
+  // Creation is not finalization; large uploads can take minutes. Both
+  // timestamps must be in this job's window, in chronological order.
+  // GitHub job metadata often has second precision while log receipts
+  // have fractional seconds, so include the whole reported final second.
+  const endExclusive = end + (/\.\d+Z$/.test(job.completed_at) ? 1 : 1000);
+  const withinUploadWindow = (a) => {
+    const created = Date.parse(a.created_at);
+    const finalized = uploaded.get(String(a.id))?.at;
+    return (
+      Number.isFinite(created) &&
+      Number.isFinite(finalized) &&
+      created >= start &&
+      finalized >= created &&
+      finalized < endExclusive
+    );
+  };
   return (Array.isArray(artifacts) ? artifacts : [])
     .filter(
       (a) =>
         id(a?.id) &&
         uploaded.get(String(a.id))?.name === a.name &&
-        Math.abs(uploaded.get(String(a.id))?.at - Date.parse(a.created_at)) <= 5000 &&
+        withinUploadWindow(a) &&
         a.expired === false &&
         String(a.workflow_run?.id) === entry.run &&
         a.workflow_run?.head_sha === entry.group &&
         Number.isFinite(a.size_in_bytes) &&
         a.size_in_bytes > 0 &&
         a.size_in_bytes <= MAX_ARCHIVE &&
-        Date.parse(a.created_at) >= start &&
-        Date.parse(a.created_at) <= end &&
         (!/\battempt[-_](\d+)/i.test(a.name || '') ||
           Number(a.name.match(/\battempt[-_](\d+)/i)[1]) === Number(job.run_attempt)) &&
         /(?:diagnostic|xcresult|xctest|test[-_ ]?results?)/i.test(a.name || ''),
