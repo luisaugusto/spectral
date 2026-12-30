@@ -673,6 +673,10 @@ export function implementationPRBody({ issue, issues, summary, evidence, issueOu
   ].join('\n\n');
 }
 
+export function preflightRepair(targetSpec, refresh, readers) {
+  return followRepairBase(() => verifyRepairTarget(targetSpec(), readers), refresh);
+}
+
 // Continue only on a confirmed target-branch advance, in the same rental. A changed
 // source branch, queue status, or stale human approval must never be retried here.
 export async function followRepairBase(step, advance, { max = 3 } = {}) {
@@ -1074,9 +1078,6 @@ export async function execute(
     ...(queueAttempt ? { queueAttempt } : {}),
   });
   const implementationSpec = () => ({ repo, issue, issues: numbers, base, baseRef });
-  if (queueAttempt) await verifyRepairTarget(targetSpec());
-  event('Starting a capped NoMac session…');
-  const { id: session, waited } = await allocate(job, signal, track, event);
   const refresh = async (next) => {
     await git('fetch', '--no-tags', 'https://github.com/' + repo + '.git', next);
     await requireForwardBase(git, base, next);
@@ -1084,10 +1085,13 @@ export async function execute(
     base = next;
     repairMerge = true;
   };
+  if (queueAttempt) await preflightRepair(targetSpec, refresh);
+  event('Starting a capped NoMac session…');
+  const { id: session, waited } = await allocate(job, signal, track, event);
   if (waited) {
     event('Rechecking GitHub before starting the queued job…');
     if (p) {
-      await followRepairBase(() => verifyRepairTarget(targetSpec()), refresh);
+      await preflightRepair(targetSpec, refresh);
       if (feedback.length) await verifyFeedback(repo, p.number, feedback);
     } else if (health) await verifyHealthTarget({ repo, base, baseRef }, { read: api });
     else if (kind === 'implement')

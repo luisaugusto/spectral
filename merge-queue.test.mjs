@@ -9,7 +9,13 @@ import {
   canEnableAutoMerge,
   prActionVersion,
 } from './core.mjs';
-import { repairCheckJobs, verifyQueueCheckJob, verifyRepairTarget, diffDigest } from './worker.mjs';
+import {
+  preflightRepair,
+  repairCheckJobs,
+  verifyQueueCheckJob,
+  verifyRepairTarget,
+  diffDigest,
+} from './worker.mjs';
 import { sample } from './demo.mjs';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -180,6 +186,40 @@ test('open PR query batches exact group-check lookups and retains removal eviden
   });
   assert.equal(healthyCalls.length, 1);
 });
+test('queue preflight refreshes an advanced base and rechecks the pinned attempt', async () => {
+  const p = norm(raw());
+  const queueAttempt = queueAttemptKey(p);
+  let pinned = base;
+  const target = () => ({
+    repo,
+    number: p.number,
+    head,
+    base: pinned,
+    baseRef: p.base,
+    headRef: p.head,
+    queueAttempt,
+  });
+  const refresh = async (next) => {
+    assert.equal(pinned, base);
+    pinned = next;
+  };
+  const readers = {
+    readPR: async () => p,
+    readBranch: async () => ({ commit: { sha: later } }),
+  };
+  await preflightRepair(target, refresh, readers);
+  assert.equal(pinned, later);
+
+  pinned = base;
+  await assert.rejects(
+    preflightRepair(target, refresh, {
+      ...readers,
+      readPR: async () => (pinned === base ? p : { ...p, queueFailure: null }),
+    }),
+    /merge queue failure changed/,
+  );
+});
+
 test('repair diagnostics prioritize the exact queue-group logs and the worker lease rejects a changed attempt', async () => {
   const p = norm(raw());
   p.queueFailure.checks = [
